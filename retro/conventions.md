@@ -13,3 +13,5 @@ For self-fix/M6 tasks, edit only files explicitly listed in the task, make minim
 - Перед submit прогони все обязательные QA-проверки (syntax, completeness, tests/lint), а не только validate_artifact; если проверка падает или отсутствует required test/metadata, исправь или верни blocker. [ui-dogfood-1795100260, selffix-1795107079] (retro #10)
 
 - Для self-fix/M6 правь только явно выданные файлы; не добавляй зависимости и не меняй package.json/requirements без явного требования; если фикс невозможен без этого, верни blocker с точной причиной и файлом. [selffix-1795201829, selffix-1795201812, selffix-1795109801, selffix-1795107079] (retro #8)
+
+При self-fix M6 меняй только явно выданные файлы, минимально адресно; не добавляй зависимости и не правь package.json без крайней необходимости; если требуется изменение вне файлов — остановись и запроси уточнение. selffix-1795201829, selffix-1795201812, selffix-1795214025 (retro #11)
