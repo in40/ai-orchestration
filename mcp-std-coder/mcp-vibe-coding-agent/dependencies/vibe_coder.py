@@ -1410,6 +1410,9 @@ Overall project goal:
                 if att and os.path.isdir(att) and any(os.scandir(att)):
                     # files the requestor shipped WITH the task (photos etc.)
                     _sh.copytree(att, ws / "input", dirs_exist_ok=True)
+                    if os.path.isfile(os.path.join(att, "passport.json")):
+                        _sh.copy(os.path.join(att, "passport.json"),
+                                 ws / "input" / "passport.json")
                 if base_tree:
                     (ws / "MANIFEST.md").write_text(
                         "# REWORK of an existing tree (already present in this directory)\n"
@@ -1419,7 +1422,9 @@ Overall project goal:
                         + str(arguments.get("fix_instructions", ""))
                         + ("\n\n# Requestor files\nFiles uploaded with the task are in "
                            "input/ - use them as-is (real photos), never fabricate "
-                           "substitutes.\n" if (ws / "input").is_dir() else "")
+                           "substitutes; input/passport.json describes their real "
+                           "metadata (EXIF capture time, dimensions) - build and "
+                           "test against it.\n" if (ws / "input").is_dir() else "")
                         + "\n\n# Original task (context)\n"
                         + str(arguments.get("project_description", "")))
                 else:
@@ -1429,7 +1434,9 @@ Overall project goal:
                         + "\n\n# Project goal\n" + str(arguments.get("project_description", ""))
                         + ("\n\n# Requestor files\nFiles uploaded with the task are in "
                            "input/ - use them as-is (real photos), never fabricate "
-                           "substitutes.\n" if (ws / "input").is_dir() else "")
+                           "substitutes; input/passport.json describes their real "
+                           "metadata (EXIF capture time, dimensions) - build and "
+                           "test against it.\n" if (ws / "input").is_dir() else "")
                         + ("\n\n# Technical specification (authoritative)\n"
                            + str(arguments.get("spec_context", ""))
                            if arguments.get("spec_context") else ""))

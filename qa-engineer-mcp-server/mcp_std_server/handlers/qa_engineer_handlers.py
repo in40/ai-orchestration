@@ -334,6 +334,13 @@ When unsure, verdict=pass and put the doubt into issues.
                     if ra:
                         instruction += ("\nRequestor-provided values (authoritative, use them "
                                         "in env/run command as needed):\n" + ra)
+                    if ra and "Sample data attached" in ra:
+                        instruction += (
+                            '\nThe task ships REAL sample files (passport above). '
+                            'The artifact tree contains them under input/ (with '
+                            'input/passport.json). Smoke steps MUST run the artifact '
+                            'against these actual files and assert on their known '
+                            'properties from the passport - never on invented data.')
                     instruction += (
                         '\nIf the artifact cannot be run or tested without details absent from '
                         'the code (external backend URL, API key, model name, test dataset), '

@@ -300,6 +300,19 @@ class TaskAssignmentManager:
             print("⚠️ QA gate: QA Engineer not registered, skipping")
             return True, {"skipped": "qa not registered"}
         results = {}
+        # the sample passport (if the requestor attached data samples) is
+        # authoritative context for the contract planner: smoke checks must
+        # run the artifact AGAINST the real samples, not invented ones
+        try:
+            _t, _md = self._md_of(task_id)
+            if _md.get("sample_passport"):
+                answers_text = ((answers_text + "\n\n") if answers_text else "") + \
+                    ("Sample data attached to the task (authoritative). The artifact "
+                     "should be smoke-tested against these real files; they are "
+                     "available in the artifact tree under input/:\n"
+                     + str(_md["sample_passport"]))
+        except Exception:
+            pass
         for tool in ("validate_artifact", "smoke_run"):
             try:
                 resp = requests.post(qa_endpoint, json={
@@ -1107,7 +1120,8 @@ class TaskAssignmentManager:
         import re as _re
         return _re.sub(r"[^a-z0-9-]+", "-", str(task_id).lower()).strip("-")[:60]
 
-    def _generate_spec_via_agent(self, task_id, task_description, mirror, feedback=""):
+    def _generate_spec_via_agent(self, task_id, task_description, mirror, feedback="",
+                                 passport=""):
         """Spec generation for product tasks: the spec-writer agent explores
         the real mirror (living specs + code) and writes the change files.
         Returns {relpath: content} or None - there is no silent LLM fallback
@@ -1123,9 +1137,16 @@ class TaskAssignmentManager:
                 os.makedirs(cdir, exist_ok=True)
                 fb = (f"\nЗамечания запросившего к предыдущему черновику, "
                       f"учесть:\n{feedback}\n" if feedback else "")
+                pp = ""
+                if passport:
+                    pp = ("\nОбразцы данных, приложенные к задаче (паспорт снят "
+                          "детерминированно, поля соответствуют реальному EXIF — "
+                          "требования должны опираться на них):\n" + passport + "\n")
+                    with open(os.path.join(work, "SAMPLES.md"), "w") as f:
+                        f.write("# Паспорт образцов\n\n" + passport)
                 prompt = (
                     f"Задача от запросившего:\n\"\"\"{task_description[:4000]}\"\"\"\n"
-                    f"{fb}\nЖивые спеки проекта — в openspec/specs/, код — в рабочем "
+                    f"{pp}{fb}\nЖивые спеки проекта — в openspec/specs/, код — в рабочем "
                     f"дереве. Запиши change строго в каталог "
                     f"openspec/changes/{slug}/ (proposal.md, design.md, tasks.md, "
                     f"specs/<capability>/spec.md). После записи выведи слово DONE.")
@@ -1154,7 +1175,8 @@ class TaskAssignmentManager:
             print(f"⚠️ spec-writer agent failed: {e}", flush=True)
             return None
 
-    def _generate_spec_change(self, task_description, metadata, feedback=""):
+    def _generate_spec_change(self, task_description, metadata, feedback="",
+                              passport=""):
         """One LLM call -> OpenSpec change as {relpath: markdown} or None."""
         if not self.llm_client:
             return None
@@ -1165,10 +1187,13 @@ class TaskAssignmentManager:
                             "treat those as the current behavior.") if pid else ""
             fb = (f"\nRequestor feedback on the previous draft - incorporate:\n{feedback}\n"
                   if feedback else "")
+            pp = ("\nAttached sample data (passport extracted deterministically, "
+                  "fields match the real EXIF - requirements must be grounded in it):\n"
+                  + passport + "\n") if passport else ""
             prompt = (
                 "You are a requirements engineer using the OpenSpec format.\n"
                 f"Task from the requestor:\n\"\"\"{task_description[:4000]}\"\"\"\n"
-                f"{product_note}{fb}\n"
+                f"{product_note}{pp}{fb}\n"
                 "Answer ONLY a JSON object mapping file paths to markdown, keys:\n"
                 '"proposal.md" (## Why / ## What changes / ## Impact),\n'
                 '"design.md" (technical approach; deploy image is python-only stdlib '
@@ -1395,18 +1420,19 @@ class TaskAssignmentManager:
         build; on approval the change rides to the coder via
         metadata['spec_context'] and is stored in task metadata."""
         mirror = self._product_mirror(metadata)
+        passport = (metadata or {}).get("sample_passport", "")
         feedback = ""
         for rnd in range(1, 4):
             if mirror:
                 change = self._generate_spec_via_agent(
-                    task_id, task_description, mirror, feedback)
+                    task_id, task_description, mirror, feedback, passport)
                 src = "spec-writer agent (mirror explored)"
                 why = "spec-writer agent не смог собрать change (см. logs it-lead)"
             else:
                 # greenfield has no mirror to explore: the LLM call IS the
                 # primary path there, not a fallback.
                 change = self._generate_spec_change(task_description, metadata,
-                                                    feedback)
+                                                    feedback, passport)
                 src = "LLM (greenfield, no code to read)"
                 why = "генерация спеки не удалась (см. logs it-lead)"
             if not change:
@@ -1475,6 +1501,25 @@ class TaskAssignmentManager:
             self._update_task_status(task_id, "failed", "implementation-engineer unavailable for fan-out")
             return
         coder_endpoint = coder_endpoint.replace("0.0.0.0", "127.0.0.1")
+        # Sample passport: if the requestor attached images, extract their
+        # metadata deterministically (no LLM) BEFORE anything reasons about
+        # the task - the spec writer, the coder and QA all get the same
+        # factual picture of the samples first.
+        att_dir = os.path.join(_BASE_DIR, "data", "task-files", task_id)
+        if os.path.isdir(att_dir) and os.listdir(att_dir):
+            try:
+                from . import sample_passport
+                _pp, pp_md = sample_passport.write_passport(att_dir)
+                if pp_md:
+                    if isinstance(metadata, dict):
+                        metadata["sample_passport"] = pp_md
+                    self._merge_metadata(task_id, {"sample_passport": pp_md})
+                    self._log_activity(task_id, "samples_passported", agent="it-lead",
+                                       detail=f"{_pp['count']} images, "
+                                              f"{_pp['with_capture_time']} with "
+                                              "capture time")
+            except Exception as e:
+                print(f"⚠️ sample passport failed: {e}", flush=True)
         # spec-first (P2): agree the change with the requestor before coding.
         # Runs inside the plan thread, so the approval wait never blocks the
         # assignment request.
