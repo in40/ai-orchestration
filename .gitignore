@@ -57,3 +57,4 @@ coverage/
 *.tmp
 mcp-std-skeleton/mcp_registry.db
 */AGENTS.md
+data/task-files/
