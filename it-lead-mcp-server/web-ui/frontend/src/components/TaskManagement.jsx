@@ -42,6 +42,43 @@ import axios from 'axios';
 import AddTaskForm from './enhanced/AddTaskForm';
 import PageHeader from './PageHeader';
 
+// Native attachments shipped with the task (photos): thumbnails + download.
+const TaskAttachments = ({ taskId }) => {
+  const [files, setFiles] = useState([]);
+  useEffect(() => {
+    let alive = true;
+    axios.get(`/api/tasks/${taskId}/attachments`)
+      .then(r => { if (alive) setFiles(r.data.files || []); })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, [taskId]);
+  if (!files.length) return null;
+  return (
+    <Box sx={{ mt: 2 }}>
+      <Typography variant="subtitle2" gutterBottom>
+        Файлы запросившего ({files.length})
+      </Typography>
+      <Box sx={{ display: 'flex', gap: 1, flexWrap: 'wrap' }}>
+        {files.map(f => (
+          <Link key={f.name} href={`/api/tasks/${taskId}/attachments/${encodeURIComponent(f.name)}`}
+                underline="none" title={`${f.name} (${Math.round(f.size / 1024)} КБ)`}>
+            <Box sx={{ textAlign: 'center' }}>
+              <Box component="img" src={`/api/tasks/${taskId}/attachments/${encodeURIComponent(f.name)}`}
+                   alt={f.name}
+                   sx={{ width: 96, height: 96, objectFit: 'cover', borderRadius: 1,
+                        border: 1, borderColor: 'divider', display: 'block' }} />
+              <Typography variant="caption" color="text.secondary" noWrap
+                          sx={{ maxWidth: 96, display: 'block' }}>
+                {f.name.replace(/^\d+-/, '')}
+              </Typography>
+            </Box>
+          </Link>
+        ))}
+      </Box>
+    </Box>
+  );
+};
+
 const TaskManagement = () => {
   const [tasks, setTasks] = useState([]);
   const [showArchived, setShowArchived] = useState(false);
@@ -184,10 +221,24 @@ const TaskManagement = () => {
   // Submit enhanced task with full metadata
   const handleEnhancedTaskSubmit = async (taskData) => {
     try {
+      const tid = taskData.id || `task-${Date.now()}`;
       await axios.post('/api/tasks/assign', {
         ...taskData,
-        id: taskData.id || `task-${Date.now()}`
+        id: tid
       });
+
+      // native attachments: upload right after the task exists
+      const files = (taskData.attachments || []).filter(f => f instanceof File);
+      for (const f of files) {
+        try {
+          const fd = new FormData();
+          fd.append('file', f);
+          await axios.post(`/api/tasks/${tid}/attachments`, fd,
+            { headers: { 'Content-Type': 'multipart/form-data' } });
+        } catch (e) {
+          alert(`Файл ${f.name} не загружен: ${e.response?.data?.detail || e.message}`);
+        }
+      }
 
       // Refresh tasks from server to show assigned status and routing results
       const response = await axios.get('/api/tasks');
@@ -1281,6 +1332,7 @@ const TaskManagement = () => {
               </Box>
             );
           })()}
+          {detailTask?.id && <TaskAttachments taskId={detailTask.id} />}
           {(detailTask?.git_url || detailTask?.deployment_url) && (
             <Box sx={{ mt: 2, display: 'flex', flexDirection: 'column', gap: 1 }}>
               {[

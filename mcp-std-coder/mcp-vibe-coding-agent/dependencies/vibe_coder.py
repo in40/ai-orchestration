@@ -1275,6 +1275,9 @@ def register_vibe_coding_tool(server_handlers):
                                                  "workspace with (rework mode: fix, not rewrite)"},
                     "fix_instructions": {"type": "string",
                                          "description": "rework mode: issues to fix in the seeded tree"},
+                    "attachments_dir": {"type": "string",
+                                        "description": "optional: host directory of files uploaded "
+                                                       "with the task; copied into the workspace as input/"},
                 },
                 "required": ["task_id", "manifest"],
             },
@@ -1403,6 +1406,10 @@ Overall project goal:
                         _sh.copytree(item, dst, dirs_exist_ok=True) if item.is_dir() \
                             else _sh.copy(item, dst)
                     _sh.rmtree(str(tmp), ignore_errors=True)
+                att = str(arguments.get("attachments_dir") or "").strip()
+                if att and os.path.isdir(att) and any(os.scandir(att)):
+                    # files the requestor shipped WITH the task (photos etc.)
+                    _sh.copytree(att, ws / "input", dirs_exist_ok=True)
                 if base_tree:
                     (ws / "MANIFEST.md").write_text(
                         "# REWORK of an existing tree (already present in this directory)\n"
@@ -1410,6 +1417,9 @@ Overall project goal:
                         "# intact; prefer minimal targeted edits over rewrites; do not delete\n"
                         "# unrelated files.\n\n# Issues to fix\n"
                         + str(arguments.get("fix_instructions", ""))
+                        + ("\n\n# Requestor files\nFiles uploaded with the task are in "
+                           "input/ - use them as-is (real photos), never fabricate "
+                           "substitutes.\n" if (ws / "input").is_dir() else "")
                         + "\n\n# Original task (context)\n"
                         + str(arguments.get("project_description", "")))
                 else:
@@ -1417,6 +1427,9 @@ Overall project goal:
                         "# File manifest (create every file exactly at these paths)\n"
                         + str(arguments.get("manifest", ""))
                         + "\n\n# Project goal\n" + str(arguments.get("project_description", ""))
+                        + ("\n\n# Requestor files\nFiles uploaded with the task are in "
+                           "input/ - use them as-is (real photos), never fabricate "
+                           "substitutes.\n" if (ws / "input").is_dir() else "")
                         + ("\n\n# Technical specification (authoritative)\n"
                            + str(arguments.get("spec_context", ""))
                            if arguments.get("spec_context") else ""))

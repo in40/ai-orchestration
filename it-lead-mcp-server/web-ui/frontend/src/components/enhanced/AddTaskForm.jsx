@@ -501,6 +501,34 @@ const AddTaskForm = ({
               label="Спека перед кодом (для продуктовых задач включено по умолчанию; снимите галку, чтобы выключить)"
             />
 
+            {/* Native attachments: photos shipped with the task (input/ in the coder workspace) */}
+            <Box sx={{ mt: 1 }}>
+              <Button
+                size="small"
+                variant="outlined"
+                component="label"
+                startIcon={<AttachFileIcon />}
+              >
+                Приложить фотографии
+                <input
+                  hidden
+                  type="file"
+                  accept="image/*"
+                  multiple
+                  onChange={(e) => setTaskData(prev => ({
+                    ...prev,
+                    attachments: Array.from(e.target.files || [])
+                  }))}
+                />
+              </Button>
+              {(taskData.attachments || []).length > 0 && (
+                <Typography variant="caption" display="block" color="text.secondary">
+                  {(taskData.attachments || []).map(f => `${f.name} (${Math.round(f.size / 1024)} КБ)`).join(', ')}
+                  {' '}— кодер получит их в папке input/ проекта
+                </Typography>
+              )}
+            </Box>
+
             {/* Acceptance Criteria */}
             <TextField
               fullWidth

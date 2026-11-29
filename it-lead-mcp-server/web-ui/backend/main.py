@@ -18,7 +18,8 @@ from enum import Enum
 from typing import Dict, List, Optional, Any
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, UploadFile, File
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 import httpx
@@ -67,6 +68,11 @@ _planner: Optional[DynamicPlanner] = None
 IT_LEAD_HOST = settings.IT_LEAD_HOST
 IT_LEAD_PORT = settings.IT_LEAD_PORT
 SHOTS_DIR = os.environ.get("SHOTS_DIR", "/var/www/shots")
+# Native task attachments (photos etc.): stored on the orchestrator host;
+# the coder runs on this same host and receives them as input/ in the
+# build workspace - no external hosting, no HTTP round-trips.
+TASK_FILES_DIR = os.path.join(_BASE_DIR, "data", "task-files")
+IMG_EXTS = {"jpg", "jpeg", "png", "gif", "webp", "svg", "bmp"}
 DEVOPS_HOST = settings.REGISTRY_HOST
 DEVOPS_PORT = settings.DEVOPS_PORT
 
@@ -963,8 +969,70 @@ async def archive_task_endpoint(task_id: str, body: dict = None):
 
 @app.post("/api/tasks/{task_id}/delete")
 async def delete_task_endpoint(task_id: str, body: dict = None):
-    return await _it_lead_tool("delete_task", {
+    res = await _it_lead_tool("delete_task", {
         "task_id": task_id, "confirm": (body or {}).get("confirm", "")})
+    # attachments live on this host: purge them with the task
+    try:
+        import shutil
+        shutil.rmtree(_task_files_dir(task_id), ignore_errors=True)
+    except Exception:
+        pass
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Native task attachments: photos and other files the requestor ships WITH
+# the task. Stored under data/task-files/<task_id>/ on this host; the build
+# pipeline copies them into the coder workspace as input/ (see it-lead
+# _build_via_opencode -> coder build_project attachments_dir).
+# ---------------------------------------------------------------------------
+def _task_files_dir(task_id: str) -> str:
+    if not task_id or ".." in task_id or any(c in task_id for c in "/\\\x00"):
+        raise HTTPException(400, "некорректный task_id")
+    return os.path.join(TASK_FILES_DIR, task_id)
+
+
+@app.post("/api/tasks/{task_id}/attachments")
+async def upload_task_attachment(task_id: str, file: UploadFile = File(...)):
+    import shutil
+    d = _task_files_dir(task_id)
+    os.makedirs(d, exist_ok=True)
+    name = os.path.basename(file.filename or "").strip().replace("\x00", "")
+    root, ext = os.path.splitext(name)
+    ext = ext.lower().lstrip(".")
+    if not name or not root:
+        raise HTTPException(400, "пустое имя файла")
+    if ext not in IMG_EXTS:
+        raise HTTPException(400, f"разрешены только изображения: {', '.join(sorted(IMG_EXTS))}")
+    data = await file.read()
+    if len(data) > 20 * 1024 * 1024:
+        raise HTTPException(413, "файл больше 20 МБ")
+    total = sum(os.path.getsize(os.path.join(d, f)) for f in os.listdir(d))
+    if total + len(data) > 100 * 1024 * 1024:
+        raise HTTPException(413, "лимит 100 МБ на задачу")
+    safe = f"{len(os.listdir(d)) + 1:02d}-{name}"
+    with open(os.path.join(d, safe), "wb") as f:
+        f.write(data)
+    return {"success": True, "name": safe, "size": len(data)}
+
+
+@app.get("/api/tasks/{task_id}/attachments")
+async def list_task_attachments(task_id: str):
+    d = _task_files_dir(task_id)
+    if not os.path.isdir(d):
+        return {"success": True, "files": []}
+    return {"success": True, "files": [
+        {"name": fn, "size": os.path.getsize(os.path.join(d, fn))}
+        for fn in sorted(os.listdir(d))]}
+
+
+@app.get("/api/tasks/{task_id}/attachments/{name}")
+async def get_task_attachment(task_id: str, name: str):
+    d = _task_files_dir(task_id)
+    fp = os.path.realpath(os.path.join(d, os.path.basename(name)))
+    if not fp.startswith(os.path.realpath(d) + os.sep) or not os.path.isfile(fp):
+        raise HTTPException(404, "файл не найден")
+    return FileResponse(fp, filename=os.path.basename(name))
 
 
 @app.get("/api/products")

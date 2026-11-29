@@ -21,6 +21,8 @@ from .llm_task_planner import LLMTaskPlanner
 from .mcp_registry_client import McpRegistryClient  # NEW: MCP protocol-based registry client
 from .env_helpers import results_repo_url
 
+_BASE_DIR = os.environ.get("BASE_DIR") or str(Path(__file__).resolve().parents[3])
+
 
 class TaskAssignmentManager:
     """Manages task assignment and forwarding to specialized agents"""
@@ -899,6 +901,14 @@ class TaskAssignmentManager:
                                   daemon=True)
             watcher.start()
             _thr.Event().wait(3)  # let the SSE stream connect before the session starts
+            # native attachments (photos shipped with the task): the web-ui
+            # backend stores them on THIS host; the coder copies them into
+            # the workspace as input/ and is told not to fabricate substitutes
+            att_dir = os.path.join(_BASE_DIR, "data", "task-files", task_id)
+            try:
+                has_att = os.path.isdir(att_dir) and bool(os.listdir(att_dir))
+            except Exception:
+                has_att = False
             try:
                 r = requests.post(coder_endpoint, json={
                     "jsonrpc": "2.0", "id": f"build-{task_id}", "method": "tools/call",
@@ -907,6 +917,7 @@ class TaskAssignmentManager:
                         "project_description": task_description,
                         "spec_context": (metadata or {}).get("spec_context", ""),
                         "conventions": self._retro_conventions_text(),
+                        **({"attachments_dir": att_dir} if has_att else {}),
                         **({"base_tree": base_tree,
                             "fix_instructions": task_description} if base_tree else {})}}},
                     timeout=3600)
