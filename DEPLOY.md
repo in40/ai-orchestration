@@ -51,6 +51,23 @@ web-ui (:8000 backend + :5173 frontend), edge-proxy :3080,
 **убивать его нельзя**. CLI-фолбэк (`opencode run`) поднимает третий,
 одноразовый `serve --stdio` — он живёт ровно одну сборку.
 
+⚠️ **Память юнитов — не мелочь.** Конвейер порождает `opencode` (Bun) внутри
+юнита гейта, а Bun резервирует ~7 ГБ виртуальной памяти и в memcg умирает на
+512M. Признаки убитого opencode: `smoke_run error: Read timed out` (QA
+раскрылся в fail-open), `security_gate` по таймауту, `agent returned empty
+text` → CLI-фолбэк → `build_silent`. Проверять так:
+
+```bash
+journalctl -k --since "1 hour ago" | grep -i "killed process"   # кто умер
+systemctl show mcp-qa-engineer -p MemoryMax --value             # потолок
+```
+
+Потолки заданы в `systemd/*.service` (источник истины) и продублированы
+дроп-инами на живом хосте (`systemctl set-property <u> MemoryMax=...` —
+применяется без рестарта юнита, поэтому гейты не рвёт): qa/security — 1500M,
+coder/it-lead — 2G, frontend — 1500M. Хост: 22 GB, потолки одновременными не
+бывают (гейты идут по одному).
+
 ## Конфигурация
 Все настройки в `.env` (см. `.env.example`). Ключевые:
 - `LLM_PROVIDER_URL` / `LLM_MODEL` — мозг конвейера

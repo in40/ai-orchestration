@@ -47,7 +47,8 @@ StandardError=journal
 SyslogIdentifier=mcp-implementation
 
 # Resource limits
-MemoryMax=1G
+# opencode/Bun is spawned by this unit (or by the pipeline through it); a 512M memcg gets OOM-killed mid-run and the gate reports a timeout
+MemoryMax=2G
 CPUQuota=100%
 
 # Security hardening

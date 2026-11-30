@@ -38,7 +38,8 @@ StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=mcp-qa
 
-MemoryMax=512M
+# opencode/Bun is spawned by this unit (or by the pipeline through it); a 512M memcg gets OOM-killed mid-run and the gate reports a timeout
+MemoryMax=1500M
 CPUQuota=80%
 
 NoNewPrivileges=true

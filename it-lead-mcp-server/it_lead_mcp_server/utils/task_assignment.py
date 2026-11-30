@@ -408,7 +408,9 @@ class TaskAssignmentManager:
                 except requests.exceptions.RequestException as e1:
                     self._log_activity(
                         task_id, "qa_gate", agent="qa-engineer",
-                        detail=f"{tool} не ответил ({str(e1)[:60]}) - повторяю один раз")
+                        detail=f"{tool} не ответил ({str(e1)[:60]}) - повторяю один раз; "
+                               "если повторяется, проверь OOM: "
+                               "journalctl -k | grep -i 'killed process' | tail")
                     resp = requests.post(qa_endpoint, json={
                         "jsonrpc": "2.0", "id": f"qa-{tool}-{task_id}-retry",
                         "method": "tools/call",
