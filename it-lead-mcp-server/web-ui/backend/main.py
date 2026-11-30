@@ -1008,8 +1008,8 @@ async def upload_task_attachment(task_id: str, file: UploadFile = File(...)):
     if len(data) > 20 * 1024 * 1024:
         raise HTTPException(413, "файл больше 20 МБ")
     total = sum(os.path.getsize(os.path.join(d, f)) for f in os.listdir(d))
-    if total + len(data) > 100 * 1024 * 1024:
-        raise HTTPException(413, "лимит 100 МБ на задачу")
+    if total + len(data) > 500 * 1024 * 1024:
+        raise HTTPException(413, "лимит 500 МБ на задачу")
     safe = f"{len(os.listdir(d)) + 1:02d}-{name}"
     with open(os.path.join(d, safe), "wb") as f:
         f.write(data)

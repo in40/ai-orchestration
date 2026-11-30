@@ -221,11 +221,13 @@ const TaskManagement = () => {
   // Submit enhanced task with full metadata
   const handleEnhancedTaskSubmit = async (taskData) => {
     try {
-      const tid = taskData.id || `task-${Date.now()}`;
-      await axios.post('/api/tasks/assign', {
+      const tid = taskData.task_id || taskData.id || `task-${Date.now()}`;
+      const assignRes = await axios.post('/api/tasks/assign', {
         ...taskData,
         id: tid
       });
+      // the backend echoes the id it actually created - trust it for uploads
+      const realTid = assignRes.data?.task_id || tid;
 
       // native attachments: upload right after the task exists
       const files = (taskData.attachments || []).filter(f => f instanceof File);
@@ -233,7 +235,7 @@ const TaskManagement = () => {
         try {
           const fd = new FormData();
           fd.append('file', f);
-          await axios.post(`/api/tasks/${tid}/attachments`, fd,
+          await axios.post(`/api/tasks/${realTid}/attachments`, fd,
             { headers: { 'Content-Type': 'multipart/form-data' } });
         } catch (e) {
           alert(`Файл ${f.name} не загружен: ${e.response?.data?.detail || e.message}`);
