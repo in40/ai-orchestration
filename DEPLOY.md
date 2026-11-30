@@ -44,6 +44,13 @@ web-ui (:8000 backend + :5173 frontend), edge-proxy :3080,
 `mcp-deployment-warden` (watchdog), `mcp-retro-observer.timer` (03:00).
 Опционально `mcp-opencode-serve` (:4097) — если установлен opencode CLI.
 
+⚠️ **Два serve — не перепутать.** `:4097` — конвейерный, его держит юнит
+`mcp-opencode-serve` и на него указывает `OPENCODE_SERVE_URL` в `.env`; кодер
+ходит только туда. `:4096` — центральный интерактивный serve (ручной запуск,
+сессии людей и агентских сессий OpenCode), к конвейеру отношения не имеет и
+**убивать его нельзя**. CLI-фолбэк (`opencode run`) поднимает третий,
+одноразовый `serve --stdio` — он живёт ровно одну сборку.
+
 ## Конфигурация
 Все настройки в `.env` (см. `.env.example`). Ключевые:
 - `LLM_PROVIDER_URL` / `LLM_MODEL` — мозг конвейера
