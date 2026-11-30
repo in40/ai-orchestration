@@ -675,8 +675,21 @@ def _push_tree(task_id: str, src_dir) -> dict:
     subprocess.run(["git", "add", f"results/{task_id}"], cwd=str(local), env=env, capture_output=True)
     subprocess.run(["git", "commit", "-m", f"[build_project] {task_id}"],
                    cwd=str(local), env=env, capture_output=True)
-    subprocess.run(["git", "pull", "--rebase", "origin", "main"],
-                   cwd=str(local), env=env, capture_output=True)
+    pull = subprocess.run(["git", "pull", "--rebase", "origin", "main"],
+                          cwd=str(local), env=env, capture_output=True, text=True)
+    if pull.returncode != 0:
+        # a dirty worktree (e.g. /tmp cleanup deleted tracked files under us)
+        # makes the rebase refuse and the push then fails with a cryptic
+        # "behind" - recover by discarding foreign changes to tracked files
+        subprocess.run(["git", "rebase", "--abort"], cwd=str(local), capture_output=True)
+        subprocess.run(["git", "checkout", "--", "."], cwd=str(local), capture_output=True)
+        subprocess.run(["git", "clean", "-fd", "--", "results"], cwd=str(local),
+                       capture_output=True)
+        pull = subprocess.run(["git", "pull", "--rebase", "origin", "main"],
+                              cwd=str(local), env=env, capture_output=True, text=True)
+        if pull.returncode != 0:
+            return {"error": "build_project could not sync the results clone: "
+                             + (pull.stderr or pull.stdout or "")[-200:]}
     push = subprocess.run(["git", "push", "origin", "HEAD:main"], cwd=str(local),
                           env=env, capture_output=True, text=True)
     if push.returncode != 0:

@@ -2104,8 +2104,20 @@ class TaskAssignmentManager:
             import subprocess as _sp
             import tempfile as _tf
             res_repo = "/tmp/mcp-vibe-coding-git/repo"
-            _sp.run(["git", "-C", res_repo, "pull", "-q", "--rebase", "origin", "main"],
-                    capture_output=True, timeout=300)
+            pl = _sp.run(["git", "-C", res_repo, "pull", "-q", "--rebase", "origin", "main"],
+                         capture_output=True, timeout=300)
+            if pl.returncode != 0:
+                # dirty worktree (e.g. tmpfiles cleanup) blocks the rebase:
+                # discard foreign changes to tracked files and retry once
+                _sp.run(["git", "-C", res_repo, "rebase", "--abort"], capture_output=True)
+                _sp.run(["git", "-C", res_repo, "checkout", "--", "."], capture_output=True)
+                pl = _sp.run(["git", "-C", res_repo, "pull", "-q", "--rebase", "origin", "main"],
+                             capture_output=True, timeout=300)
+                if pl.returncode != 0:
+                    self._log_activity(task_id, "product_sync", agent="it-lead",
+                                       detail=f"skipped (results clone unsynced: "
+                                              f"{(pl.stderr or b'')[:100]!r})")
+                    return
             src = os.path.join(res_repo, "results", task_id)
             if not os.path.isdir(src):
                 self._log_activity(task_id, "product_sync", agent="it-lead",

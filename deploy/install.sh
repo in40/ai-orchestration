@@ -114,6 +114,11 @@ else
   log "NOTE: opencode CLI not found - coder will fall back to per-file generation"
 fi
 systemctl daemon-reload
+# keep tmpfiles from eating the results clone under /tmp (see the .conf header)
+if [ -d "$TARGET/deploy/tmpfiles.d" ]; then
+  install -m 644 "$TARGET/deploy/tmpfiles.d/"*.conf /etc/tmpfiles.d/ 2>/dev/null || true
+  systemd-tmpfiles --create 2>/dev/null || true
+fi
 
 log "starting services"
 for u in "${UNITS[@]}"; do systemctl enable --now "$u" 2>/dev/null && log "up: $u"; done
