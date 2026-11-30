@@ -8,15 +8,18 @@ Dynamic Planning Architecture:
 - Routes tasks based on agent capabilities
 """
 
+from pathlib import Path
 import asyncio
 import json
 import logging
 import os
+_BASE_DIR = os.environ.get("BASE_DIR") or str(Path(__file__).resolve().parents[3])
 from enum import Enum
 from typing import Dict, List, Optional, Any
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, UploadFile, File
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 import httpx
@@ -24,7 +27,7 @@ from datetime import datetime
 
 # Import configuration
 import sys
-sys.path.insert(0, '/root/qwen/base')
+sys.path.insert(0, _BASE_DIR)
 from config import get_settings
 
 # Get settings
@@ -49,7 +52,7 @@ except ImportError:
     except ImportError:
         # If modules are in different location, add to path
         import sys
-        sys.path.insert(0, '/root/qwen/base/it-lead-mcp-server/it_lead_mcp_server/utils')
+        sys.path.insert(0, _BASE_DIR + '/it-lead-mcp-server/it_lead_mcp_server/utils')
         from git_result_storage import get_git_storage
         from file_result_storage import get_file_storage
         from result_router import get_result_router
@@ -65,6 +68,11 @@ _planner: Optional[DynamicPlanner] = None
 IT_LEAD_HOST = settings.IT_LEAD_HOST
 IT_LEAD_PORT = settings.IT_LEAD_PORT
 SHOTS_DIR = os.environ.get("SHOTS_DIR", "/var/www/shots")
+# Native task attachments (photos etc.): stored on the orchestrator host;
+# the coder runs on this same host and receives them as input/ in the
+# build workspace - no external hosting, no HTTP round-trips.
+TASK_FILES_DIR = os.path.join(_BASE_DIR, "data", "task-files")
+IMG_EXTS = {"jpg", "jpeg", "png", "gif", "webp", "svg", "bmp"}
 DEVOPS_HOST = settings.REGISTRY_HOST
 DEVOPS_PORT = settings.DEVOPS_PORT
 
@@ -526,7 +534,10 @@ async def handle_task_assignment_via_it_lead(task_data: dict):
                     "acceptance_criteria": context.get("acceptance_criteria"),
                     "business_context": context.get("business_context"),
                     "deploy_after_implementation": context.get("deploy_after_implementation", False),
-                    "requires_client": context.get("requires_client", False)
+                    "requires_client": context.get("requires_client", False),
+                    "spec_first": context.get("spec_first", False),
+                    "visual_assets": context.get("visual_assets") or None,
+                    "product_id": context.get("product_id")
                 }
                 logger.info(f"Built metadata with deploy_after_implementation={base_arguments['metadata'].get('deploy_after_implementation')}")
 
@@ -857,7 +868,13 @@ async def _it_lead_tool(name: str, arguments: dict):
     if response.status_code != 200:
         raise HTTPException(status_code=502,
                             detail=f"IT Lead error {response.status_code}: {response.text[:200]}")
-    return response.json().get("result", {}) or {}
+    payload = response.json()
+    # JSON-RPC error envelope must not be silently unwrapped to {}
+    if isinstance(payload, dict) and payload.get("error"):
+        err = payload["error"]
+        raise HTTPException(status_code=409,
+                            detail=str(err.get("message", err))[:300])
+    return payload.get("result", {}) or {}
 
 
 @app.get("/api/clarifications/pending")
@@ -889,6 +906,62 @@ async def reject_retro_proposal(pid: int, body: dict = None):
                                {"id": pid, "reason": (body or {}).get("reason", "")})
 
 
+@app.post("/api/tasks/{task_id}/cancel")
+async def cancel_task_endpoint(task_id: str):
+    """Stop an active task: marks it cancelled and aborts the coder session."""
+    logger.info(f"Cancelling task {task_id}")
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            response = await client.post(
+                f"http://{IT_LEAD_HOST}:{IT_LEAD_PORT}/mcp",
+                json={"jsonrpc": "2.0", "id": f"cancel-{task_id}",
+                      "method": "tools/call",
+                      "params": {"name": "cancel_task",
+                                 "arguments": {"task_id": task_id}}})
+            if response.status_code == 200:
+                res = response.json().get("result", {})
+                if isinstance(res, dict) and not res.get("success"):
+                    raise HTTPException(status_code=409,
+                                        detail=str(res.get("error", "cancel rejected"))[:300])
+                return {"success": True, "result": res}
+            raise HTTPException(status_code=500,
+                                detail=f"IT Lead returned {response.status_code}: {response.text[:200]}")
+    except httpx.RequestError as e:
+        raise HTTPException(status_code=500, detail=f"Error connecting to IT Lead: {str(e)}")
+
+
+@app.post("/api/tasks/{task_id}/restart")
+async def restart_task_endpoint(task_id: str, body: dict = None):
+    """Restart a failed/stale task from a step: from_step = auto|build|gates|deploy."""
+    from_step = (body or {}).get("from_step", "auto")
+    if from_step not in ("auto", "build", "gates", "deploy"):
+        raise HTTPException(status_code=400,
+                            detail="from_step must be auto/build/gates/deploy")
+    logger.info(f"Restarting task {task_id} from {from_step}")
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            response = await client.post(
+                f"http://{IT_LEAD_HOST}:{IT_LEAD_PORT}/mcp",
+                json={
+                    "jsonrpc": "2.0",
+                    "id": f"restart-{task_id}",
+                    "method": "tools/call",
+                    "params": {"name": "restart_task",
+                               "arguments": {"task_id": task_id, "from_step": from_step}}
+                }
+            )
+            if response.status_code == 200:
+                res = response.json().get("result", {})
+                if isinstance(res, dict) and not res.get("success"):
+                    raise HTTPException(status_code=409,
+                                        detail=str(res.get("error", "restart rejected"))[:300])
+                return {"success": True, "result": res}
+            raise HTTPException(status_code=500,
+                                detail=f"IT Lead returned {response.status_code}: {response.text[:200]}")
+    except httpx.RequestError as e:
+        raise HTTPException(status_code=500, detail=f"Error connecting to IT Lead: {str(e)}")
+
+
 @app.post("/api/tasks/{task_id}/archive")
 async def archive_task_endpoint(task_id: str, body: dict = None):
     return await _it_lead_tool("archive_task", {
@@ -897,8 +970,81 @@ async def archive_task_endpoint(task_id: str, body: dict = None):
 
 @app.post("/api/tasks/{task_id}/delete")
 async def delete_task_endpoint(task_id: str, body: dict = None):
-    return await _it_lead_tool("delete_task", {
+    res = await _it_lead_tool("delete_task", {
         "task_id": task_id, "confirm": (body or {}).get("confirm", "")})
+    # attachments live on this host: purge them with the task
+    try:
+        import shutil
+        shutil.rmtree(_task_files_dir(task_id), ignore_errors=True)
+    except Exception:
+        pass
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Native task attachments: photos and other files the requestor ships WITH
+# the task. Stored under data/task-files/<task_id>/ on this host; the build
+# pipeline copies them into the coder workspace as input/ (see it-lead
+# _build_via_opencode -> coder build_project attachments_dir).
+# ---------------------------------------------------------------------------
+def _task_files_dir(task_id: str) -> str:
+    if not task_id or ".." in task_id or any(c in task_id for c in "/\\\x00"):
+        raise HTTPException(400, "некорректный task_id")
+    return os.path.join(TASK_FILES_DIR, task_id)
+
+
+@app.post("/api/tasks/{task_id}/attachments")
+async def upload_task_attachment(task_id: str, file: UploadFile = File(...)):
+    import shutil
+    d = _task_files_dir(task_id)
+    os.makedirs(d, exist_ok=True)
+    name = os.path.basename(file.filename or "").strip().replace("\x00", "")
+    root, ext = os.path.splitext(name)
+    ext = ext.lower().lstrip(".")
+    if not name or not root:
+        raise HTTPException(400, "пустое имя файла")
+    if ext not in IMG_EXTS:
+        raise HTTPException(400, f"разрешены только изображения: {', '.join(sorted(IMG_EXTS))}")
+    data = await file.read()
+    if len(data) > 20 * 1024 * 1024:
+        raise HTTPException(413, "файл больше 20 МБ")
+    total = sum(os.path.getsize(os.path.join(d, f)) for f in os.listdir(d))
+    if total + len(data) > 500 * 1024 * 1024:
+        raise HTTPException(413, "лимит 500 МБ на задачу")
+    safe = f"{len(os.listdir(d)) + 1:02d}-{name}"
+    with open(os.path.join(d, safe), "wb") as f:
+        f.write(data)
+    # refresh the sample passport right here: every later stage (planner,
+    # requirements engineer, spec writer, QA) must see the same factual
+    # picture of the data from the first second of the task's life
+    passport_md = ""
+    try:
+        sys.path.insert(0, os.path.join(_BASE_DIR, "it-lead-mcp-server"))
+        from it_lead_mcp_server.utils import sample_passport
+        _pp, passport_md = sample_passport.write_passport(d)
+    except Exception as e:
+        logger.warning(f"sample passport failed: {e}")
+    return {"success": True, "name": safe, "size": len(data),
+            "passport": passport_md}
+
+
+@app.get("/api/tasks/{task_id}/attachments")
+async def list_task_attachments(task_id: str):
+    d = _task_files_dir(task_id)
+    if not os.path.isdir(d):
+        return {"success": True, "files": []}
+    return {"success": True, "files": [
+        {"name": fn, "size": os.path.getsize(os.path.join(d, fn))}
+        for fn in sorted(os.listdir(d))]}
+
+
+@app.get("/api/tasks/{task_id}/attachments/{name}")
+async def get_task_attachment(task_id: str, name: str):
+    d = _task_files_dir(task_id)
+    fp = os.path.realpath(os.path.join(d, os.path.basename(name)))
+    if not fp.startswith(os.path.realpath(d) + os.sep) or not os.path.isfile(fp):
+        raise HTTPException(404, "файл не найден")
+    return FileResponse(fp, filename=os.path.basename(name))
 
 
 @app.get("/api/products")
@@ -911,7 +1057,8 @@ async def import_product(body: dict):
     return await _it_lead_tool("import_product", {
         "name": body.get("name", ""), "description": body.get("description", ""),
         "source_url": body.get("source_url", ""),
-        "seed_task_id": body.get("seed_task_id", "")})
+        "seed_task_id": body.get("seed_task_id", ""),
+        "readonly": bool(body.get("readonly"))})
 
 
 @app.post("/api/products/{pid}/publish")
@@ -921,6 +1068,34 @@ async def publish_product(pid: int, body: dict = None):
         "id": pid, "github_repo": b.get("github_repo", ""),
         "private": b.get("private", True), "confirm": b.get("confirm", ""),
         "force": b.get("force", False)})
+
+
+@app.get("/api/products/{pid}/upstream")
+async def check_upstream(pid: int):
+    return await _it_lead_tool("check_upstream", {"id": pid})
+
+
+@app.get("/api/products/{pid}/files")
+async def product_files(pid: int):
+    return await _it_lead_tool("list_product_files", {"id": pid})
+
+
+@app.get("/api/products/{pid}/file/{path:path}")
+async def product_file(pid: int, path: str):
+    return await _it_lead_tool("get_product_file", {"id": pid, "path": path})
+
+
+@app.post("/api/products/{pid}/upstream/pull")
+async def pull_upstream(pid: int, body: dict = None):
+    b = body or {}
+    return await _it_lead_tool("pull_upstream", {
+        "id": pid, "mode": b.get("mode", "ff"), "confirm": b.get("confirm", "")})
+
+
+@app.post("/api/products/{pid}/upstream/rollback")
+async def rollback_upstream(pid: int, body: dict = None):
+    b = body or {}
+    return await _it_lead_tool("rollback_upstream", {"id": pid, "tag": b.get("tag", "")})
 
 
 @app.get("/api/pipeline/alerts")
@@ -1020,6 +1195,39 @@ async def delete_task_endpoint(task_data: dict):
     
     return {"message": "Task status updated successfully", "task_id": update.task_id}
 
+def _extract_creation_params(task: dict) -> dict:
+    """Normalize what the requestor chose at creation time (product, deploy,
+    framework, ...) so the UI can show it after the fact. The form values are
+    stored under metadata.original_arguments[.original_arguments].metadata."""
+    md = task.get("metadata") or {}
+    if isinstance(md, str):
+        try:
+            md = json.loads(md)
+        except Exception:
+            md = {}
+    src = md
+    node = md
+    for _ in range(3):  # assign_task -> async wrapper nests original_arguments deeper
+        node = (node.get("original_arguments") or {}) if isinstance(node, dict) else {}
+        if isinstance(node, dict) and isinstance(node.get("metadata"), dict):
+            src = node["metadata"]
+    def g(key):
+        for d in (src, md):
+            if isinstance(d, dict) and d.get(key) not in (None, "", [], {}):
+                return d[key]
+        return None
+    return {
+        "product_id": g("product_id"),
+        "deploy": g("deploy_after_implementation"),
+        "framework": g("framework"),
+        "language": g("programming_language"),
+        "requires_client": g("requires_client"),
+        "visual_assets": g("visual_assets"),
+        "acceptance": g("acceptance_criteria"),
+        "business_context": g("business_context"),
+    }
+
+
 async def fetch_tasks_from_it_lead():
     """Fetch actual tasks from IT Lead server's task storage"""
     logger.info("Fetching tasks from IT Lead server")
@@ -1064,7 +1272,8 @@ async def fetch_tasks_from_it_lead():
                                 "progress": task.get("progress_percentage", 0),
                                 "git_url": metadata.get("git_url"),
                                 "deployment_url": metadata.get("deployment_url"),
-                                "storage_type": metadata.get("storage_type")
+                                "storage_type": metadata.get("storage_type"),
+                                "creation_params": _extract_creation_params(task)
                             })
                     return formatted_tasks
                 else:
@@ -1136,6 +1345,19 @@ async def get_tasks():
     if not tasks:
         logger.info("No tasks retrieved from IT Lead server, returning empty list")
         return []
+
+    # resolve product_id -> product name once, for the creation-params view
+    if any((t.get("creation_params") or {}).get("product_id") for t in tasks):
+        try:
+            res = await _it_lead_tool("list_products", {})
+            names = {p["id"]: p["name"] for p in (res.get("products") or [])}
+            for t in tasks:
+                cp = t.get("creation_params") or {}
+                if cp.get("product_id"):
+                    cp["product_name"] = names.get(cp["product_id"],
+                                                   f"#{cp['product_id']}")
+        except Exception as e:
+            logger.warning(f"product name resolution failed: {e}")
 
     return tasks
 
@@ -1975,7 +2197,8 @@ def _results_dir(task_id: str) -> str:
         pass
     d = os.path.join(repo, "results", task_id)
     if not os.path.isdir(d):
-        d = f"/root/qwen/base/mcp-results/results/{task_id}"
+        d = os.path.join((os.environ.get("BASE_DIR") or str(Path(__file__).resolve().parents[3])),
+                         "mcp-results", "results", task_id)
     return d
 
 

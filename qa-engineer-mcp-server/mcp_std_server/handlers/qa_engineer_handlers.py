@@ -17,8 +17,14 @@ from typing import Dict, Any
 
 from .server_handlers import McpServerHandlers
 
-DEFAULT_RESULTS_REPO = os.environ.get(
-    "MCP_GIT_REPO_URL", "ssh://sorokin@192.168.51.187/home/sorokin/mcp-results.git")
+def results_repo_url():
+    """ssh-url of the results repository; required, no silent default."""
+    url = (os.environ.get("MCP_GIT_REPO_URL") or "").strip()
+    if not url:
+        raise RuntimeError(
+            "MCP_GIT_REPO_URL is not set - add the results repo url (ssh url, or a local path git can clone) "
+            "repo to .env (e.g. ssh://user@host/home/user/mcp-results.git or /srv/mcp-results.git)")
+    return url
 
 
 class QaEngineerServerHandlers(McpServerHandlers):
@@ -135,7 +141,7 @@ class QaEngineerServerHandlers(McpServerHandlers):
         # used to fail the smoke at stage=fetch for perfectly good code.
         try:
             subprocess.run(["git", "clone", "--depth", "1", "--filter=blob:none",
-                            "--sparse", "-q", DEFAULT_RESULTS_REPO, workdir],
+                            "--sparse", "-q", results_repo_url(), workdir],
                            check=True, capture_output=True, timeout=180)
             subprocess.run(["git", "-C", workdir, "sparse-checkout", "set",
                             f"results/{uuid}"],
@@ -143,7 +149,7 @@ class QaEngineerServerHandlers(McpServerHandlers):
         except Exception:
             shutil.rmtree(workdir, ignore_errors=True)
             os.makedirs(workdir)
-            subprocess.run(["git", "clone", "--depth", "1", DEFAULT_RESULTS_REPO, workdir],
+            subprocess.run(["git", "clone", "--depth", "1", results_repo_url(), workdir],
                            check=True, capture_output=True, timeout=300)
         result_dir = os.path.join(workdir, "results", uuid)
         if not os.path.isdir(result_dir):
@@ -328,11 +334,31 @@ When unsure, verdict=pass and put the doubt into issues.
                     if ra:
                         instruction += ("\nRequestor-provided values (authoritative, use them "
                                         "in env/run command as needed):\n" + ra)
+                    if ra and "Sample data attached" in ra:
+                        instruction += (
+                            '\nThe task ships REAL sample files (passport above). '
+                            'The artifact tree contains them under input/ (with '
+                            'input/passport.json). Smoke steps MUST run the artifact '
+                            'against these actual files and assert on their known '
+                            'properties from the passport - never on invented data.')
                     instruction += (
                         '\nIf the artifact cannot be run or tested without details absent from '
                         'the code (external backend URL, API key, model name, test dataset), '
                         'add "need_info": [{"field": "UPPER_SNAKE", "question": "...", '
                         '"why": "..."}] (max 3) to your JSON. Never guess secrets.')
+                    instruction += (
+                        '\nDEPLOY IMAGE CONSTRAINT: the container is python:3.11-slim - it '
+                        'has python+pip but NO node/npm/yarn. The "install" field may only '
+                        'contain commands that work there (e.g. pip install -r '
+                        'requirements.txt). If the repo already ships prebuilt frontend '
+                        'output (dist/ or build/ committed), do NOT add any npm build step '
+                        'to install - run the server directly so it serves the prebuilt '
+                        'bundle.')
+                    instruction += (
+                        '\nIf the artifact contains openspec/changes/*/specs or '
+                        'openspec/specs directories, derive the healthcheck/smoke '
+                        'expectations from their WHEN/THEN scenarios (visible UI '
+                        'effects of the scenarios, checked against the running app).')
                     ok, text, err = opencode_agent(
                         "contract-planner", result_dir,
                         instruction,

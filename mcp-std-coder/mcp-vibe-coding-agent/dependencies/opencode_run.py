@@ -39,6 +39,18 @@ def _serve_up(timeout=3):
     return cfg if _health["ok"] else None
 
 
+def abort_session(sid: str) -> bool:
+    """Delete (abort) a running serve session; the poll loops then error out
+    and the caller unwinds. Used by operator-initiated task cancellation."""
+    url, pw = _serve_cfg()
+    try:
+        r = requests.delete(url + f"/api/session/{sid}",
+                            auth=("opencode", pw), timeout=15)
+        return r.status_code < 400
+    except Exception:
+        return False
+
+
 def _via_serve(agent, workdir, prompt, session, timeout, model):
     """Returns (text, err)."""
     url, pw = _serve_cfg()
@@ -156,7 +168,11 @@ def _via_cli(agent, workdir, prompt, session, timeout, model):
 
 
 def opencode_agent(agent, workdir, prompt, session=None, timeout=420, model=None):
-    """Run an opencode agent session in workdir. Returns (ok, text, err)."""
+    """Run an opencode agent session in workdir. Returns (ok, text, err).
+    The err field also records a CLI fallback: the CLI runs in its own child
+    serve, so the main serve's SSE stream goes silent and the task looks dead
+    in the UI while it is actually working."""
+    serve_note = ""
     if _serve_up():
         text, err = _via_serve(agent, workdir, prompt, session, timeout, model)
         if text is not None:
@@ -164,7 +180,13 @@ def opencode_agent(agent, workdir, prompt, session=None, timeout=420, model=None
         if os.environ.get("OPENCODE_FALLBACK", "1") == "0":
             return False, "", f"serve: {err}"
         # HTTP failed -> CLI fallback below
+        serve_note = f"cli-fallback (serve: {str(err)[:120]})"
+    else:
+        serve_note = "cli (serve not up)"
     ok, text, cerr = _via_cli(agent, workdir, prompt, session, timeout, model)
+    if serve_note:
+        print(f"⚠️ opencode {serve_note} for agent {agent}", flush=True)
+        cerr = f"{serve_note}{'; ' + cerr if cerr else ''}"
     return ok, text, cerr
 
 

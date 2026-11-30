@@ -11,6 +11,7 @@ R1/R2 wait in retro_proposals (status=proposed) and surface in the UI bell.
 The proposer NEVER edits gates, security rules or its own scoring - and the
 eval files are outside its reach by construction.
 """
+from pathlib import Path
 import json
 import os
 import re
@@ -18,13 +19,12 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 
-import psycopg2
 import requests
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from observer import DB, _j  # noqa: E402
+from observer import DB, _j, connect  # noqa: E402
 
-REPO = "/root/qwen/base"
+REPO = (os.environ.get("BASE_DIR") or str(Path(__file__).resolve().parents[1]))
 ALLOWED = {"note": "R0", "agents_md": "R1", "planner": "R1", "hire": "R2"}
 
 
@@ -129,7 +129,7 @@ def auto_apply_note(title, patch_text):
 
 
 def main():
-    conn = psycopg2.connect(**DB)
+    conn, _backend = connect(**DB)
     cur = conn.cursor()
     cur.execute("CREATE TABLE IF NOT EXISTS retro_proposals("
                 "id serial PRIMARY KEY, ts timestamptz DEFAULT now(), title text, "

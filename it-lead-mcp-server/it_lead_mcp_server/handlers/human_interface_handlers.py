@@ -2,7 +2,9 @@
 Human Interface Handlers for IT Lead MCP Server
 Implements human interface capabilities for software development teams
 """
+from pathlib import Path
 import json
+import os
 import time
 import datetime
 from typing import Dict, Any, List, Optional
@@ -46,6 +48,39 @@ class HumanInterfaceHandlers:
                         "priority": {"type": "string", "enum": ["low", "medium", "high", "critical"], "description": "Priority for the rework", "default": "medium"}
                     },
                     "required": ["task_id", "issue_description"]
+                }
+            },
+            {
+                "name": "cancel_task",
+                "description": "Stop an active task (submitted/in_progress/review/"
+                               "awaiting_input/rework_in_progress/needs_revision): "
+                               "marks it cancelled and aborts the coder's running "
+                               "opencode build session. Cancelled is terminal - the "
+                               "unwinding pipeline will not mark it failed.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"task_id": {"type": "string"}},
+                    "required": ["task_id"]
+                }
+            },
+            {
+                "name": "restart_task",
+                "description": "Restart a failed/needs_revision task from a sensible step "
+                               "without redoing the whole pipeline: 'auto' infers the "
+                               "failed step from artifacts/activity; 'build' resumes the "
+                               "coder (live opencode workspace) or rebuilds from the "
+                               "artifact tree; 'gates' reruns QA/security/docs on the "
+                               "existing artifact; 'deploy' reruns only deployment.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "task_id": {"type": "string", "description": "Task to restart"},
+                        "from_step": {"type": "string",
+                                      "enum": ["auto", "build", "gates", "deploy"],
+                                      "description": "Step to restart from",
+                                      "default": "auto"}
+                    },
+                    "required": ["task_id"]
                 }
             },
             {
@@ -156,6 +191,19 @@ class HumanInterfaceHandlers:
                 "inputSchema": {"type": "object", "properties": {}}
             },
             {
+                "name": "list_product_files",
+                "description": "Read-only file listing of a product mirror (main).",
+                "inputSchema": {"type": "object", "properties": {
+                    "id": {"type": "integer"}}, "required": ["id"]}
+            },
+            {
+                "name": "get_product_file",
+                "description": "Read one text file from a product mirror (capped).",
+                "inputSchema": {"type": "object", "properties": {
+                    "id": {"type": "integer"},
+                    "path": {"type": "string"}}, "required": ["id", "path"]}
+            },
+            {
                 "name": "import_product",
                 "description": "Create a product mirror on the artifact host from "
                                "a git URL or a results/<task_id> seed.",
@@ -163,7 +211,10 @@ class HumanInterfaceHandlers:
                     "name": {"type": "string"},
                     "description": {"type": "string"},
                     "source_url": {"type": "string"},
-                    "seed_task_id": {"type": "string"}},
+                    "seed_task_id": {"type": "string"},
+                    "readonly": {"type": "boolean",
+                                 "description": "upstream is pull-only (third-party "
+                                                "repo we can never push to)"}},
                     "required": ["name"]}
             },
             {
@@ -176,6 +227,36 @@ class HumanInterfaceHandlers:
                     "private": {"type": "boolean"},
                     "confirm": {"type": "string"}},
                     "required": ["id", "confirm"]}
+            },
+            {
+                "name": "check_upstream",
+                "description": "Read-only diagnosis of a product mirror vs its "
+                               "upstream (imported source or GitHub): verdict "
+                               "(up_to_date/behind/ahead_only/diverged), commit "
+                               "lists, diffstat, rollback tags.",
+                "inputSchema": {"type": "object", "properties": {
+                    "id": {"type": "integer"}}, "required": ["id"]}
+            },
+            {
+                "name": "pull_upstream",
+                "description": "Human-only: apply upstream into the product mirror. "
+                               "mode: ff | merge | rebase | overwrite (overwrite "
+                               "discards our commits, needs confirm=product name). "
+                               "Mirror is tagged pre-sync-<ts> before any change.",
+                "inputSchema": {"type": "object", "properties": {
+                    "id": {"type": "integer"},
+                    "mode": {"type": "string", "enum": ["ff", "merge", "rebase",
+                                                        "overwrite"]},
+                    "confirm": {"type": "string"}},
+                    "required": ["id", "mode"]}
+            },
+            {
+                "name": "rollback_upstream",
+                "description": "Human-only: reset the product mirror's main back "
+                               "to a pre-sync-<ts> tag (undo a bad pull).",
+                "inputSchema": {"type": "object", "properties": {
+                    "id": {"type": "integer"},
+                    "tag": {"type": "string"}}, "required": ["id", "tag"]}
             },
             {
                 "name": "get_pipeline_alerts",
@@ -256,6 +337,15 @@ class HumanInterfaceHandlers:
             return self._escalate_to_human(arguments)
         elif tool_name == "request_task_rework":
             return self._request_task_rework(arguments)
+        elif tool_name == "restart_task":
+            return self._restart_task(arguments)
+        elif tool_name == "cancel_task":
+            if not self.task_assignment_manager:
+                return {"success": False, "error": "task assignment manager unavailable"}
+            task_id = arguments.get("task_id", "")
+            if not task_id:
+                return {"success": False, "error": "task_id required"}
+            return self.task_assignment_manager.cancel_task(task_id)
         elif tool_name == "answer_clarification":
             return self._answer_clarification(arguments)
         elif tool_name == "get_pending_clarifications":
@@ -285,12 +375,22 @@ class HumanInterfaceHandlers:
             from ..utils import products
             return {"success": True,
                     "products": products.list_products(self.task_storage.connection)}
+        elif tool_name == "list_product_files":
+            from ..utils import products
+            return products.list_product_files(
+                self.task_storage.connection, int(arguments.get("id", 0)))
+        elif tool_name == "get_product_file":
+            from ..utils import products
+            return products.get_product_file(
+                self.task_storage.connection, int(arguments.get("id", 0)),
+                arguments.get("path", ""))
         elif tool_name == "import_product":
             from ..utils import products
             return products.import_product(
                 self.task_storage.connection,
                 arguments.get("name", ""), arguments.get("description", ""),
-                arguments.get("source_url", ""), arguments.get("seed_task_id", ""))
+                arguments.get("source_url", ""), arguments.get("seed_task_id", ""),
+                readonly=bool(arguments.get("readonly")))
         elif tool_name == "publish_product":
             from ..utils import products
             return products.publish_product(
@@ -299,6 +399,20 @@ class HumanInterfaceHandlers:
                 bool(arguments.get("private", True)),
                 arguments.get("confirm", ""),
                 bool(arguments.get("force", False)))
+        elif tool_name == "check_upstream":
+            from ..utils import products
+            return products.check_upstream(
+                self.task_storage.connection, int(arguments.get("id", 0)))
+        elif tool_name == "pull_upstream":
+            from ..utils import products
+            return products.pull_upstream(
+                self.task_storage.connection, int(arguments.get("id", 0)),
+                arguments.get("mode", "ff"), arguments.get("confirm", ""))
+        elif tool_name == "rollback_upstream":
+            from ..utils import products
+            return products.rollback_upstream(
+                self.task_storage.connection, int(arguments.get("id", 0)),
+                arguments.get("tag", ""))
         elif tool_name == "request_self_fix":
             from ..utils import self_fix
             return self_fix.file_self_fix(
@@ -469,6 +583,16 @@ class HumanInterfaceHandlers:
                 "urgency": "medium",
                 "recommended_action": "No recommendation due to error"
             }
+
+    def _restart_task(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        """Restart a failed/stale task from a chosen step (see TaskAssignmentManager.restart_task)."""
+        if not self.task_assignment_manager:
+            return {"success": False, "error": "task assignment manager unavailable"}
+        task_id = arguments.get("task_id", "")
+        if not task_id:
+            return {"success": False, "error": "task_id required"}
+        return self.task_assignment_manager.restart_task(
+            task_id, arguments.get("from_step", "auto"))
 
     def _request_task_rework(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
         """Request rework on a completed task that is not acceptable"""
@@ -644,6 +768,7 @@ class HumanInterfaceHandlers:
                                 "id": c.get("id"), "field": c.get("field"),
                                 "question": c.get("question"), "why": c.get("why"),
                                 "asked_by": c.get("asked_by"),
+                                "image": c.get("image") or "",
                                 "asked_at": c.get("asked_at")})
         return {"success": True, "clarifications": out}
 
@@ -714,8 +839,9 @@ class HumanInterfaceHandlers:
     def _approve_retro_proposal(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
         try:
             import sys as _sys
-            if "/root/qwen/base/retro" not in _sys.path:
-                _sys.path.insert(0, "/root/qwen/base/retro")
+            BASE_DIR = (os.environ.get("BASE_DIR") or str(Path(__file__).resolve().parents[3]))
+            if BASE_DIR + "/retro" not in _sys.path:
+                _sys.path.insert(0, BASE_DIR + "/retro")
             from applier import apply_proposal
             return apply_proposal(int(arguments.get("id", 0)),
                                   manager=self.task_assignment_manager)
@@ -725,8 +851,9 @@ class HumanInterfaceHandlers:
     def _reject_retro_proposal(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
         try:
             import sys as _sys
-            if "/root/qwen/base/retro" not in _sys.path:
-                _sys.path.insert(0, "/root/qwen/base/retro")
+            BASE_DIR = (os.environ.get("BASE_DIR") or str(Path(__file__).resolve().parents[3]))
+            if BASE_DIR + "/retro" not in _sys.path:
+                _sys.path.insert(0, BASE_DIR + "/retro")
             from applier import reject_proposal
             return reject_proposal(int(arguments.get("id", 0)),
                                    str(arguments.get("reason", "")))

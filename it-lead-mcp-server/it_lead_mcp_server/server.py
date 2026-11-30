@@ -191,8 +191,12 @@ class ItLeadMcpServer:
                     _adv = self.host
                 elif not _adv:
                     try:
-                        _s = _sock.socket()
-                        _s.connect(("10.255.255.255", 1))
+                        _s = _sock.socket(_sock.AF_INET, _sock.SOCK_DGRAM)
+                        # UDP connect sends nothing - it only resolves the
+                        # source route. A TCP connect here blackholes (and
+                        # hangs ~2 min in SYN_SENT) on hosts whose gateway
+                        # drops unrouted SYNs instead of refusing them.
+                        _s.connect((self.registry_host or "127.0.0.1", 1))
                         _adv = _s.getsockname()[0]
                         _s.close()
                     except Exception:
@@ -238,26 +242,28 @@ class ItLeadMcpServer:
                     if response.status_code == 200:
                         break
                 except Exception as e:
-                    if attempt == 23:
-                        raise
+                    pass  # registry may still be booting; heartbeat re-registers
                 _t.sleep(5)
-            print(f"DEBUG: Registration response status: {response.status_code}")
-            print(f"DEBUG: Registration response text: {response.text}")
+            if response is not None:
+                print(f"DEBUG: Registration response status: {response.status_code}")
 
-            if response.status_code == 200:
-                print(f"Successfully registered IT Lead server with registry at {self.registry_host}:{self.registry_port}")
-
-                # Initialize remote heartbeat manager to maintain registration
-                registry_base_url = f"http://{self.registry_host}:{self.registry_port}"
-                self.remote_heartbeat_manager = RemoteHeartbeatManager(
-                    registry_url=registry_base_url,
-                    service_info=self.service_info,
-                    heartbeat_interval=30,  # Every 30 seconds
-                    max_age_minutes=10      # Registry considers service stale after 10 minutes
-                )
-                self.remote_heartbeat_manager.start()
+            if response is not None and response.status_code == 200:
+                print(f"Successfully registered with registry at {self.registry_host}:{self.registry_port}")
             else:
-                print(f"Failed to register with registry: {response.status_code} - {response.text}")
+                print("Initial registration did not succeed; heartbeat will keep retrying")
+
+            # Start the heartbeat regardless of the first attempt's outcome:
+            # it re-registers every 30s, so a boot-race where the registry was
+            # not yet listening self-heals instead of leaving this service
+            # invisible in the TEAM view until a manual restart.
+            registry_base_url = f"http://{self.registry_host}:{self.registry_port}"
+            self.remote_heartbeat_manager = RemoteHeartbeatManager(
+                registry_url=registry_base_url,
+                service_info=self.service_info,
+                heartbeat_interval=30,  # Every 30 seconds
+                max_age_minutes=10      # Registry considers service stale after 10 minutes
+            )
+            self.remote_heartbeat_manager.start()
 
         except ImportError:
             print("Warning: 'requests' library not available. Install it to enable auto-registration with registry.")
@@ -520,8 +526,8 @@ def main():
                        help='Maximum number of concurrent requests (default: 10)')
     # LLM Configuration
     parser.add_argument('--llm-provider-url',
-                       default='http://192.168.51.237:1234/v1/chat/completions',
-                       help='URL for the LLM provider (default: http://192.168.51.237:1234/v1/chat/completions)')
+                       default=None,
+                       help='URL for the LLM provider (set LLM_PROVIDER_URL in .env)')
     parser.add_argument('--llm-model',
                        default=None,  # MUST be set in .env file, no hardcoded default
                        help='LLM model name - MUST be configured in .env file')
@@ -530,6 +536,8 @@ def main():
                        help='Directory to keep prompts (default: current directory)')
 
     args = parser.parse_args()
+    if not args.llm_provider_url:
+        parser.error('--llm-provider-url is required (set LLM_PROVIDER_URL in .env)')
 
     # Convert localhost to 127.0.0.1 to avoid IPv6 resolution issues
     postgres_host = args.postgres_host

@@ -14,7 +14,8 @@ class Settings(BaseSettings):
     host: str = "127.0.0.1"
 
     # LM Studio configuration
-    llm_base_url: str = "http://192.168.51.105:8081/v1"
+    llm_base_url: str = (os.environ.get("LLM_BASE_URL") or os.environ.get("OPENCODE_BASE_URL")
+                         or os.environ.get("LLM_PROVIDER_URL", "").replace("/chat/completions", "") or "")
     llm_model: Optional[str] = None  # REQUIRED from config
 
     # PostgreSQL configuration for persistent task storage
@@ -29,3 +30,14 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
+
+
+def results_repo_url():
+    """ssh-url of the results repository (settings override, then env).
+    Required: a silent default would push customer artifacts elsewhere."""
+    url = (settings.mcp_git_repo_url or os.environ.get("MCP_GIT_REPO_URL") or "").strip()
+    if not url:
+        raise RuntimeError(
+            "MCP_GIT_REPO_URL is not set - add the results repo url (ssh url, or a local path git can clone) "
+            "repo to .env (e.g. ssh://user@host/home/user/mcp-results.git or /srv/mcp-results.git)")
+    return url

@@ -9,3 +9,11 @@
 For JavaScript tasks, submit complete runnable code that satisfies every QA check, not only syntax: include all required files, exports, tests/fixtures, and no placeholders; run local syntax/lint and the task's acceptance command before handoff. [ui-dogfood-1795100260, selffix-1795107079] (retro #6)
 
 For self-fix/M6 tasks, edit only files explicitly listed in the task, make minimal targeted changes, do not add dependencies or modify package.json unless the task explicitly requires it; if broader changes are needed, stop and request scope approval. [selffix-1795109801, selffix-1795107079] (retro #5)
+
+- Перед submit прогони все обязательные QA-проверки (syntax, completeness, tests/lint), а не только validate_artifact; если проверка падает или отсутствует required test/metadata, исправь или верни blocker. [ui-dogfood-1795100260, selffix-1795107079] (retro #10)
+
+- Для self-fix/M6 правь только явно выданные файлы; не добавляй зависимости и не меняй package.json/requirements без явного требования; если фикс невозможен без этого, верни blocker с точной причиной и файлом. [selffix-1795201829, selffix-1795201812, selffix-1795109801, selffix-1795107079] (retro #8)
+
+При self-fix M6 меняй только явно выданные файлы, минимально адресно; не добавляй зависимости и не правь package.json без крайней необходимости; если требуется изменение вне файлов — остановись и запроси уточнение. selffix-1795201829, selffix-1795201812, selffix-1795214025 (retro #11)
+
+Перед сдачей задачи всегда создавай и коммить требуемый артефакт result.py/result.js/result.html согласно типу задачи и локально запускай validate_artifact/smoke_run; не отправляй в QA без файла результата. task-1795676409000 (retro #13)

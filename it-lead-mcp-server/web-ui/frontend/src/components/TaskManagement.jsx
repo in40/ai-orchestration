@@ -35,12 +35,49 @@ import {
   Link,
   Tooltip
 } from '@mui/material';
-import { Add as AddIcon, Edit as EditIcon, History as HistoryIcon, Delete as DeleteIcon, OpenInNew as OpenInNewIcon, Close as CloseIcon, Description as DescriptionIcon, Launch as LaunchIcon, Refresh as RefreshIcon, Build as BuildIcon, RestartAlt as RestartAltIcon, Visibility as VisibilityIcon, ContentCopy as CopyIcon, Archive as ArchiveIcon, Unarchive as UnarchiveIcon } from '@mui/icons-material';
+import { Add as AddIcon, Edit as EditIcon, History as HistoryIcon, Delete as DeleteIcon, OpenInNew as OpenInNewIcon, Close as CloseIcon, Description as DescriptionIcon, Launch as LaunchIcon, Refresh as RefreshIcon, Build as BuildIcon, RestartAlt as RestartAltIcon, Visibility as VisibilityIcon, ContentCopy as CopyIcon, Archive as ArchiveIcon, Unarchive as UnarchiveIcon, StopCircle as StopIcon } from '@mui/icons-material';
 import axios from 'axios';
 
 // Import enhanced AddTaskForm component
 import AddTaskForm from './enhanced/AddTaskForm';
 import PageHeader from './PageHeader';
+
+// Native attachments shipped with the task (photos): thumbnails + download.
+const TaskAttachments = ({ taskId }) => {
+  const [files, setFiles] = useState([]);
+  useEffect(() => {
+    let alive = true;
+    axios.get(`/api/tasks/${taskId}/attachments`)
+      .then(r => { if (alive) setFiles(r.data.files || []); })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, [taskId]);
+  if (!files.length) return null;
+  return (
+    <Box sx={{ mt: 2 }}>
+      <Typography variant="subtitle2" gutterBottom>
+        Файлы запросившего ({files.length})
+      </Typography>
+      <Box sx={{ display: 'flex', gap: 1, flexWrap: 'wrap' }}>
+        {files.map(f => (
+          <Link key={f.name} href={`/api/tasks/${taskId}/attachments/${encodeURIComponent(f.name)}`}
+                underline="none" title={`${f.name} (${Math.round(f.size / 1024)} КБ)`}>
+            <Box sx={{ textAlign: 'center' }}>
+              <Box component="img" src={`/api/tasks/${taskId}/attachments/${encodeURIComponent(f.name)}`}
+                   alt={f.name}
+                   sx={{ width: 96, height: 96, objectFit: 'cover', borderRadius: 1,
+                        border: 1, borderColor: 'divider', display: 'block' }} />
+              <Typography variant="caption" color="text.secondary" noWrap
+                          sx={{ maxWidth: 96, display: 'block' }}>
+                {f.name.replace(/^\d+-/, '')}
+              </Typography>
+            </Box>
+          </Link>
+        ))}
+      </Box>
+    </Box>
+  );
+};
 
 const TaskManagement = () => {
   const [tasks, setTasks] = useState([]);
@@ -184,10 +221,26 @@ const TaskManagement = () => {
   // Submit enhanced task with full metadata
   const handleEnhancedTaskSubmit = async (taskData) => {
     try {
-      await axios.post('/api/tasks/assign', {
+      const tid = taskData.task_id || taskData.id || `task-${Date.now()}`;
+      const assignRes = await axios.post('/api/tasks/assign', {
         ...taskData,
-        id: taskData.id || `task-${Date.now()}`
+        id: tid
       });
+      // the backend echoes the id it actually created - trust it for uploads
+      const realTid = assignRes.data?.task_id || tid;
+
+      // native attachments: upload right after the task exists
+      const files = (taskData.attachments || []).filter(f => f instanceof File);
+      for (const f of files) {
+        try {
+          const fd = new FormData();
+          fd.append('file', f);
+          await axios.post(`/api/tasks/${realTid}/attachments`, fd,
+            { headers: { 'Content-Type': 'multipart/form-data' } });
+        } catch (e) {
+          alert(`Файл ${f.name} не загружен: ${e.response?.data?.detail || e.message}`);
+        }
+      }
 
       // Refresh tasks from server to show assigned status and routing results
       const response = await axios.get('/api/tasks');
@@ -282,9 +335,38 @@ const TaskManagement = () => {
     }
   };
 
+  // /api/tasks maps task_id -> id and drops the `archived` column, so
+  // task.task_id was undefined: every "В архив..." click POSTed to
+  // /api/tasks/undefined/archive, matched no row (success:false, HTTP 200)
+  // and the UI never changed -> "кнопки не работают".
+  const tidOf = (t) => (t ? (t.task_id || t.id) : '');
+
+  // The list endpoint does not expose `archived`, so remember toggles per
+  // browser (localStorage). If the backend starts returning the flag, it wins.
+  const ARCHIVE_LS_KEY = 'archivedTaskIds';
+  const loadArchivedIds = () => {
+    try { return new Set(JSON.parse(localStorage.getItem(ARCHIVE_LS_KEY) || '[]')); }
+    catch (e) { return new Set(); }
+  };
+  const [archivedIds, setArchivedIds] = useState(loadArchivedIds);
+  const markArchived = (tid, archived) => {
+    const next = new Set(archivedIds);
+    if (archived) next.add(tid); else next.delete(tid);
+    setArchivedIds(next);
+    try { localStorage.setItem(ARCHIVE_LS_KEY, JSON.stringify([...next])); } catch (e) { /* private mode */ }
+  };
+  const isArchived = (t) => (typeof t.archived === 'boolean' ? t.archived : archivedIds.has(tidOf(t)));
+
   const doArchive = async (task) => {
+    const tid = tidOf(task);
+    const next = !isArchived(task);
     try {
-      await axios.post(`/api/tasks/${task.task_id}/archive`, { archived: !task.archived });
+      const r = await axios.post(`/api/tasks/${encodeURIComponent(tid)}/archive`, { archived: next });
+      if (r.data && r.data.success === false) {
+        alert('Не удалось: задача не найдена (' + tid + ')');
+        return;
+      }
+      markArchived(tid, next);
       const response = await axios.get('/api/tasks');
       setTasks(response.data);
     } catch (err) {
@@ -294,7 +376,7 @@ const TaskManagement = () => {
 
   const doDelete = async () => {
     try {
-      const r = await axios.post(`/api/tasks/${delTask.task_id}/delete`,
+      const r = await axios.post(`/api/tasks/${encodeURIComponent(tidOf(delTask))}/delete`,
         { confirm: delWord });
       if (r.data && r.data.success === false) {
         alert('Не удалено: ' + r.data.error);
@@ -335,6 +417,46 @@ const TaskManagement = () => {
     } catch (err) {
       console.error("Error redeploying task:", err);
       alert(`Failed to redeploy: ${err.response?.data?.detail || 'Unknown error'}`);
+    }
+  };
+
+  const handleCancel = async (task) => {
+    const taskId = task.task_id || task.id;
+    if (!window.confirm(
+        `Stop task ${taskId}?\n` +
+        'The running coder build session will be aborted and the task marked ' +
+        'cancelled. You can restart it later from the failed step.')) return;
+    try {
+      const response = await axios.post(`/api/tasks/${taskId}/cancel`);
+      const res = response.data?.result || {};
+      alert(res.session_aborted
+        ? 'Задача остановлена, сборка прервана.'
+        : 'Задача помечена остановленной (живой сборочной сессии не найдено).');
+      const tasksResponse = await axios.get('/api/tasks');
+      setTasks(tasksResponse.data);
+    } catch (err) {
+      console.error("Error cancelling task:", err);
+      alert(`Failed to stop: ${err.response?.data?.detail || 'Unknown error'}`);
+    }
+  };
+
+  const handleRestart = async (task) => {
+    const taskId = task.task_id || task.id;
+    if (!window.confirm(
+        `Restart task ${taskId} from the failed step?\n` +
+        'The pipeline picks the step automatically: coder session resume / ' +
+        'rebuild from artifact, gates rerun, or redeploy - whatever did not ' +
+        'complete. Nothing is rebuilt twice.')) return;
+    try {
+      const response = await axios.post(`/api/tasks/${taskId}/restart`, { from_step: 'auto' });
+      const res = response.data?.result || {};
+      alert(`Restarting from "${res.restarted_from || 'auto'}"` +
+            (res.workspace ? ' (coder workspace resumed)' : ''));
+      const tasksResponse = await axios.get('/api/tasks');
+      setTasks(tasksResponse.data);
+    } catch (err) {
+      console.error("Error restarting task:", err);
+      alert(`Failed to restart: ${err.response?.data?.detail || 'Unknown error'}`);
     }
   };
 
@@ -445,7 +567,7 @@ const TaskManagement = () => {
                   </TableRow>
                 </TableHead>
                 <TableBody>
-                  {tasks.filter(t => showArchived || !t.archived).map((task) => (
+                  {tasks.filter(t => showArchived || !isArchived(t)).map((task) => (
                     <TableRow
                       key={task.id}
                       sx={{ '&:last-child td, &:last-child th': { border: 0 } }}
@@ -541,6 +663,32 @@ const TaskManagement = () => {
                           <BuildIcon />
                         </IconButton>
                       )}
+                      {/* Stop button: abort an active build/gate run (cancelled
+                          is terminal; the task can be restarted later) */}
+                      {['submitted', 'in_progress', 'review', 'awaiting_input',
+                        'rework_in_progress'].includes(task.status) && (
+                        <IconButton
+                          color="error"
+                          aria-label="stop task"
+                          onClick={() => handleCancel(task)}
+                          title="Stop task (cancel run)"
+                        >
+                          <StopIcon />
+                        </IconButton>
+                      )}
+                      {/* Restart-from-failed-step: cheap retry that reuses the
+                          opencode workspace / built artifact instead of redoing
+                          the whole pipeline (backend infers the failed step) */}
+                      {['failed', 'needs_revision', 'cancelled'].includes(task.status) && (
+                        <IconButton
+                          color="success"
+                          aria-label="restart from failed step"
+                          onClick={() => handleRestart(task)}
+                          title="Restart from failed step"
+                        >
+                          <RefreshIcon />
+                        </IconButton>
+                      )}
                       {/* Request Rework Button - completed/failed/rejected tasks can all be
                           reworked: needs_revision means a gate rejected the artifact and the
                           requestor's next move IS a rework (backend allows it too) */}
@@ -570,12 +718,12 @@ const TaskManagement = () => {
                         <HistoryIcon />
                       </IconButton>
                       <IconButton
-                        color={task.archived ? 'action' : 'default'}
+                        color={isArchived(task) ? 'action' : 'default'}
                         aria-label="archive task"
                         onClick={() => doArchive(task)}
-                        title={task.archived ? 'Вернуть из архива' : 'В архив (скрыть, без потерь)'}
+                        title={isArchived(task) ? 'Вернуть из архива' : 'В архив (скрыть, без потерь)'}
                       >
-                        {task.archived ? <UnarchiveIcon /> : <ArchiveIcon />}
+                        {isArchived(task) ? <UnarchiveIcon /> : <ArchiveIcon />}
                       </IconButton>
                       <IconButton
                         color="error"
@@ -723,10 +871,10 @@ const TaskManagement = () => {
                         variant="outlined"
                         size="small"
                         startIcon={<OpenInNewIcon />}
-                        href={selectedTaskHistory.git_url.replace('ssh://', 'http://').replace(/:\d+/, '')}
+                        href={(selectedTaskHistory.git_url || '').replace('ssh://', 'http://').replace(/:\d+/, '')}
                         target="_blank"
                         rel="noopener noreferrer"
-                        disabled={!selectedTaskHistory.git_url.includes('192.168.51')}
+                        disabled={!/^(ssh|https?):\/\//.test(selectedTaskHistory.git_url || '')}
                       >
                         Git Server Web
                       </Button>
@@ -1160,6 +1308,34 @@ const TaskManagement = () => {
           }}>
             {detailTask?.description || '(no description)'}
           </Box>
+          {(() => {
+            const cp = detailTask?.creation_params || {};
+            const rows = [
+              ['Продукт', cp.product_name ? `${cp.product_name} (#${cp.product_id})` : 'с нуля (без продукта)'],
+              ['Deploy после сборки', cp.deploy ? 'да' : 'нет'],
+              ['Язык / стек', cp.language || '—'],
+              ['Framework', cp.framework || '—'],
+              ['Нужен клиент', cp.requires_client ? 'да' : 'нет'],
+              ['Картинки для UI', ({ generate: 'разрешена генерация', forbid: 'запрещена' })[cp.visual_assets] || 'на усмотрение кодера'],
+              ['Acceptance', cp.acceptance || '—'],
+            ];
+            return (
+              <Box sx={{ mt: 2 }}>
+                <Typography variant="subtitle2" gutterBottom>Параметры создания</Typography>
+                <Table size="small">
+                  <TableBody>
+                    {rows.map(([k, v]) => (
+                      <TableRow key={k}>
+                        <TableCell sx={{ border: 0, pl: 0, color: 'text.secondary', width: 180 }}>{k}</TableCell>
+                        <TableCell sx={{ border: 0, wordBreak: 'break-word' }}>{String(v)}</TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </Box>
+            );
+          })()}
+          {detailTask?.id && <TaskAttachments taskId={detailTask.id} />}
           {(detailTask?.git_url || detailTask?.deployment_url) && (
             <Box sx={{ mt: 2, display: 'flex', flexDirection: 'column', gap: 1 }}>
               {[
@@ -1191,10 +1367,10 @@ const TaskManagement = () => {
         <DialogContent dividers>
           <Alert severity="error" sx={{ mb: 1 }}>
             Строка уйдёт в tasks_trash, рабочие файлы (/tmp, скриншоты) и
-            results/{delTask?.task_id} будут стёрты. Продукты (зеркала/GitHub) не пострадают.
+            results/{tidOf(delTask)} будут стёрты. Продукты (зеркала/GitHub) не пострадают.
           </Alert>
           <Typography variant="body2" sx={{ mb: 1 }}>
-            Для подтверждения введите имя задачи: <b>{delTask?.task_id}</b>
+            Для подтверждения введите имя задачи: <b>{tidOf(delTask)}</b>
           </Typography>
           <TextField fullWidth size="small" value={delWord}
             onChange={e => setDelWord(e.target.value)} />
@@ -1202,7 +1378,7 @@ const TaskManagement = () => {
         <DialogActions>
           <Button onClick={() => setDelTask(null)}>Отмена</Button>
           <Button variant="contained" color="error"
-            disabled={delWord !== delTask?.task_id} onClick={doDelete}>
+            disabled={delWord !== tidOf(delTask)} onClick={doDelete}>
             Удалить
           </Button>
         </DialogActions>

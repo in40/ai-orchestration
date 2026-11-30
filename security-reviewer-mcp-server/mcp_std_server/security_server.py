@@ -177,8 +177,12 @@ class SecurityReviewerMcpServer:
                     _adv = self.host
                 elif not _adv:
                     try:
-                        _s = _sock.socket()
-                        _s.connect(("10.255.255.255", 1))
+                        _s = _sock.socket(_sock.AF_INET, _sock.SOCK_DGRAM)
+                        # UDP connect sends nothing - it only resolves the
+                        # source route. A TCP connect here blackholes (and
+                        # hangs ~2 min in SYN_SENT) on hosts whose gateway
+                        # drops unrouted SYNs instead of refusing them.
+                        _s.connect((self.registry_host or "127.0.0.1", 1))
                         _adv = _s.getsockname()[0]
                         _s.close()
                     except Exception:
@@ -193,9 +197,9 @@ class SecurityReviewerMcpServer:
 
             # Prepare registration payload
             self.service_info = {
-                "id": f"team-management-server-{self.host}-{self.port}",
+                "id": f"security-reviewer-server-{self.host}-{self.port}",
                 "name": f"Security Reviewer MCP Server on {self.host}:{self.port}",
-                "description": f"Team management server providing security reviewer services on {self.host}:{self.port}",
+                "description": f"Security reviewer server on {self.host}:{self.port}",
                 "endpoint": endpoint_url,
                 "capabilities": {
                     "tools": [tool["name"] for tool in self.server_handlers.tools],
@@ -213,24 +217,31 @@ class SecurityReviewerMcpServer:
             print(f"DEBUG: Registration payload prepared: {payload['params']['id']}")
 
             print(f"DEBUG: Sending registration request to {registry_url}")
-            response = requests.post(registry_url, json=payload)
-            print(f"DEBUG: Registration response status: {response.status_code}")
-            print(f"DEBUG: Registration response text: {response.text}")
+            try:
+                response = requests.post(registry_url, json=payload, timeout=5)
+            except Exception as _re:
+                print(f"Initial registration did not reach the registry ({_re.__class__.__name__}); heartbeat will retry")
+                response = None
+            if response is not None:
+                print(f"DEBUG: Registration response status: {response.status_code}")
 
-            if response.status_code == 200:
+            if response is not None and response.status_code == 200:
                 print(f"Successfully registered with registry at {self.registry_host}:{self.registry_port}")
-
-                # Initialize remote heartbeat manager to maintain registration
-                registry_base_url = f"http://{self.registry_host}:{self.registry_port}"
-                self.remote_heartbeat_manager = RemoteHeartbeatManager(
-                    registry_url=registry_base_url,
-                    service_info=self.service_info,
-                    heartbeat_interval=30,  # Every 30 seconds
-                    max_age_minutes=10      # Registry considers service stale after 10 minutes
-                )
-                self.remote_heartbeat_manager.start()
             else:
-                print(f"Failed to register with registry: {response.status_code} - {response.text}")
+                print("Initial registration did not succeed; heartbeat will keep retrying")
+
+            # Start the heartbeat regardless of the first attempt's outcome:
+            # it re-registers every 30s, so a boot-race where the registry was
+            # not yet listening self-heals instead of leaving this service
+            # invisible in the TEAM view until a manual restart.
+            registry_base_url = f"http://{self.registry_host}:{self.registry_port}"
+            self.remote_heartbeat_manager = RemoteHeartbeatManager(
+                registry_url=registry_base_url,
+                service_info=self.service_info,
+                heartbeat_interval=30,  # Every 30 seconds
+                max_age_minutes=10      # Registry considers service stale after 10 minutes
+            )
+            self.remote_heartbeat_manager.start()
 
         except ImportError:
             print("Warning: 'requests' library not available. Install it to enable auto-registration with registry.")
@@ -319,13 +330,13 @@ class SecurityReviewerMcpServer:
 
     def start(self):
         """Start the MCP server"""
-        print(f"Starting Team Management MCP server with {self.transport_type} transport...")
+        print(f"Starting Security Reviewer MCP server with {self.transport_type} transport...")
         self.running = True
 
         # Start the transport
         self.transport.start(self._message_callback)
 
-        print(f"Team Management MCP server running with {self.transport_type} transport on port {self.port}")
+        print(f"Security Reviewer MCP server running with {self.transport_type} transport on port {self.port}")
 
         # Start client if client mode is enabled
         if self.enable_client_mode and self.client:
@@ -361,7 +372,7 @@ class SecurityReviewerMcpServer:
 
     def stop(self):
         """Stop the MCP server"""
-        print("Stopping Team Management MCP server...")
+        print("Stopping Security Reviewer MCP server...")
 
         # Stop client if client mode is enabled
         if self.enable_client_mode and self.client:
@@ -379,11 +390,11 @@ class SecurityReviewerMcpServer:
 
         self.running = False
         self.transport.stop()
-        print("Team Management MCP server stopped")
+        print("Security Reviewer MCP server stopped")
 
 
 def main():
-    """Main entry point for the Team Management MCP server"""
+    """Main entry point for the Security Reviewer MCP server"""
     parser = argparse.ArgumentParser(description='Team Management MCP (Model Context Protocol) Server')
     parser.add_argument('--transport',
                        choices=['stdio', 'http', 'streamable-http'],

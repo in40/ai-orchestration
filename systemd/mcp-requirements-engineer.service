@@ -15,11 +15,12 @@ Environment="TRANSPORT=streamable-http"
 Environment="HOST=0.0.0.0"
 Environment="PORT=3062"
 Environment="USE_POSTGRES=true"
-Environment="LLM_PROVIDER_URL=http://192.168.51.237:1234/v1/chat/completions"
+Environment="LLM_PROVIDER_URL="
 Environment="LLM_MODEL=qwen3-coder-next@q5_k_xl"
 
 # Start the requirements engineer server
 ExecStart=/bin/bash -c 'source /root/qwen/base/.env 2>/dev/null || true; \
+    source venv/bin/activate 2>/dev/null || true; \
     python requirement_engineer_server.py \
         --transport ${TRANSPORT:-streamable-http} \
         --host ${WEB_UI_HOST:-0.0.0.0} \

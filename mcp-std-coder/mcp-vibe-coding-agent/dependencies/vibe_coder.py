@@ -8,7 +8,7 @@ from pathlib import Path
 from datetime import datetime
 from pydantic import BaseModel, Field
 from typing import Optional, Any, Dict, List
-from config import settings
+from config import settings, results_repo_url
 
 
 class CodingTask(BaseModel):
@@ -304,6 +304,46 @@ def _ensure_git_config(repo_path: Path, user_name: str = "mcp-agent", user_email
     )
 
 
+def _is_transient_llm_err(err) -> bool:
+    """Provider/model hiccup recoverable by resuming the SAME session.
+
+    The provider rejects a tool_call whose arguments are not a JSON object
+    ("tool_calls[].function.arguments for 'shell' must decode to an object")
+    when the model emits malformed JSON mid-build; the AI SDK drops the step
+    and opencode exits rc=1. The session and workspace survive, so a 'continue'
+    message usually finishes the build - far cheaper than discarding a ~30-min
+    opencode build and degrading to per-file fan-out (task-1795526291181:
+    a complete AngularJS site was thrown away this way)."""
+    e = str(err or "")
+    return ("must decode to an object" in e
+            or ("invalid-request" in e and "tool_call" in e))
+
+
+RESUME_AFTER_GLITCH = (
+    "Your previous tool call was rejected by the LLM provider (malformed JSON "
+    "in tool arguments) and that step was lost. Nothing on disk was rolled "
+    "back: inspect the current state of the workspace, then continue the "
+    "build - implement the remaining MANIFEST.md files, verify, and finish. "
+    "Re-issue any interrupted command as a fresh tool call with valid JSON "
+    "arguments.")
+
+
+def _opencode_coder_build(ws, tid, prompt):
+    """opencode_agent for the build session + transient-glitch retries."""
+    from .opencode_run import opencode_agent
+    timeout = int(os.environ.get("OPENCODE_BUILD_TIMEOUT", "2400"))
+    ok, text, err = opencode_agent("coder", ws, prompt,
+                                   session=f"ses-build-{tid}", timeout=timeout)
+    for retry in range(2):
+        if ok or not _is_transient_llm_err(err):
+            break
+        print(f"⚠️ build {tid}: transient provider error, resuming session "
+              f"(retry {retry + 1}/2): {str(err)[:150]}", flush=True)
+        ok, text, err = opencode_agent("coder", ws, RESUME_AFTER_GLITCH,
+                                       session=f"ses-build-{tid}", timeout=timeout)
+    return ok, text, err
+
+
 def _get_or_clone_git_repo(repo_url: str, local_path: Path) -> Path:
     """
     Get or clone a git repository.
@@ -401,9 +441,7 @@ def git_push_llm_response(
             language = detected
     
     # Get repository URL from settings or environment
-    repo_url = getattr(settings, 'mcp_git_repo_url', None)
-    if not repo_url:
-        repo_url = os.environ.get("MCP_GIT_REPO_URL", "ssh://sorokin@192.168.51.187/home/sorokin/mcp-results.git")
+    repo_url = results_repo_url()
 
     # Configure local clone path
     local_repo_path = Path(tempfile.gettempdir()) / "mcp-vibe-coding-git" / "repo"
@@ -605,19 +643,24 @@ def _read_need_info(ws):
 def _push_tree(task_id: str, src_dir) -> dict:
     """Copy a built workspace into results/<task_id>/ of the results repo and push."""
     import shutil as _sh
-    repo_url = getattr(settings, 'mcp_git_repo_url', None) or os.environ.get(
-        "MCP_GIT_REPO_URL", "ssh://sorokin@192.168.51.187/home/sorokin/mcp-results.git")
+    repo_url = results_repo_url()
     local = Path(tempfile.gettempdir()) / "mcp-vibe-coding-git" / "repo"
     _get_or_clone_git_repo(repo_url, local)
     dest = local / "results" / task_id
     if dest.exists():
         _sh.rmtree(str(dest))
+    # drop any stale index entry FIRST: if a previous push recorded this path
+    # as a gitlink (submodule), plain `git add <dir>` refuses to replace it
+    # and the commit silently contains nothing new
+    subprocess.run(["git", "rm", "-r", "--cached", "--ignore-unmatch",
+                    f"results/{task_id}"],
+                   cwd=str(local), capture_output=True)
     _sh.copytree(str(src_dir), str(dest))
     for scaffold in ("MANIFEST.md", "AGENTS.md", ".need_info.json"):
         f = dest / scaffold
         if f.exists():
             f.unlink()
-    for pat in (".qa_venv", "__pycache__", ".pytest_cache", "node_modules", "dist"):
+    for pat in (".qa_venv", "__pycache__", ".pytest_cache", "node_modules", ".git"):
         for junk in dest.rglob(pat):
             _sh.rmtree(str(junk), ignore_errors=True)
     for junk in dest.rglob("*.pyc"):
@@ -632,8 +675,21 @@ def _push_tree(task_id: str, src_dir) -> dict:
     subprocess.run(["git", "add", f"results/{task_id}"], cwd=str(local), env=env, capture_output=True)
     subprocess.run(["git", "commit", "-m", f"[build_project] {task_id}"],
                    cwd=str(local), env=env, capture_output=True)
-    subprocess.run(["git", "pull", "--rebase", "origin", "main"],
-                   cwd=str(local), env=env, capture_output=True)
+    pull = subprocess.run(["git", "pull", "--rebase", "origin", "main"],
+                          cwd=str(local), env=env, capture_output=True, text=True)
+    if pull.returncode != 0:
+        # a dirty worktree (e.g. /tmp cleanup deleted tracked files under us)
+        # makes the rebase refuse and the push then fails with a cryptic
+        # "behind" - recover by discarding foreign changes to tracked files
+        subprocess.run(["git", "rebase", "--abort"], cwd=str(local), capture_output=True)
+        subprocess.run(["git", "checkout", "--", "."], cwd=str(local), capture_output=True)
+        subprocess.run(["git", "clean", "-fd", "--", "results"], cwd=str(local),
+                       capture_output=True)
+        pull = subprocess.run(["git", "pull", "--rebase", "origin", "main"],
+                              cwd=str(local), env=env, capture_output=True, text=True)
+        if pull.returncode != 0:
+            return {"error": "build_project could not sync the results clone: "
+                             + (pull.stderr or pull.stdout or "")[-200:]}
     push = subprocess.run(["git", "push", "origin", "HEAD:main"], cwd=str(local),
                           env=env, capture_output=True, text=True)
     if push.returncode != 0:
@@ -648,8 +704,7 @@ def _derive_requirements(task_id: str) -> str:
     """Deterministically build requirements.txt from sibling .py imports in the repo."""
     import ast as _ast
     import sys as _sys
-    repo_url = getattr(settings, 'mcp_git_repo_url', None) or os.environ.get(
-        "MCP_GIT_REPO_URL", "ssh://sorokin@192.168.51.187/home/sorokin/mcp-results.git")
+    repo_url = results_repo_url()
     local = Path(tempfile.gettempdir()) / "mcp-vibe-coding-git" / "repo"
     _get_or_clone_git_repo(repo_url, local)
     root = local / "results" / task_id
@@ -701,8 +756,7 @@ def git_push_single_file(task_id: str, rel_path: str, content: str) -> Dict[str,
     rel = os.path.normpath(str(rel_path))
     if not rel or rel.startswith("..") or os.path.isabs(rel):
         return {"success": False, "error": f"invalid path: {rel_path}"}
-    repo_url = getattr(settings, 'mcp_git_repo_url', None) or \
-        os.environ.get("MCP_GIT_REPO_URL", "ssh://sorokin@192.168.51.187/home/sorokin/mcp-results.git")
+    repo_url = results_repo_url()
     local_repo_path = Path(tempfile.gettempdir()) / "mcp-vibe-coding-git" / "repo"
     try:
         _get_or_clone_git_repo(repo_url, local_repo_path)
@@ -1234,6 +1288,17 @@ def register_vibe_coding_tool(server_handlers):
                                                  "workspace with (rework mode: fix, not rewrite)"},
                     "fix_instructions": {"type": "string",
                                          "description": "rework mode: issues to fix in the seeded tree"},
+                    "attachments_dir": {"type": "string",
+                                        "description": "optional: host directory of files uploaded "
+                                                       "with the task; copied into the workspace as input/"},
+                    "visual_assets": {"type": "string", "enum": ["generate", "forbid"],
+                                      "description": "requestor's decision on AI-generated UI "
+                                                     "imagery; empty = coder decides (must justify "
+                                                     "in README '## Visual assets')"},
+                    "mockup_html": {"type": "string",
+                                    "description": "optional: requestor-approved static mockup; "
+                                                   "written to <workspace>/mockup/index.html and "
+                                                   "becomes the authoritative look"},
                 },
                 "required": ["task_id", "manifest"],
             },
@@ -1252,6 +1317,17 @@ def register_vibe_coding_tool(server_handlers):
                     "message": {"type": "string", "description": "follow-up instruction for the session"},
                 },
                 "required": ["task_id", "message"],
+            },
+        })
+    if not any(t["name"] == "abort_build" for t in server_handlers.tools):
+        server_handlers.tools.append({
+            "name": "abort_build",
+            "description": "Abort a running build_project opencode session for a task "
+                           "(operator cancellation). The build thread then unwinds with an error.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"task_id": {"type": "string"}},
+                "required": ["task_id"],
             },
         })
 
@@ -1329,10 +1405,14 @@ Overall project goal:
                 if base_tree:
                     # rework mode: seed the workspace with the existing artifact tree
                     m = re.search(r"(?P<repo>.+?)(?:\.git)?/tree/main/(?P<sub>.+)", base_tree)
-                    repo = (m.group("repo") + ".git") if m else os.environ.get(
-                        "MCP_GIT_REPO_URL",
-                        "ssh://sorokin@192.168.51.187/home/sorokin/mcp-results.git")
-                    sub = m.group("sub") if m else ""
+                    if m:
+                        repo, sub = m.group("repo") + ".git", m.group("sub")
+                    elif base_tree.endswith(".git") or "://" in base_tree:
+                        # direct clone URL (product mirror)
+                        repo, sub = base_tree, ""
+                    else:
+                        repo = results_repo_url()
+                        sub = ""
                     tmp = Path(tempfile.gettempdir()) / f"rework-clone-{tid}"
                     _sh.rmtree(str(tmp), ignore_errors=True)
                     subprocess.run(["git", "clone", "--depth", "1", repo, str(tmp)],
@@ -1347,6 +1427,13 @@ Overall project goal:
                         _sh.copytree(item, dst, dirs_exist_ok=True) if item.is_dir() \
                             else _sh.copy(item, dst)
                     _sh.rmtree(str(tmp), ignore_errors=True)
+                att = str(arguments.get("attachments_dir") or "").strip()
+                if att and os.path.isdir(att) and any(os.scandir(att)):
+                    # files the requestor shipped WITH the task (photos etc.)
+                    _sh.copytree(att, ws / "input", dirs_exist_ok=True)
+                    if os.path.isfile(os.path.join(att, "passport.json")):
+                        _sh.copy(os.path.join(att, "passport.json"),
+                                 ws / "input" / "passport.json")
                 if base_tree:
                     (ws / "MANIFEST.md").write_text(
                         "# REWORK of an existing tree (already present in this directory)\n"
@@ -1354,6 +1441,11 @@ Overall project goal:
                         "# intact; prefer minimal targeted edits over rewrites; do not delete\n"
                         "# unrelated files.\n\n# Issues to fix\n"
                         + str(arguments.get("fix_instructions", ""))
+                        + ("\n\n# Requestor files\nFiles uploaded with the task are in "
+                           "input/ - use them as-is (real photos), never fabricate "
+                           "substitutes; input/passport.json describes their real "
+                           "metadata (EXIF capture time, dimensions) - build and "
+                           "test against it.\n" if (ws / "input").is_dir() else "")
                         + "\n\n# Original task (context)\n"
                         + str(arguments.get("project_description", "")))
                 else:
@@ -1361,6 +1453,11 @@ Overall project goal:
                         "# File manifest (create every file exactly at these paths)\n"
                         + str(arguments.get("manifest", ""))
                         + "\n\n# Project goal\n" + str(arguments.get("project_description", ""))
+                        + ("\n\n# Requestor files\nFiles uploaded with the task are in "
+                           "input/ - use them as-is (real photos), never fabricate "
+                           "substitutes; input/passport.json describes their real "
+                           "metadata (EXIF capture time, dimensions) - build and "
+                           "test against it.\n" if (ws / "input").is_dir() else "")
                         + ("\n\n# Technical specification (authoritative)\n"
                            + str(arguments.get("spec_context", ""))
                            if arguments.get("spec_context") else ""))
@@ -1386,17 +1483,24 @@ Overall project goal:
                     "  If a fetched source changed a design decision, list it in a README\n"
                     "  'References' section.\n"
                     "- Web UI self-check (you have vision): once the server runs, take a\n"
-                    "  screenshot: /root/.cache/ms-playwright/chromium_headless_shell-1255/\n"
-                    "  chrome-headless-shell-linux64/chrome-headless-shell --headless --no-sandbox\n"
+                    "  screenshot: " + os.environ.get("HEADLESS_SHELL",
+                        "/root/.cache/ms-playwright/chromium_headless_shell-1255/"
+                        "chrome-headless-shell-linux64/chrome-headless-shell") +
+                    " --headless --no-sandbox\n"
                     "  --disable-gpu --screenshot=_shot.png --window-size=1280,900\n"
                     "  --virtual-time-budget=5000 <local URL>; then READ _shot.png with your read\n"
                     "  tool, verify it actually renders styled and matches the task, fix, repeat.\n"
                     "  Delete _shot.png before finishing.\n"
-                    "- Generated images: when the task calls for icons/logos/illustrations, use\n"
-                    "  the image-tools generate_image tool (e.g. static/favicon.png, 512x512).\n"
-                    "  Never hotlink external image URLs - the container is offline. Record every\n"
-                    "  generated asset (prompt + seed + size) in a 'Generated assets' README\n"
-                    "  section; the tool echoes the seed it used.\n"
+                    "- UI imagery: if the task calls for icons/logos/illustrations, generate\n"
+                    "  them with the image-tools generate_image tool (e.g. static/favicon.png,\n"
+                    "  512x512). Never hotlink external image URLs - the container is offline.\n"
+                    "  README.md MUST contain a '## Visual assets' section stating the decision\n"
+                    "  explicitly: either the generated files (one per line: path, prompt, seed,\n"
+                    "  size - the tool echoes the seed) or, when you decided NOT to generate any,\n"
+                    "  the reason (e.g. 'CSS/SVG is sufficient here', 'the requestor supplied\n"
+                    "  images', 'the task forbids generated art'). An unexplained absence of\n"
+                    "  imagery counts as a defect: the visual review and the requestor judge the\n"
+                    "  artifact against this section.\n"
                     "- REST/HTTP services must be self-describing: expose GET /openapi.json\n"
                     "  (FastAPI does it automatically; for Flask/plain http.server serve a static\n"
                     "  OpenAPI 3.0 JSON describing every endpoint) so the generic tester works.\n"
@@ -1408,13 +1512,38 @@ Overall project goal:
                     # (MCP argument); the shared-file read remains as fallback
                     _conv = str(arguments.get("conventions") or "")
                     if not _conv.strip():
-                        _rc = Path("/root/qwen/base/retro/conventions.md")
+                        _rc = Path((os.environ.get("BASE_DIR") or str(Path(__file__).resolve().parents[3])) + "/retro/conventions.md")
                         if _rc.exists():
                             _conv = _rc.read_text()[:4000]
                     if _conv.strip():
                         agents_text += "\n## Learned conventions (retro)\n" + _conv[:4000]
                 except Exception:
                     pass
+                va = str(arguments.get("visual_assets") or "").strip().lower()
+                mock_html = str(arguments.get("mockup_html") or "")
+                if mock_html.strip():
+                    (ws / "mockup").mkdir(exist_ok=True)
+                    (ws / "mockup" / "index.html").write_text(mock_html)
+                    agents_text += ("\n## Approved UI mockup (authoritative)\n"
+                                    "mockup/index.html is the layout, palette and "
+                                    "typography the requestor APPROVED. Reproduce it "
+                                    "faithfully in the real implementation (same "
+                                    "structure, colors, spacing, states); keep the "
+                                    "project's own templating/static layout, but do "
+                                    "not redesign. Screenshot your running page and "
+                                    "compare it against mockup/index.html.\n")
+                if va == "generate":
+                    agents_text += ("\n## Requestor decision: UI imagery\nThe requestor "
+                                    "APPROVED generating artwork (icons, illustrations, "
+                                    "decorative images) with image-tools generate_image "
+                                    "where the UI benefits from it. List every asset in "
+                                    "README '## Visual assets' with prompt+seed.\n")
+                elif va == "forbid":
+                    agents_text += ("\n## Requestor decision: no generated imagery\nThe "
+                                    "requestor FORBADE AI-generated artwork. Build the UI "
+                                    "with CSS/SVG/emoji and files attached in input/ only; "
+                                    "do not call generate_image. State this in README "
+                                    "'## Visual assets'.\n")
                 (ws / "AGENTS.md").write_text(agents_text)
                 instruction = ("Read MANIFEST.md and AGENTS.md. The tree already exists: fix "
                                "the listed issues with minimal targeted edits, keep everything "
@@ -1423,10 +1552,7 @@ Overall project goal:
                                if base_tree else
                                "Read MANIFEST.md and AGENTS.md, implement every file, then "
                                "verify and fix until green.")
-                ok, text, err = opencode_agent(
-                    "coder", ws, instruction,
-                    session=f"ses-build-{tid}",
-                    timeout=int(os.environ.get("OPENCODE_BUILD_TIMEOUT", "2400")))
+                ok, text, err = _opencode_coder_build(ws, tid, instruction)
                 if not ok:
                     return {"error": f"build_project agent failed: {err[:300]}"}
                 need = _read_need_info(ws)
@@ -1459,11 +1585,8 @@ Overall project goal:
                 return {"error": "resume_build: workspace is gone (host restart?) - "
                                  "rebuild from scratch required"}
             try:
-                from .opencode_run import opencode_agent
-                ok, text, err = opencode_agent(
-                    "coder", ws, str(arguments.get("message", "Continue.")),
-                    session=f"ses-build-{tid}",
-                    timeout=int(os.environ.get("OPENCODE_BUILD_TIMEOUT", "2400")))
+                ok, text, err = _opencode_coder_build(
+                    ws, tid, str(arguments.get("message", "Continue.")))
                 if not ok:
                     return {"error": f"resume_build agent failed: {err[:300]}"}
                 need = _read_need_info(ws)
@@ -1485,12 +1608,22 @@ Overall project goal:
             except Exception as e:
                 return {"error": f"resume_build failed: {type(e).__name__}: {e}"}
 
+        if tool["name"] == "abort_build":
+            # operator cancellation: kill the serve session so the blocked
+            # build/resume call unwinds promptly instead of running to timeout
+            tid = arguments.get("task_id", "unassigned")
+            try:
+                from .opencode_run import abort_session
+                ok = abort_session(f"ses-build-{tid}")
+                return {"success": bool(ok), "session": f"ses-build-{tid}"}
+            except Exception as e:
+                return {"success": False, "error": str(e)[:200]}
+
         if tool["name"] == "patch_file":
             path = arguments.get("path", "")
             tid = arguments.get("task_id", "unassigned")
             try:
-                repo_url = getattr(settings, 'mcp_git_repo_url', None) or os.environ.get(
-                    "MCP_GIT_REPO_URL", "ssh://sorokin@192.168.51.187/home/sorokin/mcp-results.git")
+                repo_url = results_repo_url()
                 local = Path(tempfile.gettempdir()) / "mcp-vibe-coding-git" / "repo"
                 _get_or_clone_git_repo(repo_url, local)
                 fp = local / "results" / tid / path

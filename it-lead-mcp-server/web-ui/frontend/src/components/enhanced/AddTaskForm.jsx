@@ -15,6 +15,7 @@ import {
   Select,
   MenuItem,
   Checkbox,
+  FormControlLabel,
   ListItemText,
   FormHelperText,
   Accordion,
@@ -60,6 +61,11 @@ const AddTaskForm = ({
     metadata: false
   });
   const [availableAgents, setAvailableAgents] = useState([]);
+  const [products, setProducts] = useState([]);
+  useEffect(() => {
+    fetch('/api/products').then(r => r.json())
+      .then(d => setProducts(d.products || [])).catch(() => {});
+  }, []);
 
   useEffect(() => {
     if (agents && agents.length > 0) {
@@ -457,6 +463,91 @@ const AddTaskForm = ({
                   context: { ...prev.context, framework: e.target.value }
                 }))}
               />
+            </Box>
+
+            {/* Product iteration: build on top of a product mirror */}
+            <FormControl fullWidth margin="dense" size="small">
+              <InputLabel>Продукт (итерация поверх зеркала, опционально)</InputLabel>
+              <Select
+                value={taskData.context?.product_id || ''}
+                label="Продукт (итерация поверх зеркала, опционально)"
+                onChange={(e) => setTaskData(prev => ({
+                  ...prev,
+                  context: { ...prev.context, product_id: e.target.value || undefined }
+                }))}
+              >
+                <MenuItem value="">— с нуля (без продукта) —</MenuItem>
+                {products.map(p => (
+                  <MenuItem key={p.id} value={p.id}>{p.name}</MenuItem>
+                ))}
+              </Select>
+              <FormHelperText>
+                Если выбран — кодер клонирует зеркало продукта и работает поверх него
+              </FormHelperText>
+            </FormControl>
+
+            {/* Spec-first (OpenSpec): change proposal + human approval before code */}
+            <FormControlLabel
+              sx={{ mt: 1 }}
+              control={
+                <Checkbox
+                  checked={!!taskData.context?.spec_first}
+                  onChange={(e) => setTaskData(prev => ({
+                    ...prev,
+                    context: { ...prev.context, spec_first: e.target.checked }
+                  }))}
+                />
+              }
+              label="Спека перед кодом (для продуктовых задач включено по умолчанию; снимите галку, чтобы выключить)"
+            />
+
+            {/* Imagery policy: who decides about AI-generated UI art */}
+            <FormControl fullWidth margin="dense" size="small">
+              <InputLabel>Картинки для UI</InputLabel>
+              <Select
+                value={taskData.context?.visual_assets || ''}
+                label="Картинки для UI"
+                onChange={(e) => setTaskData(prev => ({
+                  ...prev,
+                  context: { ...prev.context, visual_assets: e.target.value || undefined }
+                }))}
+              >
+                <MenuItem value="">— решает кодер (обоснует в README)</MenuItem>
+                <MenuItem value="generate">разрешить генерировать (flux2)</MenuItem>
+                <MenuItem value="forbid">не генерировать (только CSS/SVG/свои файлы)</MenuItem>
+              </Select>
+              <FormHelperText>
+                Решение передаётся кодеру явно; в README артефакта обязателен раздел
+                «Visual assets» — список сгенерированного (prompt+seed) или причина отказа
+              </FormHelperText>
+            </FormControl>
+
+            {/* Native attachments: photos shipped with the task (input/ in the coder workspace) */}
+            <Box sx={{ mt: 1 }}>
+              <Button
+                size="small"
+                variant="outlined"
+                component="label"
+                startIcon={<AttachFileIcon />}
+              >
+                Приложить фотографии
+                <input
+                  hidden
+                  type="file"
+                  accept="image/*"
+                  multiple
+                  onChange={(e) => setTaskData(prev => ({
+                    ...prev,
+                    attachments: Array.from(e.target.files || [])
+                  }))}
+                />
+              </Button>
+              {(taskData.attachments || []).length > 0 && (
+                <Typography variant="caption" display="block" color="text.secondary">
+                  {(taskData.attachments || []).map(f => `${f.name} (${Math.round(f.size / 1024)} КБ)`).join(', ')}
+                  {' '}— кодер получит их в папке input/ проекта
+                </Typography>
+              )}
             </Box>
 
             {/* Acceptance Criteria */}

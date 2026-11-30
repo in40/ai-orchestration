@@ -156,7 +156,11 @@ def _via_cli(agent, workdir, prompt, session, timeout, model):
 
 
 def opencode_agent(agent, workdir, prompt, session=None, timeout=420, model=None):
-    """Run an opencode agent session in workdir. Returns (ok, text, err)."""
+    """Run an opencode agent session in workdir. Returns (ok, text, err).
+    A CLI fallback is recorded in err: the CLI runs in its own child serve,
+    so the main serve's SSE stream stays silent (the task looks dead in the
+    UI while it is working)."""
+    serve_note = ""
     if _serve_up():
         text, err = _via_serve(agent, workdir, prompt, session, timeout, model)
         if text is not None:
@@ -164,7 +168,13 @@ def opencode_agent(agent, workdir, prompt, session=None, timeout=420, model=None
         if os.environ.get("OPENCODE_FALLBACK", "1") == "0":
             return False, "", f"serve: {err}"
         # HTTP failed -> CLI fallback below
+        serve_note = f"cli-fallback (serve: {str(err)[:120]})"
+    else:
+        serve_note = "cli (serve not up)"
     ok, text, cerr = _via_cli(agent, workdir, prompt, session, timeout, model)
+    if serve_note:
+        print(f"⚠️ opencode {serve_note} for agent {agent}", flush=True)
+        cerr = f"{serve_note}{'; ' + cerr if cerr else ''}"
     return ok, text, cerr
 
 

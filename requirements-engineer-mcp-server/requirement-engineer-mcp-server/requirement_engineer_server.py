@@ -206,24 +206,31 @@ class RequirementEngineerMcpServer:
             print(f"DEBUG: Registration payload prepared: {payload['params']['id']}")
 
             print(f"DEBUG: Sending registration request to {registry_url}")
-            response = requests.post(registry_url, json=payload)
-            print(f"DEBUG: Registration response status: {response.status_code}")
-            print(f"DEBUG: Registration response text: {response.text}")
+            try:
+                response = requests.post(registry_url, json=payload, timeout=5)
+            except Exception as _re:
+                print(f"Initial registration did not reach the registry ({_re.__class__.__name__}); heartbeat will retry")
+                response = None
+            if response is not None:
+                print(f"DEBUG: Registration response status: {response.status_code}")
 
-            if response.status_code == 200:
-                print(f"Successfully registered requirement engineer server with registry at {self.registry_host}:{self.registry_port}")
-
-                # Initialize remote heartbeat manager to maintain registration
-                registry_base_url = f"http://{self.registry_host}:{self.registry_port}"
-                self.remote_heartbeat_manager = RemoteHeartbeatManager(
-                    registry_url=registry_base_url,
-                    service_info=self.service_info,
-                    heartbeat_interval=30,  # Every 30 seconds
-                    max_age_minutes=10      # Registry considers service stale after 10 minutes
-                )
-                self.remote_heartbeat_manager.start()
+            if response is not None and response.status_code == 200:
+                print(f"Successfully registered with registry at {self.registry_host}:{self.registry_port}")
             else:
-                print(f"Failed to register with registry: {response.status_code} - {response.text}")
+                print("Initial registration did not succeed; heartbeat will keep retrying")
+
+            # Start the heartbeat regardless of the first attempt's outcome:
+            # it re-registers every 30s, so a boot-race where the registry was
+            # not yet listening self-heals instead of leaving this service
+            # invisible in the TEAM view until a manual restart.
+            registry_base_url = f"http://{self.registry_host}:{self.registry_port}"
+            self.remote_heartbeat_manager = RemoteHeartbeatManager(
+                registry_url=registry_base_url,
+                service_info=self.service_info,
+                heartbeat_interval=30,  # Every 30 seconds
+                max_age_minutes=10      # Registry considers service stale after 10 minutes
+            )
+            self.remote_heartbeat_manager.start()
 
         except ImportError:
             print("Warning: 'requests' library not available. Install it to enable auto-registration with registry.")
@@ -444,13 +451,15 @@ def main():
                        help='Maximum number of concurrent requests (default: 10)')
     # LLM configuration
     parser.add_argument('--llm-provider-url',
-                       default='http://192.168.51.237:1234/v1/chat/completions',
-                       help='LLM provider URL (default: http://192.168.51.237:1234/v1/chat/completions)')
+                       default=None,
+                       help='LLM provider URL (set LLM_PROVIDER_URL in .env)')
     parser.add_argument('--llm-model',
                        default='qwen3-coder-next@q5_k_xl',
                        help='LLM model name (default: qwen3-coder-next@q5_k_xl)')
 
     args = parser.parse_args()
+    if not args.llm_provider_url:
+        parser.error('--llm-provider-url is required (set LLM_PROVIDER_URL in .env)')
 
     # Convert localhost to 127.0.0.1 to avoid IPv6 resolution issues
     postgres_host = args.postgres_host

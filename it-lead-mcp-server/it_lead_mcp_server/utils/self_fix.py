@@ -10,6 +10,7 @@ Safety model:
 - the coder never sees the live repo: it works on a copy in results/
 - merge is human-only (bell), revert is a git revert of the recorded commit
 """
+from pathlib import Path
 import json
 import os
 import shutil
@@ -17,9 +18,10 @@ import subprocess
 import threading
 import time
 
-REPO = "/root/qwen/base"
+from .env_helpers import results_repo_url
+
+REPO = (os.environ.get("BASE_DIR") or str(Path(__file__).resolve().parents[3]))
 RESULTS_LOCAL = "/tmp/mcp-vibe-coding-git/repo"
-RESULTS_REPO = "ssh://sorokin@192.168.51.187/home/sorokin/mcp-results.git"
 
 AREAS = {
     "web-ui-frontend": {
@@ -57,7 +59,7 @@ def file_self_fix(conn, complaint, area, manager, log_activity=None):
         return {"success": False, "error": f"unknown area {area!r}; allowed: {sorted(AREAS)}"}
     _sql(conn)
     tid = f"selffix-{int(time.time())}"
-    tree_url = f"{RESULTS_REPO.rsplit('.git', 1)[0]}/tree/main/results/{tid}"
+    tree_url = f"{results_repo_url().rsplit('.git', 1)[0]}/tree/main/results/{tid}"
     cur = conn.cursor()
     cur.execute("INSERT INTO task_registry (task_id, title, description, submitter, "
                 "submitter_type, status, metadata) VALUES "
@@ -246,8 +248,9 @@ def approve(conn, pid):
     subprocess.run(["git", "-C", REPO, "push", "-q", "origin", "v0.5.11"],
                    capture_output=True)
     import sys as _sys
-    if "/root/qwen/base/retro" not in _sys.path:
-        _sys.path.insert(0, "/root/qwen/base/retro")
+    _bd = (os.environ.get("BASE_DIR") or str(Path(__file__).resolve().parents[3]))
+    if _bd + "/retro" not in _sys.path:
+        _sys.path.insert(0, _bd + "/retro")
     from applier import _baseline_metric
     mb = _baseline_metric(cur)
     cur.execute("UPDATE selffix SET status='merged', merge_commit=%s, "

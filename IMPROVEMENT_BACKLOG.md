@@ -441,3 +441,43 @@ mcp_std_server (8 files). AgentDetail used to hit /api/agents (3
 hardcoded roles) while the Team list comes from /api/planner/agents
 (raw registry names) -> every View Details 404'd; it now uses the
 dynamic endpoint and normalizes capabilities/status/last_seen.
+
+## SQLite fallback (db_compat) ✅
+USE_POSTGRES=false (or unreachable PG) -> sqlite at SQLITE_PATH /
+$BASE_DIR/data/<db>.db. db_compat.py: psycopg2-shaped facade; regex-translates
+the codebase jsonb idioms to JSON1 (append/merge/setx/->>/::jsonb/ARRAY_ELEMS),
+RealDictCursor emulation, WAL+busy_timeout. task_storage: read-modify-write
+upsert (portable), JSON cols normalized on read. registry (all 8 copies),
+devops (_db_connect x7 + task_deployments DDL now in code), web-ui updater
+via TaskStorage. retro suite skips on sqlite (phase 2). PG path regression-
+tested live; unit-tested all idioms on sqlite.
+
+## SQLite fallback phase 1.1 (deploy E2E findings) ✅
+Two real bugs found by the live sqlite E2E on the deploy host:
+1. _merge_metadata used COALESCE(metadata::jsonb,"{}") || ::jsonb - regex
+   missed the cast-inside-coalesce variant, sqlite did TEXT || concat and
+   corrupted the column ("}{"). All COALESCE concat variants now match;
+   tripwire: any untranslated "|| ?" raises instead of silently corrupting.
+2. store_received_task rewrite wiped metadata when called with {} (falsy)
+   - PG "||" semantics merge, empty patch = keep base. Fixed + tested both
+   backends.
+Also defensive: _fn_merge/_fn_append tolerate corrupted values; _j loops
+up to 3 parses for double-encoded columns.
+
+## provision.sh ✅
+deploy/provision.sh: one-command host bootstrap (apt deps, docker,
+chromium, opencode CLI+config+agents, ssh keys, .env, install.sh,
+self-E2E task). install.sh: psql/postgres setup now conditional on
+USE_POSTGRES (sqlite hosts need no postgres at all).
+
+## Phase 2: retro + team-management + service_registry on db_compat ✅
+db_compat new rules: now()/interval arithmetic -> datetime(now,...),
+to_regclass -> sqlite_master, AT TIME ZONE/::text/::timestamp stripped,
+jsonb ? key-exists -> json_extract IS NOT NULL, SET lock_timeout -> noop,
+ADD COLUMN IF NOT EXISTS emulated via PRAGMA table_info, DDL rules now
+case-insensitive (fixes products mirror: lowercase serial/timestamptz).
+retro/*: retro/_compat.py (BASE_DIR-aware creds), all 6 scripts via
+db_compat - observer no longer skips on sqlite. service_registry_db x8
+(heartbeat persistence), team-management task_storage, coder
+postgres_task_manager: db_compat dispatch. Integration test covers
+every idiom on sqlite + observer live on PG.

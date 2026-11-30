@@ -8,15 +8,21 @@ This module uses the MCP Registry Client to discover agent endpoints via MCP pro
 It communicates with the central MCP Registry Server (port 3031) via HTTP POST to /mcp,
 following proper MCP architecture - NOT direct database access.
 """
+from pathlib import Path
 import json
 import os
 import time
+import tempfile
+import traceback
 import requests  # Use sync HTTP client to match existing server handler pattern
 import threading  # Added for background polling
 from typing import Dict, List, Any, Optional
 from .task_routing_engine import TaskRoutingEngine, RoutingDecision
 from .llm_task_planner import LLMTaskPlanner
 from .mcp_registry_client import McpRegistryClient  # NEW: MCP protocol-based registry client
+from .env_helpers import results_repo_url
+
+_BASE_DIR = os.environ.get("BASE_DIR") or str(Path(__file__).resolve().parents[3])
 
 
 class TaskAssignmentManager:
@@ -117,10 +123,8 @@ class TaskAssignmentManager:
                         except Exception:
                             pass
                         print(f"🩹 orphan self-heal: re-running gates for {tid}")
-                        threading.Thread(
-                            target=self._trigger_rework_workflow,
-                            args=(tid, prompt, "", "medium"),
-                            daemon=True).start()
+                        self._pipe_thread(tid, self._trigger_rework_workflow,
+                                          tid, prompt, "", "medium")
                     else:
                         # nothing pushed to adopt: re-run the original
                         # pipeline from scratch instead of dead-ending in
@@ -128,10 +132,11 @@ class TaskAssignmentManager:
                         # for lack of git_url)
                         restarted = False
                         try:
-                            with self.task_storage.connection.cursor() as c3:
-                                c3.execute("SELECT description, priority, metadata "
-                                           "FROM task_registry WHERE task_id=%s", (tid,))
+                            c3 = self.task_storage.connection.cursor()
+                            c3.execute("SELECT description, priority, metadata "
+                                       "FROM task_registry WHERE task_id=%s", (tid,))
                             row = c3.fetchone()
+                            c3.close()
                             self.task_storage.connection.commit()
                             if row and row[0]:
                                 desc, prio = row[0], (row[1] or "medium")
@@ -139,7 +144,8 @@ class TaskAssignmentManager:
                                 orig = ((raw.get("original_arguments") or {})
                                         .get("metadata") or {})
                                 meta = {k: orig[k] for k in
-                                        ("deploy_after_implementation", "requires_client")
+                                        ("deploy_after_implementation", "requires_client",
+                                         "spec_first", "product_id", "visual_assets")
                                         if k in orig}
                                 print(f"🩹 orphan re-run from scratch: {tid}")
                                 threading.Thread(
@@ -154,6 +160,138 @@ class TaskAssignmentManager:
                             print(f"⚠️ orphaned task swept to needs_revision: {tid}")
         except Exception as e:
             print(f"⚠️ orphan sweep failed: {e}")
+
+        # Auto-recovery sweeper: needs_revision parked with an auto_retry
+        # marker (transient infra failures: spec generation, approval
+        # timeout) is retried by the IT Lead itself when the due time comes.
+        # Humans stay for decisions, not for poking retry buttons.
+        threading.Thread(target=self._auto_recovery_loop, daemon=True).start()
+
+        # Last-resort net for threads we do not wrap (fan-out, pollers):
+        # an uncaught exception in ANY thread used to disappear into stdout.
+        try:
+            def _hook(args):
+                tid = ""
+                if args.thread and args.thread.name.startswith("pipe:"):
+                    tid = args.thread.name.split(":", 1)[1]
+                txt = "".join(traceback.format_exception(
+                    type(args.exc_value), args.exc_value, args.exc_traceback))[-600:]
+                print(f"❌ uncaught exception in thread "
+                      f"{args.thread.name if args.thread else '?'}: {txt}", flush=True)
+                if tid:
+                    try:
+                        self._log_activity(tid, "pipeline_thread_died", agent="it-lead",
+                                           detail=txt[:400])
+                    except Exception:
+                        pass
+            threading.excepthook = _hook
+        except Exception:
+            pass
+        threading.Thread(target=self._stall_watch, daemon=True).start()
+
+    def _stall_watch(self):
+        """A thread can also die silently by hanging (no exception at all):
+        alert when a task stays in_progress with no activity for too long."""
+        import time as _t
+        while True:
+            _t.sleep(300)
+            try:
+                if not self.task_storage:
+                    continue
+                cur = self.task_storage.connection.cursor()
+                cur.execute(
+                    "SELECT task_id, EXTRACT(EPOCH FROM (now()-updated_at))::int "
+                    "FROM task_registry WHERE status IN ('in_progress','rework_in_progress') "
+                    "AND updated_at < now() - interval '20 minutes' LIMIT 20")
+                rows = cur.fetchall()
+                self.task_storage.connection.commit()
+                cur.close()
+                for tid, idle in rows:
+                    _, md = self._md_of(tid)
+                    last = float(md.get("stall_alerted_at") or 0)
+                    if _t.time() - last < 1800:
+                        continue
+                    self._merge_metadata(tid, {"stall_alerted_at": _t.time()})
+                    self._log_activity(tid, "pipeline_stalled", agent="it-lead",
+                                       detail=f"нет активности {idle//60} мин — "
+                                              "поток, вероятно, завис (проверь "
+                                              "journalctl -u mcp-it-lead)")
+            except Exception:
+                pass
+
+    def _auto_recovery_loop(self, interval: int = 120):
+        import time as _t
+        while True:
+            _t.sleep(interval)
+            try:
+                if not self.task_storage:
+                    continue
+                cur = self.task_storage.connection.cursor()
+                cur.execute(
+                    "SELECT task_id, metadata FROM task_registry "
+                    "WHERE status='needs_revision' "
+                    "AND metadata->'auto_retry' IS NOT NULL")
+                rows = cur.fetchall()
+                self.task_storage.connection.commit()
+                cur.close()
+                now = _t.time()
+                for tid, raw in rows:
+                    try:
+                        md = raw if isinstance(raw, dict) else json.loads(raw or "{}")
+                        ar = md.get("auto_retry") or {}
+                        if not ar or now < float(ar.get("next_at", 0)):
+                            continue
+                        left = int(ar.get("attempts_left", 0))
+                        if left <= 0:
+                            self._log_activity(
+                                tid, "auto_retry_exhausted", agent="it-lead",
+                                detail=f"reason={ar.get('reason')}: дальше нужен "
+                                       "человек (restart из UI)")
+                            self._merge_metadata(tid, {"auto_retry": None})
+                            continue
+                        # atomic claim: only proceed if THIS thread flips the
+                        # row (status still needs_revision); a manual restart
+                        # in the meantime makes the UPDATE match 0 rows
+                        claim = self.task_storage.connection.cursor()
+                        claim.execute(
+                            "UPDATE task_registry SET metadata = "
+                            "COALESCE(metadata::jsonb,'{}') || %s::jsonb "
+                            "WHERE task_id=%s AND status='needs_revision'",
+                            (json.dumps({"auto_retry": {
+                                **ar, "attempts_left": left - 1,
+                                "next_at": now + 3600}}), tid))
+                        claimed = claim.rowcount
+                        self.task_storage.connection.commit()
+                        claim.close()
+                        if not claimed:
+                            continue
+                        self._log_activity(
+                            tid, "auto_retry", agent="it-lead",
+                            detail=f"reason={ar.get('reason')}, attempts left: "
+                                   f"{left - 1}")
+                        self._auto_retry_task(tid)
+                    except Exception as e:
+                        print(f"⚠️ auto-recovery tick for {tid}: {e}", flush=True)
+            except Exception as e:
+                print(f"⚠️ auto-recovery loop: {e}", flush=True)
+
+    def _auto_retry_task(self, task_id):
+        """Re-run the original pipeline for an auto-recoverable task: same
+        description, same creation metadata (product/spec_first/deploy flags
+        survive), fresh planning."""
+        try:
+            task, md = self._md_of(task_id)
+            orig = ((md.get("original_arguments") or {}).get("metadata")
+                    or md.get("metadata") or {})
+            meta = {k: orig[k] for k in
+                    ("deploy_after_implementation", "requires_client",
+                     "spec_first", "product_id", "visual_assets") if k in orig}
+            self.assign_and_forward_task(
+                task_id, task.get("description", ""),
+                priority=task.get("priority", "medium") or "medium",
+                metadata=meta)
+        except Exception as e:
+            print(f"⚠️ auto-retry {task_id} failed to launch: {e}", flush=True)
 
     def _init_result_router(self):
         """Initialize result router for storing agent results"""
@@ -203,6 +341,8 @@ class TaskAssignmentManager:
             services = self.mcp_registry_client.list_services(use_cache=False)
         except Exception as e:
             print(f"⚠️ QA gate: registry lookup failed: {e}")
+            self._log_activity(task_id, "qa_gate", agent="qa-engineer",
+                               detail=f"SKIPPED fail-open: registry unreachable ({str(e)[:80]})")
             return True, {"skipped": str(e)}
         qa_endpoint = None
         for s in services if isinstance(services, list) else []:
@@ -213,8 +353,23 @@ class TaskAssignmentManager:
                 break
         if not qa_endpoint:
             print("⚠️ QA gate: QA Engineer not registered, skipping")
+            self._log_activity(task_id, "qa_gate", agent="qa-engineer",
+                               detail="SKIPPED fail-open: QA Engineer not registered")
             return True, {"skipped": "qa not registered"}
         results = {}
+        # the sample passport (if the requestor attached data samples) is
+        # authoritative context for the contract planner: smoke checks must
+        # run the artifact AGAINST the real samples, not invented ones
+        try:
+            _t, _md = self._md_of(task_id)
+            if _md.get("sample_passport"):
+                answers_text = ((answers_text + "\n\n") if answers_text else "") + \
+                    ("Sample data attached to the task (authoritative). The artifact "
+                     "should be smoke-tested against these real files; they are "
+                     "available in the artifact tree under input/:\n"
+                     + str(_md["sample_passport"]))
+        except Exception:
+            pass
         for tool in ("validate_artifact", "smoke_run"):
             try:
                 resp = requests.post(qa_endpoint, json={
@@ -230,6 +385,8 @@ class TaskAssignmentManager:
                 results[tool] = out if isinstance(out, dict) else {}
             except Exception as e:
                 print(f"⚠️ QA gate {tool} error: {e}")
+                self._log_activity(task_id, "qa_gate", agent="qa-engineer",
+                                   detail=f"SKIPPED fail-open: {tool} error ({str(e)[:80]})")
                 return True, {"skipped": f"{tool} error: {e}"}
         passed = bool(results.get("validate_artifact", {}).get("valid")) and \
             bool(results.get("smoke_run", {}).get("passed"))
@@ -430,7 +587,11 @@ class TaskAssignmentManager:
             r = requests.post(ep, json={
                 "jsonrpc": "2.0", "id": f"sec-{task_id}", "method": "tools/call",
                 "params": {"name": "scan_artifact",
-                           "arguments": {"task_id": task_id, "git_url": git_url}}}, timeout=180)
+                           "arguments": {"task_id": task_id, "git_url": git_url}}},
+                    # 180s was too tight in practice (task-1796030203664: the
+                    # scan of a 57 KB main.py timed out and the gate went
+                    # fail-open; the retry right after passed)
+                    timeout=600)
             out = r.json().get("result", {})
             if isinstance(out, dict) and isinstance(out.get("result"), dict):
                 out = out["result"]
@@ -438,6 +599,8 @@ class TaskAssignmentManager:
             return bool(out.get("safe", True)), out
         except Exception as e:
             print(f"⚠️ security gate error: {e}")
+            self._log_activity(task_id, "security_gate", agent="security-engineer",
+                               detail=f"SKIPPED fail-open: {str(e)[:100]}")
             return True, {"skipped": str(e)}
 
     def _advisory_review(self, task_id):
@@ -452,8 +615,7 @@ class TaskAssignmentManager:
         try:
             shutil.rmtree(work, ignore_errors=True)
             subprocess.run(["git", "clone", "--depth", "1",
-                            os.environ.get("MCP_GIT_REPO_URL",
-                                           "ssh://sorokin@192.168.51.187/home/sorokin/mcp-results.git"),
+                            results_repo_url(),
                             work], check=True, capture_output=True, timeout=90)
             root = os.path.join(work, "results", task_id)
             review = None
@@ -554,9 +716,37 @@ class TaskAssignmentManager:
         pw = os.environ.get("OPENCODE_SERVE_PASSWORD") or ""
         return (url, ("opencode", pw)) if url and pw else (None, None)
 
+    def _silence_watchdog(self, task_id, stop, beat, quiet_s=300, label="build"):
+        """A quiet SSE stream does not mean a quiet coder: when opencode falls
+        back to the CLI (serve HTTP failed) the session runs in a child
+        process and NOTHING streams here - the task looked dead for 15 minutes
+        while it was actually working. Say so instead of staying silent."""
+        import time as _t
+        started = _t.time()
+        beat.setdefault("ts", started)
+        last_alert = 0.0
+        while not stop.is_set():
+            _t.sleep(60)
+            if stop.is_set():
+                break
+            quiet = _t.time() - float(beat.get("ts") or started)
+            if quiet > quiet_s and _t.time() - last_alert > 2 * quiet_s:
+                last_alert = _t.time()
+                try:
+                    self._log_activity(
+                        task_id, "build_silent", agent="implementation-engineer",
+                        detail=f"нет шагов {int(quiet//60)} мин: opencode, вероятно, "
+                               "в CLI-фолбэке (serve не стримит) или завис — "
+                               "смотри journalctl -u mcp-implementation-engineer")
+                except Exception:
+                    pass
+
     def _watch_session(self, task_id, sid, stop, agent_label="implementation-engineer",
-                       max_events=50):
-        """Mirror an opencode session's tool steps into the task activity log (SSE)."""
+                       max_events=50, beat=None):
+        """Mirror an opencode session's tool steps into the task activity log (SSE).
+        `beat` is an optional dict: we stamp it on every mirrored event so a
+        watchdog can tell 'busy but quiet' (e.g. a CLI-fallback run, which the
+        serve SSE never sees) apart from 'dead'."""
         url, auth = self._serve_auth()
         if not url:
             return
@@ -576,6 +766,8 @@ class TaskAssignmentManager:
                 d = ev.get("data") or {}
                 if d.get("sessionID") != sid:
                     continue
+                if beat is not None:
+                    beat["ts"] = time.time()
                 ty = ev.get("type", "")
                 if ty == "permission.asked":
                     self._on_permission_asked(task_id, d)
@@ -685,8 +877,7 @@ class TaskAssignmentManager:
         try:
             shutil.rmtree(work, ignore_errors=True)
             subprocess.run(["git", "clone", "--depth", "1",
-                            os.environ.get("MCP_GIT_REPO_URL",
-                                           "ssh://sorokin@192.168.51.187/home/sorokin/mcp-results.git"),
+                            results_repo_url(),
                             work], check=True, capture_output=True, timeout=90)
             root = os.path.join(work, "results", task_id)
             client = next((os.path.join(dp, f) for dp, _, fs in os.walk(root)
@@ -708,6 +899,14 @@ class TaskAssignmentManager:
         """Flag lookup that tolerates nesting (context lands under
         original_arguments.original_arguments.metadata depending on the path)."""
         return ('"%s": true' % name) in json.dumps(metadata or {}).lower()
+
+    @staticmethod
+    def _md_value(metadata, name):
+        """String-valued flag (same nesting tolerance as _md_flag)."""
+        import re as _re
+        m = _re.search(r'"%s":\s*"([a-z_]+)"' % name,
+                       json.dumps(metadata or {}).lower())
+        return m.group(1) if m else ""
 
     def _route_policy(self, task_description, metadata, llm_plan):
         """Deterministic routing policy: which pipeline a task takes.
@@ -785,7 +984,7 @@ class TaskAssignmentManager:
         """Retro skill library travels with the build request (MCP argument),
         so the coder host needs no shared filesystem with IT Lead."""
         try:
-            with open("/root/qwen/base/retro/conventions.md") as f:
+            with open((os.environ.get("BASE_DIR") or str(Path(__file__).resolve().parents[3])) + "/retro/conventions.md") as f:
                 return f.read()[:4000]
         except Exception:
             return ""
@@ -793,7 +992,16 @@ class TaskAssignmentManager:
     def _build_via_opencode(self, task_id, task_description, file_manifest,
                             coder_endpoint, metadata, base_tree=None):
         """Phase A: one opencode coder session for the whole manifest.
-        Returns git_url on success, None to fall back to per-file fan-out.
+        Returns (git_url, why, err):
+          (url, "ok", "")        - build succeeded
+          (None, "failed", err) - opencode was available but the build failed;
+                                  callers must NOT silently substitute a
+                                  degraded fan-out artifact (task-1795526291181
+                                  shipped an Angular stub this way)
+          (None, "unavailable", err) - no opencode on this host: per-file
+                                  fan-out is the legitimate mode
+          (None, "awaiting_input", err) - clarification went unanswered;
+                                  the task status already reflects that
         base_tree: rework mode - coder fixes the seeded existing tree instead
         of creating files from the manifest."""
         try:
@@ -801,14 +1009,28 @@ class TaskAssignmentManager:
                                      for f in file_manifest)
             self._log_activity(task_id, "build_project", agent="implementation-engineer",
                                detail=f"opencode coder session, {len(file_manifest)} files"
-                                      + (" (rework of existing tree)" if base_tree else ""))
+                                      + (" (rework of existing tree)" if base_tree else "")
+                                      + (f" | imagery: {self._md_value(metadata, 'visual_assets')}"
+                                         if self._md_value(metadata, "visual_assets") else ""))
             sid = f"ses-build-{task_id}"
             import threading as _thr
             stop = _thr.Event()
-            watcher = _thr.Thread(target=self._watch_session, args=(task_id, sid, stop),
-                                  daemon=True)
+            beat = {}
+            watcher = _thr.Thread(target=self._watch_session,
+                                  args=(task_id, sid, stop),
+                                  kwargs={"beat": beat}, daemon=True)
             watcher.start()
+            _thr.Thread(target=self._silence_watchdog, args=(task_id, stop, beat),
+                        daemon=True).start()
             _thr.Event().wait(3)  # let the SSE stream connect before the session starts
+            # native attachments (photos shipped with the task): the web-ui
+            # backend stores them on THIS host; the coder copies them into
+            # the workspace as input/ and is told not to fabricate substitutes
+            att_dir = os.path.join(_BASE_DIR, "data", "task-files", task_id)
+            try:
+                has_att = os.path.isdir(att_dir) and bool(os.listdir(att_dir))
+            except Exception:
+                has_att = False
             try:
                 r = requests.post(coder_endpoint, json={
                     "jsonrpc": "2.0", "id": f"build-{task_id}", "method": "tools/call",
@@ -817,6 +1039,11 @@ class TaskAssignmentManager:
                         "project_description": task_description,
                         "spec_context": (metadata or {}).get("spec_context", ""),
                         "conventions": self._retro_conventions_text(),
+                        **({"visual_assets": self._md_value(metadata, "visual_assets")}
+                           if self._md_value(metadata, "visual_assets") else {}),
+                        **({"mockup_html": (metadata or {}).get("mockup_html")}
+                           if (metadata or {}).get("mockup_html") else {}),
+                        **({"attachments_dir": att_dir} if has_att else {}),
                         **({"base_tree": base_tree,
                             "fix_instructions": task_description} if base_tree else {})}}},
                     timeout=3600)
@@ -846,7 +1073,7 @@ class TaskAssignmentManager:
                     self._update_task_status(task_id, "needs_revision",
                                              "clarification timeout during build")
                     self._log_activity(task_id, "clarification_timeout", agent="it-lead")
-                    return None
+                    return None, "awaiting_input", "clarification timeout during build"
                 self._log_activity(task_id, "clarification_resumed", agent="it-lead",
                                    detail="coder session resumed with requestor answers")
                 self._update_task_status(task_id, "in_progress",
@@ -870,12 +1097,14 @@ class TaskAssignmentManager:
                     self._merge_metadata(task_id, {"opencode_usage": {"build": stats}})
                 print(f"🧩 build_project {task_id}: ok via {out.get('session')} "
                       f"({len(out.get('files', []))} files, {stats})", flush=True)
-                return out["git_url"]
-            print(f"⚠️ build_project {task_id} fell back to fan-out: "
-                  f"{str(out.get('error') if isinstance(out, dict) else out)[:200]}", flush=True)
+                return out["git_url"], "ok", ""
+            err = str(out.get("error") if isinstance(out, dict) else out)[:600]
+            why = "unavailable" if "binary not found" in err else "failed"
+            print(f"⚠️ build_project {task_id} -> {why}: {err}", flush=True)
         except Exception as e:
-            print(f"⚠️ build_project {task_id} error, falling back: {str(e)[:200]}", flush=True)
-        return None
+            err, why = str(e)[:600], "failed"
+            print(f"⚠️ build_project {task_id} -> {why}: {err}", flush=True)
+        return None, why, err
 
     # ------------------------------------------------------------------
     # Clarifications: pipeline -> requestor Q&A (pause / answer / resume).
@@ -910,10 +1139,12 @@ class TaskAssignmentManager:
             if not field or field in known:
                 continue
             entry = {"id": f"clr-{int(time.time())}-{i}", "field": field,
-                     "question": str(it.get("question") or field)[:500],
+                     "question": str(it.get("question") or field)[:6000],
                      "why": str(it.get("why") or "")[:300],
                      "asked_by": asked_by, "status": "pending",
                      "asked_at": time.time()}
+            if it.get("image"):
+                entry["image"] = str(it["image"])[:200]
             cl.append(entry)
             added.append(entry)
         if added:
@@ -979,6 +1210,532 @@ class TaskAssignmentManager:
             self._update_task_status(task_id, "needs_revision",
                                      f"clarification resume error: {str(e)[:150]}")
 
+    # ------------------------------------------------------------------
+    # Spec-first (P2, OpenSpec format): agree the change with the requestor
+    # BEFORE any code is written. Storage follows the task type: product
+    # tasks push the change folder into the mirror; greenfield tasks keep it
+    # in task metadata. Approval rides the existing clarifications bell.
+    # ------------------------------------------------------------------
+    SPEC_APPROVE_WORDS = ("утвердить", "утв", "approve", "accept", "yes", "да",
+                          "ок", "ok", "go", "принять", "поехали")
+
+    def _spec_first_enabled(self, metadata):
+        """Policy: spec-first is ON by default for product iterations (the
+        mirror carries living specs, so agreeing the change before code is
+        the team's default workflow). Explicit false in context opts out;
+        greenfield tasks stay opt-in via the checkbox."""
+        if self._md_flag(metadata, "spec_first"):
+            return True
+        if '"spec_first": false' in json.dumps(metadata or {}).lower():
+            return False
+        return bool(self._pid_from(metadata or {}))
+
+    @staticmethod
+    def _spec_slug(task_id):
+        import re as _re
+        return _re.sub(r"[^a-z0-9-]+", "-", str(task_id).lower()).strip("-")[:60]
+
+    def _generate_spec_via_agent(self, task_id, task_description, mirror, feedback="",
+                                 passport="", att_dir=""):
+        """Spec generation for product tasks: the spec-writer agent explores
+        the real mirror (living specs + code) and writes the change files.
+        Returns {relpath: content} or None - there is no silent LLM fallback
+        for product tasks; the caller parks the task for auto-retry."""
+        try:
+            import subprocess as _sp, tempfile as _tf, shutil as _sh
+            work = _tf.mkdtemp(prefix="spec-agent-")
+            try:
+                _sp.run(["git", "clone", "-q", mirror, work], check=True,
+                        capture_output=True, timeout=180)
+                slug = self._spec_slug(task_id)
+                cdir = os.path.join(work, "openspec", "changes", slug)
+                os.makedirs(cdir, exist_ok=True)
+                fb = (f"\nЗамечания запросившего к предыдущему черновику, "
+                      f"учесть:\n{feedback}\n" if feedback else "")
+                pp = ""
+                if passport:
+                    pp = ("\nОбразцы данных, приложенные к задаче (паспорт снят "
+                          "детерминированно, поля соответствуют реальному EXIF — "
+                          "требования должны опираться на них):\n" + passport + "\n")
+                    with open(os.path.join(work, "SAMPLES.md"), "w") as f:
+                        f.write("# Паспорт образцов\n\n" + passport)
+                if att_dir and os.path.isdir(att_dir):
+                    # the agent must SEE the samples, not just their passport:
+                    # requirements about image content are only honest this way
+                    _sh.copytree(att_dir, os.path.join(work, "samples"),
+                                 dirs_exist_ok=True)
+                    pp += ("Файлы образцов лежат в samples/ — открой 2–3 "
+                           "изображений (инструмент read понимает картинки) и "
+                           "основывай требования на том, что реально видно.\n")
+                prompt = (
+                    f"Задача от запросившего:\n\"\"\"{task_description[:4000]}\"\"\"\n"
+                    f"{pp}{fb}\nЖивые спеки проекта — в openspec/specs/, код — в рабочем "
+                    f"дереве. Запиши change строго в каталог "
+                    f"openspec/changes/{slug}/ (proposal.md, design.md, tasks.md, "
+                    f"specs/<capability>/spec.md). После записи выведи слово DONE.")
+                from .opencode_run import opencode_agent
+                ok, text, err = opencode_agent(
+                    "spec-writer", work, prompt,
+                    session=f"ses-spec-{task_id}", timeout=600)
+                change = {}
+                if ok and os.path.isdir(cdir):
+                    for root, _, files in os.walk(cdir):
+                        for fn in files:
+                            fp = os.path.join(root, fn)
+                            rel = os.path.relpath(fp, cdir).replace(os.sep, "/")
+                            try:
+                                change[rel] = open(fp).read()
+                            except Exception:
+                                pass
+                if change and "tasks.md" in change:
+                    return change
+                print(f"⚠️ spec-writer agent produced nothing usable "
+                      f"(ok={ok}, {(err or '')[:100]})", flush=True)
+                return None
+            finally:
+                _sh.rmtree(work, ignore_errors=True)
+        except Exception as e:
+            print(f"⚠️ spec-writer agent failed: {e}", flush=True)
+            return None
+
+    def _generate_spec_change(self, task_description, metadata, feedback="",
+                              passport=""):
+        """One LLM call -> OpenSpec change as {relpath: markdown} or None."""
+        if not self.llm_client:
+            return None
+        try:
+            pid = self._pid_from(metadata or {})
+            product_note = ("This iterates on an existing product whose repo the "
+                            "coder will clone; if it contains openspec/specs/, "
+                            "treat those as the current behavior.") if pid else ""
+            fb = (f"\nRequestor feedback on the previous draft - incorporate:\n{feedback}\n"
+                  if feedback else "")
+            pp = ("\nAttached sample data (passport extracted deterministically, "
+                  "fields match the real EXIF - requirements must be grounded in it):\n"
+                  + passport + "\n") if passport else ""
+            prompt = (
+                "You are a requirements engineer using the OpenSpec format.\n"
+                f"Task from the requestor:\n\"\"\"{task_description[:4000]}\"\"\"\n"
+                f"{product_note}{pp}{fb}\n"
+                "Answer ONLY a JSON object mapping file paths to markdown, keys:\n"
+                '"proposal.md" (## Why / ## What changes / ## Impact),\n'
+                '"design.md" (technical approach; deploy image is python-only stdlib '
+                'unless the repo already uses node),\n'
+                '"tasks.md" (checklist "- [ ] 1.1 ...", each item one verifiable step),\n'
+                '"specs/<capability>/spec.md" (delta: "## ADDED Requirements" / '
+                '"## MODIFIED Requirements" with "### Requirement: X" (SHALL/ДОЛЖЕН) '
+                'and "#### Scenario: Y" with **WHEN**/**THEN** bullets).\n'
+                'Plus "ui_design.md" IF the deliverable has a user interface: layout '
+                'blocks top-to-bottom, palette as exact hex values, typography '
+                '(system font stack), key components, empty/loading/error states, and '
+                'an explicit "Изображения:" line (генерация / CSS-SVG / файлы '
+                'заказчика). A designer will build a mockup from it verbatim.\n'
+                "Under 250 lines total. Russian prose, English paths/keys.")
+            from .opencode_run import extract_json
+            data = None
+            for _try in range(2):  # observed: the LLM sometimes truncates the
+                raw = self.llm_client.call_llm(prompt,          # big JSON mid-object
+                                               temperature=0.3 if _try == 0 else 0.1,
+                                               timeout=240)
+                data = extract_json(raw)
+                if isinstance(data, dict) and "tasks.md" in data:
+                    break
+            if not isinstance(data, dict) or "tasks.md" not in data:
+                return None
+            return {str(k): str(v) for k, v in data.items()
+                    if isinstance(v, str) and v.strip() and "/" in k or k.endswith(".md")}
+        except Exception as e:
+            print(f"⚠️ spec generation failed: {e}", flush=True)
+            return None
+
+    def _spec_approval_gate(self, task_id, change, rnd):
+        """Bell question with the full change text. Returns
+        ('approve'|'revise', comment) or None on timeout."""
+        body = "\n\n".join(f"──── {p} ────\n{c}" for p, c in sorted(change.items()))
+        field = "SPEC_APPROVAL" if rnd == 1 else f"SPEC_APPROVAL_R{rnd}"
+        self._create_clarifications(task_id, [{
+            "field": field,
+            "question": ("SPEC APPROVAL — согласование спецификации до кода. "
+                         "Ответьте «утвердить», или напишите замечания — "
+                         "план будет переработан.\n\n" + body)[:6000],
+            "why": "spec-first: человек утверждает change до написания кода"}],
+            asked_by="it-lead")
+        self._update_task_status(task_id, "awaiting_input",
+                                 f"ожидание утверждения спеки (раунд {rnd})")
+        self._log_activity(task_id, "spec_proposed", agent="it-lead",
+                           detail=f"round {rnd}: " + ", ".join(sorted(change)))
+        if not self._wait_for_clarifications(task_id):
+            return None
+        ans = ""
+        _, md = self._md_of(task_id)
+        for c in (md.get("clarifications") or []):
+            if c.get("field") == field and c.get("status") == "answered":
+                ans = str(c.get("answer") or "")
+        low = ans.strip().lower()
+        if any(low.startswith(w) for w in self.SPEC_APPROVE_WORDS):
+            return "approve", ""
+        return "revise", ans[:500]
+
+    def _push_spec_change(self, task_id, change, metadata):
+        """Product tasks: commit the change folder into the mirror so the
+        coder clones it and the future archive step finds it there."""
+        try:
+            import subprocess as _sp
+            mirror = self._product_mirror(metadata)
+            if not mirror:
+                return
+            slug = self._spec_slug(task_id)
+            import tempfile as _tf, shutil as _sh
+            work = _tf.mkdtemp(prefix="spec-change-")
+            _sp.run(["git", "clone", "-q", mirror, work], check=True,
+                    capture_output=True, timeout=180)
+            cdir = os.path.join(work, "openspec", "changes", slug)
+            for rel, content in change.items():
+                fp = os.path.join(cdir, *rel.split("/"))
+                os.makedirs(os.path.dirname(fp), exist_ok=True)
+                open(fp, "w").write(content)
+            _sp.run(["git", "-C", work, "config", "user.email", "it-lead@local"],
+                    check=True)
+            _sp.run(["git", "-C", work, "config", "user.name", "it-lead"], check=True)
+            _sp.run(["git", "-C", work, "add", "-A"], check=True)
+            r = _sp.run(["git", "-C", work, "commit", "-q", "-m",
+                         f"openspec: change {slug} (spec-first, approved)"],
+                        capture_output=True, timeout=60)
+            if r.returncode == 0:
+                _sp.run(["git", "-C", work, "push", "-q", "origin", "main"],
+                        capture_output=True, timeout=180)
+            _sh.rmtree(work, ignore_errors=True)
+            self._log_activity(task_id, "spec_pushed", agent="it-lead",
+                               detail=f"openspec/changes/{slug}/")
+        except Exception as e:
+            print(f"⚠️ spec mirror push failed (non-fatal): {e}", flush=True)
+            self._log_activity(task_id, "spec_push_failed", agent="it-lead",
+                               detail=f"change не попал в зеркало: {str(e)[:120]}")
+
+    # -- auto-archive (P3): merge the approved delta into the living specs --
+    @staticmethod
+    def _delta_sections(text):
+        """openspec delta -> {ADDED|MODIFIED|REMOVED: [(name, block)]}."""
+        out, sec, name, blk, nsec = {}, None, None, [], None
+        def flush():
+            if name and nsec:
+                out.setdefault(nsec, []).append((name, "\n".join(blk).rstrip()))
+        for ln in (text or "").splitlines():
+            h = ln.strip()
+            up = h.upper()
+            if up.startswith("## "):
+                sec = None
+                for k in ("ADDED", "MODIFIED", "REMOVED"):
+                    if k in up:
+                        sec = k
+                        break
+            if sec and h.startswith("### Requirement:"):
+                flush()
+                name, blk, nsec = h[len("### Requirement:"):].strip(), [ln], sec
+            elif h.startswith("## ") or h.startswith("### "):
+                flush()
+                name, nsec = None, None
+            elif name:
+                blk.append(ln)
+        flush()
+        return out
+
+    @staticmethod
+    def _split_req_blocks(text):
+        """living spec -> (preamble_lines, [(name, block_lines)])."""
+        lines = (text or "").splitlines()
+        pre, blocks, i = [], [], 0
+        while i < len(lines) and not lines[i].strip().startswith("### Requirement:"):
+            pre.append(lines[i])
+            i += 1
+        while i < len(lines):
+            name = lines[i].strip()[len("### Requirement:"):].strip()
+            blk = [lines[i]]
+            i += 1
+            while i < len(lines):
+                s = lines[i].strip()
+                if s.startswith("### ") or s.startswith("## "):
+                    break
+                blk.append(lines[i])
+                i += 1
+            blocks.append((name, blk))
+        return pre, blocks
+
+    @staticmethod
+    def _join_req_blocks(pre, blocks):
+        parts = ["\n".join(pre).rstrip()]
+        parts += ["\n".join(b).rstrip() for _, b in blocks]
+        return "\n\n".join(p for p in parts if p) + "\n"
+
+    def _archive_spec_change(self, task_id, metadata):
+        """On done: merge the approved change's delta into openspec/specs/
+        and move the change folder to openspec/archive/<date>-<slug>/ so the
+        living specs stay the current truth for the next task."""
+        try:
+            import subprocess as _sp, tempfile as _tf, shutil as _sh, time as _t
+            mirror = self._product_mirror(metadata)
+            if not mirror:
+                return
+            slug = self._spec_slug(task_id)
+            work = _tf.mkdtemp(prefix="spec-arch-")
+            try:
+                cl = _sp.run(["git", "clone", "-q", mirror, work],
+                             capture_output=True, text=True, timeout=180)
+                if cl.returncode != 0:
+                    return
+                cdir = os.path.join(work, "openspec", "changes", slug)
+                if not os.path.isdir(cdir):
+                    self._log_activity(task_id, "spec_archived", agent="it-lead",
+                                       detail="skipped (no change folder in mirror)")
+                    return
+                merged, caps = 0, []
+                for root, _, files in os.walk(os.path.join(cdir, "specs")):
+                    for fn in files:
+                        if not fn.endswith(".md"):
+                            continue
+                        fp = os.path.join(root, fn)
+                        rel = os.path.relpath(fp, cdir)  # specs/<cap>/spec.md
+                        delta = self._delta_sections(open(fp).read())
+                        living = os.path.join(work, "openspec", rel)
+                        os.makedirs(os.path.dirname(living), exist_ok=True)
+                        pre, blocks = self._split_req_blocks(
+                            open(living).read() if os.path.isfile(living) else
+                            "# Specification\n")
+                        for name, blk in delta.get("MODIFIED", []) + delta.get("ADDED", []):
+                            blocks = [(n, b) for n, b in blocks if n != name]
+                            blocks.append((name, blk.splitlines()))
+                            merged += 1
+                        for name, _b in delta.get("REMOVED", []):
+                            blocks = [(n, b) for n, b in blocks if n != name]
+                            merged += 1
+                        open(living, "w").write(self._join_req_blocks(pre, blocks))
+                        caps.append(os.path.basename(os.path.dirname(rel)))
+                arch = os.path.join(work, "openspec", "archive",
+                                    f"{_t.strftime('%Y-%m-%d')}-{slug}")
+                os.makedirs(os.path.dirname(arch), exist_ok=True)
+                if os.path.exists(arch):
+                    _sh.rmtree(arch)
+                _sh.move(cdir, arch)
+                run = lambda *a: _sp.run(list(a), cwd=work, capture_output=True,
+                                         text=True, timeout=120)
+                run("git", "add", "-A")
+                cm = run("git", "-c", "user.name=it-lead", "-c",
+                         "user.email=it-lead@local", "commit", "-m",
+                         f"openspec: archive {slug} ({merged} requirements merged)")
+                if "nothing to commit" in (cm.stdout + cm.stderr):
+                    return
+                p = run("git", "push", "origin", "HEAD:main")
+                if p.returncode != 0:
+                    run("git", "pull", "--rebase", "origin", "main")
+                    p = run("git", "push", "origin", "HEAD:main")
+                self._log_activity(task_id, "spec_archived", agent="it-lead",
+                                   detail=(f"{merged} requirements -> living specs "
+                                           f"[{', '.join(sorted(set(caps)))}]; "
+                                           f"change -> archive/")
+                                   if p.returncode == 0 else f"failed: {p.stderr[:120]}")
+            finally:
+                _sh.rmtree(work, ignore_errors=True)
+        except Exception as e:
+            print(f"⚠️ spec archive failed (non-fatal): {e}", flush=True)
+            try:
+                self._log_activity(task_id, "spec_archive_failed", agent="it-lead",
+                                   detail=f"живые спеки не обновлены: {str(e)[:120]}")
+            except Exception:
+                pass
+
+    def _product_mirror(self, metadata):
+        try:
+            pid = self._pid_from(metadata or {})
+            if not pid:
+                return None
+            with self.task_storage.connection.cursor() as cur:
+                cur.execute("SELECT mirror_url FROM products WHERE id=%s", (int(pid),))
+                row = cur.fetchone()
+            self.task_storage.connection.commit()
+            return row[0] if row and row[0] else None
+        except Exception:
+            return None
+
+    def _spec_first_flow(self, task_id, task_description, metadata):
+        """Returns: 'STOP' (status already set), or None to continue the
+        build; on approval the change rides to the coder via
+        metadata['spec_context'] and is stored in task metadata."""
+        mirror = self._product_mirror(metadata)
+        passport = (metadata or {}).get("sample_passport", "")
+        feedback = ""
+        for rnd in range(1, 4):
+            if mirror:
+                change = self._generate_spec_via_agent(
+                    task_id, task_description, mirror, feedback, passport,
+                    os.path.join(_BASE_DIR, "data", "task-files", task_id))
+                src = "spec-writer agent (mirror explored)"
+                why = "spec-writer agent не смог собрать change (см. logs it-lead)"
+            else:
+                # greenfield has no mirror to explore: the LLM call IS the
+                # primary path there, not a fallback.
+                change = self._generate_spec_change(task_description, metadata,
+                                                    feedback, passport)
+                src = "LLM (greenfield, no code to read)"
+                why = "генерация спеки не удалась (см. logs it-lead)"
+            if not change:
+                # No silent degradation to the bare planner manifest, and no
+                # LLM fallback for product tasks: a spec that did not come
+                # from the real code must not sneak into the build. The task
+                # parks in needs_revision and the auto-recovery sweeper below
+                # re-runs it (infra failures are usually transient).
+                self._update_task_status(
+                    task_id, "needs_revision", f"spec_gen_failed: {why}",
+                    metadata={"auto_retry": {"reason": "spec_gen_failed",
+                                             "attempts_left": 3,
+                                             "next_at": time.time() + 120}})
+                self._log_activity(task_id, "spec_generation_failed", agent="it-lead",
+                                   detail=why)
+                return "STOP"
+            self._log_activity(task_id, "spec_generated_by", agent="it-lead",
+                               detail=src)
+            verdict = self._spec_approval_gate(task_id, change, rnd)
+            if verdict is None:
+                # the requestor fell asleep: re-ask the approval automatically
+                # (the bell question is re-raised on each retry) instead of
+                # dead-ending in needs_revision
+                self._update_task_status(
+                    task_id, "needs_revision",
+                    "спека не утверждена (таймаут ответа)",
+                    metadata={"auto_retry": {"reason": "spec_approval_timeout",
+                                             "attempts_left": 2,
+                                             "next_at": time.time() + 3600}})
+                return "STOP"
+            v, comment = verdict
+            if v == "approve":
+                self._merge_metadata(task_id, {"spec_change": change})
+                self._push_spec_change(task_id, change, metadata)
+                text = "\n\n".join(f"## {p}\n{c}" for p, c in sorted(change.items()))
+                if isinstance(metadata, dict):
+                    metadata["spec_context"] = (
+                        "APPROVED SPEC (OpenSpec change). Implement exactly this; "
+                        "treat the WHEN/THEN scenarios as the acceptance criteria.\n\n"
+                        + text)[:14000]
+                self._log_activity(task_id, "spec_approved", agent="it-lead",
+                                   detail=f"round {rnd}, files: "
+                                          + ", ".join(sorted(change)))
+                # UI tasks: agree the LOOK with the requestor before code too
+                return self._mockup_flow(task_id, task_description, change, metadata)
+
+            feedback = comment
+            self._log_activity(task_id, "spec_rejected", agent="it-lead",
+                               detail=f"round {rnd}: {comment[:150]}")
+        self._update_task_status(task_id, "needs_revision",
+                                 "спека отклонена 3 раза — переформулируйте задачу")
+        return "STOP"
+
+    # ------------------------------------------------------------------
+    # UI mockup stage (P4): the spec says WHAT the interface must do, the
+    # designer agent draws it, the requestor approves the picture, and the
+    # coder reproduces the approved HTML instead of inventing the design.
+    # ------------------------------------------------------------------
+    def _generate_mockup(self, task_id, task_description, ui_design, feedback=""):
+        """Run the ui-designer agent -> (screenshot path, mockup html) or None."""
+        try:
+            import subprocess as _sp, tempfile as _tf, shutil as _sh
+            work = _tf.mkdtemp(prefix="mockup-")
+            try:
+                os.makedirs(os.path.join(work, "mockup"), exist_ok=True)
+                fb = (f"\nЗамечания запросившего к предыдущему макету, учесть:\n"
+                      f"{feedback}\n" if feedback else "")
+                prompt = ("Экран, который нужно спроектировать.\n\n"
+                          f"Задача:\n\"\"\"{task_description[:2500]}\"\"\"\n\n"
+                          "УТВЕРЖДЁННЫЙ UI DESIGN (следовать буквально):\n"
+                          + ui_design[:6000] + fb +
+                          "\nЗапиши макет в mockup/index.html.")
+                from .opencode_run import opencode_agent
+                ok, text, err = opencode_agent(
+                    "ui-designer", work, prompt,
+                    session=f"ses-mockup-{task_id}", timeout=900)
+                html_path = os.path.join(work, "mockup", "index.html")
+                if not (ok and os.path.isfile(html_path)):
+                    print(f"⚠️ ui-designer produced nothing (ok={ok}, "
+                          f"{(err or '')[:100]})", flush=True)
+                    return None
+                html = open(html_path).read()
+                if len(html) < 200:
+                    return None
+                shot = self._capture_screenshot(task_id, "file://" + html_path,
+                                                stage=f"mockup")
+                return shot, html
+            finally:
+                _sh.rmtree(work, ignore_errors=True)
+        except Exception as e:
+            print(f"⚠️ mockup generation failed: {e}", flush=True)
+            return None
+
+    def _mockup_approval_gate(self, task_id, ui_design, shot, rnd):
+        """Bell question with the design text + a link to the screenshot."""
+        field = "MOCKUP_APPROVAL" if rnd == 1 else f"MOCKUP_APPROVAL_R{rnd}"
+        q = ("MOCKUP APPROVAL — согласование внешнего вида до кода. "
+             "Ответьте «утвердить», или напишите замечания — дизайнер "
+             "перерисует.\n\n" + ui_design[:5000])
+        if shot:
+            q += f"\n\nСкриншот макета: {shot} (открыть через UI: http://192.168.51.215:5173{shot})"
+        self._create_clarifications(task_id, [{
+            "field": field, "question": q,
+            "why": "ui-designer нарисовал макет по утверждённой спеке; "
+                   "кодер обязан воспроизвести его",
+            "image": shot or ""}], asked_by="ui-designer")
+        self._update_task_status(task_id, "awaiting_input",
+                                 f"ожидание утверждения макета (раунд {rnd})")
+        self._log_activity(task_id, "mockup_proposed", agent="ui-designer",
+                           detail=f"round {rnd}" + (f": {shot}" if shot else ""))
+        if not self._wait_for_clarifications(task_id):
+            return None
+        ans = ""
+        _, md = self._md_of(task_id)
+        for c in (md.get("clarifications") or []):
+            if c.get("field") == field and c.get("status") == "answered":
+                ans = str(c.get("answer") or "")
+        low = ans.strip().lower()
+        if any(low.startswith(w) for w in self.SPEC_APPROVE_WORDS):
+            return "approve", ""
+        return "revise", ans[:500]
+
+    def _mockup_flow(self, task_id, task_description, change, metadata):
+        """Returns 'STOP' (status set) or None to continue into the build."""
+        ui = (change or {}).get("ui_design.md") or ""
+        if not ui.strip():
+            return None          # no UI in the spec: nothing to approve
+        feedback = ""
+        for rnd in range(1, 3):
+            res = self._generate_mockup(task_id, task_description, ui, feedback)
+            if not res:
+                self._log_activity(task_id, "mockup_failed", agent="ui-designer",
+                                   detail="кодер решает UI сам (по конвенциям)")
+                return None
+            shot, html = res
+            verdict = self._mockup_approval_gate(task_id, ui, shot, rnd)
+            if verdict is None:
+                self._update_task_status(
+                    task_id, "needs_revision", "макет не утверждён (таймаут ответа)",
+                    metadata={"auto_retry": {"reason": "mockup_approval_timeout",
+                                             "attempts_left": 2,
+                                             "next_at": time.time() + 3600}})
+                return "STOP"
+            v, comment = verdict
+            if v == "approve":
+                if isinstance(metadata, dict):
+                    metadata["mockup_html"] = html
+                    metadata["ui_design_approved"] = True
+                self._merge_metadata(task_id, {"mockup_html": html,
+                                               "ui_design_approved": True})
+                self._log_activity(task_id, "mockup_approved", agent="ui-designer",
+                                   detail=f"round {rnd}, {len(html)} bytes"
+                                          + (f", shot {shot}" if shot else ""))
+                return None
+            feedback = comment
+            self._log_activity(task_id, "mockup_rejected", agent="ui-designer",
+                               detail=f"round {rnd}: {comment[:150]}")
+        self._update_task_status(task_id, "needs_revision",
+                                 "макет отклонён 2 раза — уточните требования к UI")
+        return "STOP"
+
     def _execute_multifile_plan(self, task_id: str, task_description: str, file_manifest: list,
                                 llm_plan: dict = None, metadata: dict = None, route: str = "gated",
                                 prebuilt_git_url: str = None, deploy_task_id: str = None):
@@ -996,6 +1753,46 @@ class TaskAssignmentManager:
             self._update_task_status(task_id, "failed", "implementation-engineer unavailable for fan-out")
             return
         coder_endpoint = coder_endpoint.replace("0.0.0.0", "127.0.0.1")
+        # Sample passport: if the requestor attached images, extract their
+        # metadata deterministically (no LLM) BEFORE anything reasons about
+        # the task - the spec writer, the coder and QA all get the same
+        # factual picture of the samples first.
+        att_dir = os.path.join(_BASE_DIR, "data", "task-files", task_id)
+        if os.path.isdir(att_dir) and os.listdir(att_dir):
+            try:
+                from . import sample_passport
+                pj = os.path.join(att_dir, "passport.json")
+                if os.path.isfile(pj):
+                    # the web-ui backend already built it at upload time
+                    _pp = json.load(open(pj))
+                    pp_md = (f"Sample set passport: {_pp['count']} images, "
+                             f"{_pp['with_capture_time']} with capture time. "
+                             f"Devices: {', '.join(_pp.get('devices') or []) or '—'}. "
+                             f"Formats: {', '.join(_pp.get('formats') or [])}.")
+                else:
+                    _pp, pp_md = sample_passport.write_passport(att_dir)
+                if pp_md:
+                    if isinstance(metadata, dict):
+                        metadata["sample_passport"] = pp_md
+                    self._merge_metadata(task_id, {"sample_passport": pp_md})
+                    self._log_activity(task_id, "samples_passported", agent="it-lead",
+                                       detail=f"{_pp['count']} images, "
+                                              f"{_pp['with_capture_time']} with "
+                                              "capture time")
+            except Exception as e:
+                print(f"⚠️ sample passport failed: {e}", flush=True)
+                self._log_activity(task_id, "samples_passport_failed", agent="it-lead",
+                                   detail=f"спека и QA будут без паспорта образцов: {str(e)[:120]}")
+        # spec-first (P2): agree the change with the requestor before coding.
+        # Runs inside the plan thread, so the approval wait never blocks the
+        # assignment request.
+        if not prebuilt_git_url and self._spec_first_enabled(metadata):
+            if not self._md_flag(metadata, "spec_first") and self._pid_from(metadata or {}):
+                self._log_activity(task_id, "spec_first_auto", agent="it-lead",
+                                   detail="product task: spec-first is the default, "
+                                          "context.spec_first=false opts out")
+            if self._spec_first_flow(task_id, task_description, metadata) == "STOP":
+                return
         # "Requires client": guarantee a verification client regardless of planner mood
         if not prebuilt_git_url and self._md_flag(metadata, "requires_client") and \
                 not any(str(f.get("path", "")).endswith("client.py") for f in file_manifest):
@@ -1029,13 +1826,53 @@ class TaskAssignmentManager:
                     _t.sleep(10 * (attempt + 1))
             return path, last
 
-        # Phase A: one self-verifying opencode coder session for the whole manifest;
-        # per-file fan-out remains the fallback. prebuilt_git_url skips building (rework).
+        # Phase A: one self-verifying opencode coder session for the whole
+        # manifest. Fan-out is the LEGITIMATE mode only when opencode is absent
+        # (OPENCODE_BUILD=0 / no binary); a failed build must fail the task
+        # honestly, not silently ship a degraded per-file stub.
+        # prebuilt_git_url skips building (rework).
         git_url = prebuilt_git_url
         results = None
         if not git_url and os.environ.get("OPENCODE_BUILD", "1") != "0":
-            git_url = self._build_via_opencode(task_id, task_description, file_manifest,
-                                               coder_endpoint, metadata)
+            base = None
+            try:
+                md = metadata or {}
+                pid = self._pid_from(md)
+                if pid:
+                    with self.task_storage.connection.cursor() as pc:
+                        pc.execute("SELECT name, mirror_url FROM products WHERE id=%s",
+                                   (int(pid),))
+                        prow = pc.fetchone()
+                    self.task_storage.connection.commit()
+                    if prow:
+                        base = prow[1]
+                        # multi-file tree iteration, like rework: the planner's
+                        # greenfield manifest would confuse the artifact validator
+                        file_manifest = self._gated_manifest_synth()
+                        self._log_activity(task_id, "product_source", agent="it-lead",
+                                           detail=f"building on product '{prow[0]}' mirror")
+            except Exception:
+                base = None
+            git_url, why, berr = self._build_via_opencode(
+                task_id, task_description, file_manifest,
+                coder_endpoint, metadata, base_tree=base)
+            if git_url is None and why == "failed":
+                # opencode was available but the build failed: fail the task
+                # with the real error instead of shipping a degraded stub.
+                self._log_activity(task_id, "build_failed",
+                                   agent="implementation-engineer",
+                                   detail=(berr or "")[:500])
+                self._update_task_status(
+                    task_id, "failed",
+                    f"opencode build failed: {(berr or '')[:300]}")
+                return
+            if git_url is None and why == "awaiting_input":
+                # status already set to needs_revision by the timeout path
+                return
+            # why == "unavailable" -> fall through to per-file fan-out (legit)
+            if git_url is None and why == "unavailable":
+                self._log_activity(task_id, "build_mode", agent="it-lead",
+                                   detail="opencode unavailable on host -> per-file fan-out")
         if git_url is None:
             results = {}
             with ThreadPoolExecutor(max_workers=3) as ex:
@@ -1169,7 +2006,14 @@ class TaskAssignmentManager:
                     self._merge_metadata(task_id, {"screenshots": [
                         {"stage": "deploy", "url": shot, "ts": time.time()}]})
                     self._log_activity(task_id, "screenshot", agent="it-lead", detail=shot)
-                    self._visual_gate(task_id, task_description)
+                    vis_ok = self._visual_gate(task_id, task_description)
+                    if vis_ok is False:
+                        _rv = ((self._md_of(task_id)[1] or {}).get("visual_review") or {})
+                        self._update_task_status(
+                            task_id, "needs_revision",
+                            "visual review FAIL против утверждённого UI-дизайна: "
+                            + "; ".join(str(x) for x in (_rv.get("issues") or []))[:300])
+                        return
                 acc_ok, acc_out = self._run_client_acceptance(task_id, url)
                 self._log_activity(task_id, "client_acceptance", agent="qa-engineer",
                                    detail=("PASS" if acc_ok else f"FAIL: {acc_out[:200]}")
@@ -1180,6 +2024,7 @@ class TaskAssignmentManager:
                     return
                 if self._finalize_selffix(task_id):
                     return
+                self._sync_product_mirror(task_id, metadata)
                 self._generate_docs(task_id)
                 self._update_task_status(task_id, "done",
                                          ("Rework deliverable: gates passed, redeployed at " + url
@@ -1192,6 +2037,7 @@ class TaskAssignmentManager:
             return
         if self._finalize_selffix(task_id):
             return
+        self._sync_product_mirror(task_id, metadata)
         self._generate_docs(task_id)
         self._update_task_status(task_id, "done",
                                  ("Rework deliverable: gates passed (no deploy expected)"
@@ -1229,6 +2075,106 @@ class TaskAssignmentManager:
                 except Exception:
                     pass
         threading.Thread(target=_run, daemon=True).start()
+
+    def _pid_from(self, md, depth=0):
+        """product_id may sit at top level or nested in assign wrappers."""
+        if not isinstance(md, dict) or depth > 4:
+            return None
+        if md.get("product_id"):
+            return md["product_id"]
+        for v in md.values():
+            r = self._pid_from(v, depth + 1)
+            if r:
+                return r
+        return None
+
+    def _sync_product_mirror(self, task_id, metadata):
+        """After gates: copy the accepted results/<task> tree into the product
+        mirror so the product accumulates the outcome of its tasks."""
+        try:
+            md = metadata or {}
+            pid = self._pid_from(md)
+            if not pid:
+                return
+            with self.task_storage.connection.cursor() as c:
+                c.execute("SELECT name, mirror_url FROM products WHERE id=%s",
+                          (int(pid),))
+                row = c.fetchone()
+            self.task_storage.connection.commit()
+            if not row:
+                return
+            pname, mirror = row
+            import shutil as _sh
+            import subprocess as _sp
+            import tempfile as _tf
+            res_repo = "/tmp/mcp-vibe-coding-git/repo"
+            pl = _sp.run(["git", "-C", res_repo, "pull", "-q", "--rebase", "origin", "main"],
+                         capture_output=True, timeout=300)
+            if pl.returncode != 0:
+                # dirty worktree (e.g. tmpfiles cleanup) blocks the rebase:
+                # discard foreign changes to tracked files and retry once
+                _sp.run(["git", "-C", res_repo, "rebase", "--abort"], capture_output=True)
+                _sp.run(["git", "-C", res_repo, "checkout", "--", "."], capture_output=True)
+                pl = _sp.run(["git", "-C", res_repo, "pull", "-q", "--rebase", "origin", "main"],
+                             capture_output=True, timeout=300)
+                if pl.returncode != 0:
+                    self._log_activity(task_id, "product_sync", agent="it-lead",
+                                       detail=f"skipped (results clone unsynced: "
+                                              f"{(pl.stderr or b'')[:100]!r})")
+                    return
+            src = os.path.join(res_repo, "results", task_id)
+            if not os.path.isdir(src):
+                self._log_activity(task_id, "product_sync", agent="it-lead",
+                                   detail="skipped (no results tree)")
+                return
+            tmp = _tf.mkdtemp(prefix="prod-sync-")
+            try:
+                work = os.path.join(tmp, "w")
+                cl = _sp.run(["git", "clone", "--", mirror, work],
+                             capture_output=True, text=True, timeout=300)
+                if cl.returncode != 0:
+                    self._log_activity(task_id, "product_sync", agent="it-lead",
+                                       detail=f"skipped (clone: {cl.stderr[:100]})")
+                    return
+                for item in os.listdir(work):
+                    # openspec/ is mirror-owned: living specs, archives and the
+                    # approved change folder must survive a product sync.
+                    if item in (".git", "openspec"):
+                        continue
+                    p = os.path.join(work, item)
+                    _sh.rmtree(p) if os.path.isdir(p) else os.remove(p)
+                for item in os.listdir(src):
+                    if item in (".git", "docs", "MANIFEST.md", "AGENTS.md", "openspec"):
+                        continue
+                    s = os.path.join(src, item)
+                    d = os.path.join(work, item)
+                    _sh.copytree(s, d) if os.path.isdir(s) else _sh.copy(s, d)
+                run = lambda *a: _sp.run(list(a), cwd=work, capture_output=True,
+                                         text=True, timeout=300)
+                run("git", "add", "-A")
+                cm = run("git", "-c", "user.name=it-lead", "-c",
+                         "user.email=it-lead@local", "commit", "-m",
+                         f"product update from task {task_id}")
+                if "nothing to commit" in (cm.stdout + cm.stderr):
+                    self._log_activity(task_id, "product_sync", agent="it-lead",
+                                       detail="no changes")
+                    return
+                p = run("git", "push", "origin", "HEAD:main")
+                self._log_activity(task_id, "product_sync", agent="it-lead",
+                                   detail=("ok -> " + pname) if p.returncode == 0
+                                   else f"failed: {p.stderr[:120]}")
+                if p.returncode == 0:
+                    # P3: the task is accepted -> fold its spec delta into the
+                    # living specs and archive the change folder.
+                    self._archive_spec_change(task_id, md)
+            finally:
+                _sh.rmtree(tmp, ignore_errors=True)
+        except Exception as e:
+            try:
+                self._log_activity(task_id, "product_sync", agent="it-lead",
+                                   detail=f"skipped ({str(e)[:100]})")
+            except Exception:
+                pass
 
     def _finalize_selffix(self, task_id) -> bool:
         """M6: if this rework was a self-fix over a snapshot, compute the
@@ -1276,7 +2222,7 @@ class TaskAssignmentManager:
                                detail="skipped (headless shell not found)")
             return None
         try:
-            d = f"/var/www/shots/{task_id}"
+            d = f"{os.environ.get('SHOTS_DIR', '/var/www/shots')}/{task_id}"
             os.makedirs(d, exist_ok=True)
             out = os.path.join(d, f"{stage}.png")
             subprocess.run([binp, "--headless", "--no-sandbox", "--disable-gpu",
@@ -1307,12 +2253,26 @@ class TaskAssignmentManager:
                                detail="skipped (qa not registered)")
             return
         try:
+            _, _tmd = self._md_of(task_id)
+            va = self._md_value(_tmd, "visual_assets")
+            note = {"generate": "\n[Requestor decision] AI-generated UI imagery is allowed; "
+                                "README '## Visual assets' must list it.",
+                    "forbid": "\n[Requestor decision] Generated artwork is forbidden; CSS/SVG "
+                              "graphics are expected and their absence is NOT a defect."
+                    }.get(va, "")
+            try:
+                _sc = ((_tmd.get("spec_change") or {}).get("ui_design.md")) or ""
+                if _sc and _tmd.get("ui_design_approved"):
+                    note += ("\n[Approved UI design - verify the screenshot against it]\n"
+                             + str(_sc)[:2500])
+            except Exception:
+                pass
             r = requests.post(ep, json={
                 "jsonrpc": "2.0", "id": f"vis-{task_id}", "method": "tools/call",
                 "params": {"name": "visual_review", "arguments": {
                     "task_id": task_id,
-                    "image_path": f"/var/www/shots/{task_id}/deploy.png",
-                    "task_description": (task_description or "")[:4000]}}},
+                    "image_path": f"{os.environ.get('SHOTS_DIR', '/var/www/shots')}/{task_id}/deploy.png",
+                    "task_description": ((task_description or "")[:4000] + note)}}},
                 timeout=300)
             out = r.json().get("result", {})
             if isinstance(out, dict) and isinstance(out.get("result"), dict):
@@ -1320,14 +2280,20 @@ class TaskAssignmentManager:
             if not isinstance(out, dict):
                 out = {}
             verdict = str(out.get("verdict", "skipped")).lower()
-            detail = f"{verdict.upper()} (advisory)"
+            # with an approved design/mockup in play the visual check is no
+            # longer a courtesy: the requestor agreed to a specific look, so
+            # a FAIL means the artifact is not what was agreed
+            blocking = bool(_tmd.get("ui_design_approved"))
+            detail = f"{verdict.upper()} ({'blocking' if blocking else 'advisory'})"
             if verdict == "fail":
                 detail += ": " + "; ".join(str(x) for x in (out.get("issues") or []))[:200]
             self._merge_metadata(task_id, {"visual_review": out})
             self._log_activity(task_id, "visual_gate", agent="qa-engineer", detail=detail)
+            return not (blocking and verdict == "fail")
         except Exception as e:
             self._log_activity(task_id, "visual_gate", agent="qa-engineer",
                                detail=f"error (advisory): {str(e)[:120]}")
+            return True
 
     def _poll_async_task_result(self, agent_endpoint: str, task_id: str, max_retries: int = 7200) -> Optional[Dict[str, Any]]:
         """
@@ -1447,6 +2413,8 @@ class TaskAssignmentManager:
                         "llm_plan": None}
         except Exception as e:
             print(f"⚠️ concurrency guard check failed: {e}")
+            self._log_activity(task_id, "concurrency_guard_error", agent="it-lead",
+                               detail=f"защита от параллельных прогонов не сработала: {str(e)[:100]}")
 
         result = {
             "task_id": task_id,
@@ -1504,6 +2472,8 @@ class TaskAssignmentManager:
                 print(f"✅ LLM planner returned, llm_plan type: {type(llm_plan)}")
             except Exception as e:
                 print(f"❌ LLM planner ERROR: {e}")
+                self._log_activity(task_id, "planner_failed", agent="it-lead",
+                                   detail=f"правила вместо LLM-плана: {str(e)[:150]}")
                 import traceback
                 traceback.print_exc()
                 # Fallback plan - check deployment flag FIRST
@@ -1595,10 +2565,9 @@ class TaskAssignmentManager:
                 if self.task_storage:
                     self._update_task_status(task_id, "in_progress",
                                              f"Multi-file plan: {len(file_manifest)} files")
-                threading.Thread(target=self._execute_multifile_plan,
-                                 args=(task_id, task_description, file_manifest,
-                                       llm_plan, metadata, route),
-                                 daemon=True).start()
+                self._pipe_thread(task_id, self._execute_multifile_plan,
+                                  task_id, task_description, file_manifest,
+                                  llm_plan, metadata, route)
                 result["status"] = "in_progress"
                 result["message"] = f"Multi-file plan: {len(file_manifest)} files generated in parallel"
                 result["forwarded_to_agent"] = True
@@ -2056,7 +3025,7 @@ class TaskAssignmentManager:
                 subprocess.run(["git", "config", "user.name", "MCP Agent"], cwd=git_workdir, check=True, capture_output=True)
 
             # Get git repo URL
-            git_repo_url = os.environ.get("MCP_GIT_REPO_URL", "ssh://sorokin@192.168.51.187/home/sorokin/mcp-results.git")
+            git_repo_url = results_repo_url()
 
             # Clone/pull repo
             if not os.path.exists(os.path.join(git_workdir, ".git")):
@@ -2261,8 +3230,14 @@ class TaskAssignmentManager:
         return {"description": task_description}
 
     def _update_task_status(self, task_id: str, status: str, status_reason: str,
-                          metadata: Optional[Dict[str, Any]] = None) -> bool:
-        """Update task status with history tracking"""
+                          metadata: Optional[Dict[str, Any]] = None,
+                          force: bool = False) -> bool:
+        """Update task status with history tracking.
+
+        'cancelled' is terminal for the pipeline: once an operator cancels a
+        task, the still-unwinding build/gate threads must not overwrite it
+        (they would mark it failed). Explicit transitions (cancel, restart)
+        pass force=True."""
         try:
             if not self.task_storage:
                 return False
@@ -2271,6 +3246,9 @@ class TaskAssignmentManager:
             task = self.task_storage.get_task(task_id)
             if not task:
                 print(f"⚠️ Task {task_id} not found for status update")
+                return False
+            if not force and task.get("status") == "cancelled" and status != "cancelled":
+                print(f"⛔ status update '{status}' ignored for cancelled task {task_id}")
                 return False
 
             # Merge metadata
@@ -2308,6 +3286,40 @@ class TaskAssignmentManager:
             import traceback
             traceback.print_exc()
             return False
+
+    def _guard(self, task_id, fn, *args, **kwargs):
+        """Pipeline-thread body wrapper: an exception that escapes the stage
+        code used to vanish into stdout (task-1796030203664 sat in
+        in_progress for 13 minutes with a dead thread and no trace in the
+        task history). Surface it in the activity feed and park the task in
+        an auto-recoverable state instead."""
+        try:
+            fn(*args, **kwargs)
+        except Exception as e:
+            tb = traceback.format_exc()
+            tail = " | ".join(ln.strip() for ln in tb.strip().splitlines()[-3:])
+            print(f"❌ pipeline thread died for {task_id}: {e}", flush=True)
+            try:
+                self._log_activity(task_id, "pipeline_thread_died", agent="it-lead",
+                                   detail=f"{type(e).__name__}: {str(e)[:200]} :: {tail[:400]}")
+                self._update_task_status(
+                    task_id, "needs_revision",
+                    f"внутренняя ошибка конвейера: {type(e).__name__}: {str(e)[:160]}",
+                    metadata={"auto_retry": {"reason": "pipeline_thread_died",
+                                             "attempts_left": 2,
+                                             "next_at": time.time() + 120}})
+            except Exception as e2:
+                print(f"⚠️ could not record pipeline_thread_died for {task_id}: {e2}",
+                      flush=True)
+
+    def _pipe_thread(self, task_id, fn, *args, **kwargs):
+        """Named, guarded pipeline thread (the name lets the global
+        threading.excepthook attribute a crash to the task)."""
+        t = threading.Thread(target=self._guard, args=(task_id, fn) + args,
+                             kwargs=kwargs, daemon=True,
+                             name=f"pipe:{task_id}")
+        t.start()
+        return t
 
     def _log_activity(self, task_id: str, event: str, agent: Optional[str] = None,
                       detail: Optional[str] = None):
@@ -2358,6 +3370,8 @@ class TaskAssignmentManager:
                     print(f"✅ Deployment flag enabled for task {task_id} (from UI checkbox)")
         except Exception as e:
             print(f"⚠️  Could not check deployment flag: {e}")
+            self._log_activity(task_id, "deploy_flag_unreadable", agent="it-lead",
+                               detail=f"деплой может быть пропущен ошибкой: {str(e)[:120]}")
 
         if (any(kw in task_lower for kw in deployment_keywords) or deploy_flag_enabled) and "implementation-engineer" in current_agent_normalized:
             if not workflow_sequence or workflow_sequence[-1] != "devops-engineer":
@@ -2443,14 +3457,39 @@ class TaskAssignmentManager:
             r2 = "gated" if "devops" in wf else "simple"
             manifest = (self._gated_manifest_synth() if r2 == "gated"
                         else self._single_manifest_synth(llm_plan))
+            # carry the task's creation metadata into the build: passing {}
+            # silently dropped spec_first/product_id/sample_passport and the
+            # requirements engineer's output (task-1796030203664 built blind)
+            meta = {}
+            try:
+                _, _tmd = self._md_of(task_id)
+                _orig = ((_tmd.get("original_arguments") or {})
+                         .get("original_arguments") or {}).get("metadata") or {}
+                for k in ("deploy_after_implementation", "requires_client",
+                          "spec_first", "product_id", "sample_passport",
+                     "visual_assets"):
+                    if k in _orig:
+                        meta[k] = _orig[k]
+            except Exception:
+                pass
+            if prev_result:
+                try:
+                    spec_text = (prev_result if isinstance(prev_result, str)
+                                 else json.dumps(prev_result, ensure_ascii=False,
+                                                 default=str))
+                    meta["spec_context"] = ("REQUIREMENTS ANALYSIS (authoritative input "
+                                            "from the requirements engineer):\n"
+                                            + spec_text)[:14000]
+                except Exception:
+                    pass
             self._log_activity(task_id, "route", agent="it-lead",
-                               detail=f"{r2}: workflow continuation via build flow")
+                               detail=f"{r2}: workflow continuation via build flow"
+                                      + (" +req-analysis" if meta.get("spec_context") else ""))
             self._update_task_status(task_id, "in_progress",
                                      f"Build flow continuation: {len(manifest)} files")
-            threading.Thread(target=self._execute_multifile_plan,
-                             args=(task_id, task_description, manifest,
-                                   llm_plan, {}, r2),
-                             daemon=True).start()
+            self._pipe_thread(task_id, self._execute_multifile_plan,
+                              task_id, task_description, manifest,
+                              llm_plan, meta, r2)
             return
 
         # Get tool for next agent from LLM plan
@@ -2737,7 +3776,10 @@ class TaskAssignmentManager:
                             print(f"   Error: {error_message}", flush=True)
                             self._trigger_code_regeneration(task_id, task_description, error_message, workflow_sequence, llm_plan)
 
-                import threading
+                # NOTE: no local `import threading` here - it shadowed the
+                # module-level name and made earlier threading.Thread() calls
+                # in this function raise UnboundLocalError (task-1796030203664
+                # died silently in the build continuation)
                 threading.Thread(target=workflow_poller, daemon=True).start()
                 print(f"✅ Workflow polling thread spawned for task {task_id}")
             else:
@@ -2816,7 +3858,7 @@ class TaskAssignmentManager:
                                 deploy_flag = inner_metadata.get("deploy_after_implementation", False)
                                 
                                 # Use the configured git repo URL
-                                git_repo_url = os.environ.get("MCP_GIT_REPO_URL", "ssh://sorokin@192.168.51.187/home/sorokin/mcp-results.git")
+                                git_repo_url = results_repo_url()
                                 
                                 # Clone/pull repo
                                 if not os.path.exists(os.path.join(git_workdir, ".git")):
@@ -2845,6 +3887,9 @@ class TaskAssignmentManager:
                                 
                             except Exception as e:
                                 print(f"❌ Failed to store inline code to git: {e}")
+                                self._log_activity(task_id, "artifact_store_failed",
+                                                   agent="it-lead",
+                                                   detail=f"код не сохранён в git: {str(e)[:150]}")
                                 import traceback
                                 traceback.print_exc()
 
@@ -3120,7 +4165,7 @@ Please implement this corrected code in {original_language} and prepare it for d
         the results repo and adopt the tree if found."""
         import subprocess
         repo = "/tmp/mcp-vibe-coding-git/repo"
-        url = "ssh://sorokin@192.168.51.187/home/sorokin/mcp-results.git"
+        url = results_repo_url()
         try:
             if not os.path.isdir(os.path.join(repo, ".git")):
                 subprocess.run(["git", "clone", "-q", "--filter=blob:none",
@@ -3142,6 +4187,8 @@ Please implement this corrected code in {original_language} and prepare it for d
                 return tree
         except Exception as e:
             print(f"⚠️ git_url recovery probe failed for {task_id}: {e}", flush=True)
+            self._log_activity(task_id, "git_url_probe_failed", agent="it-lead",
+                               detail=f"артефакт не найден в results-репозитории: {str(e)[:100]}")
         return None
 
     def _trigger_rework_workflow(self, task_id: str, issue_description: str, additional_comments: str, priority: str = "medium"):
@@ -3280,8 +4327,253 @@ Please generate the complete, corrected code with proper {metadata.get('language
 
         except Exception as e:
             print(f"❌ Error triggering rework workflow: {e}", flush=True)
+            try:
+                self._log_activity(task_id, "rework_failed", agent="it-lead",
+                                   detail=f"не удалось запустить доработку: {str(e)[:150]}")
+            except Exception:
+                pass
             import traceback
             traceback.print_exc()
+
+    def cancel_task(self, task_id: str) -> Dict[str, Any]:
+        """Operator stop: mark an active task cancelled and abort the coder's
+        opencode build session if one is running. Unwinding pipeline threads
+        cannot overwrite 'cancelled' (see _update_task_status guard)."""
+        if not self.task_storage:
+            return {"success": False, "error": "no task storage"}
+        task_obj = self.task_storage.get_task(task_id)
+        if not task_obj:
+            return {"success": False, "error": f"task not found: {task_id}"}
+        status = task_obj.get("status", "")
+        if status in ("cancelled",):
+            return {"success": True, "already": True, "status": status}
+        if status not in ("submitted", "in_progress", "review", "awaiting_input",
+                          "rework_in_progress", "needs_revision"):
+            return {"success": False,
+                    "error": f"task is {status}; nothing to cancel"}
+        self._update_task_status(task_id, "cancelled", "cancelled by operator",
+                                 force=True)
+        self._log_activity(task_id, "cancelled", agent="it-lead",
+                           detail=f"operator cancel (was {status})")
+        aborted = False
+        try:
+            ep = self.routing_engine.get_agent_endpoint("implementation-engineer")
+            ep = ep.replace("0.0.0.0", "127.0.0.1")
+            r = requests.post(ep, json={
+                "jsonrpc": "2.0", "id": f"cancel-{task_id}", "method": "tools/call",
+                "params": {"name": "abort_build", "arguments": {"task_id": task_id}}},
+                timeout=30)
+            body = r.json().get("result", {})
+            if isinstance(body, dict) and isinstance(body.get("result"), dict):
+                body = body["result"]
+            aborted = bool(isinstance(body, dict) and body.get("success"))
+        except Exception as e:
+            print(f"cancel_task {task_id}: session abort not confirmed ({e})", flush=True)
+            self._log_activity(task_id, "cancel_unconfirmed", agent="it-lead",
+                               detail=f"сессия сборки могла остаться живой: {str(e)[:100]}")
+        return {"success": True, "task_id": task_id, "status": "cancelled",
+                "session_aborted": aborted}
+
+    def _failure_brief(self, task_id: str) -> str:
+        """Last failure evidence from the activity log, so a restart tells the
+        coder WHY the previous run died (deploy errors in particular happen
+        after the coder's session is gone - without this it retries blind)."""
+        try:
+            task = self.task_storage.get_task(task_id) or {}
+            acts = task.get("activity") or []
+            if isinstance(acts, str):
+                acts = json.loads(acts)
+            notes = []
+            for a in reversed(acts if isinstance(acts, list) else []):
+                if not isinstance(a, dict):
+                    continue
+                ev = str(a.get("event", ""))
+                d = str(a.get("detail") or "")[:300]
+                if ev in ("build_failed", "rework_failed") or \
+                   (ev in ("deploy_done", "deploy") and "error" in d.lower()) or \
+                   (ev in ("qa_gate", "security_gate") and "fail" in d.lower()):
+                    notes.append(f"{ev}: {d}")
+                if len(notes) >= 3:
+                    break
+            return " | ".join(reversed(notes))
+        except Exception:
+            return ""
+
+    def restart_task(self, task_id: str, from_step: str = "auto") -> Dict[str, Any]:
+        """Restart a failed/stale task from a sensible step instead of redoing
+        everything. from_step:
+          auto   - infer from artifacts (git_url/workspace) and last activity
+          build  - rerun the coder: resume a live opencode workspace if present,
+                   else rebuild from the existing artifact tree (rework mode)
+          gates  - rerun QA/security/docs on the existing artifact (no build)
+          deploy - rerun only the devops deployment of the existing artifact
+        Runs in a background thread; returns immediately with the chosen step."""
+        if not self.task_storage:
+            return {"success": False, "error": "no task storage"}
+        task_obj = self.task_storage.get_task(task_id)
+        if not task_obj:
+            return {"success": False, "error": f"task not found: {task_id}"}
+        status = task_obj.get("status", "")
+        if status in ("submitted", "in_progress", "review", "rework_in_progress",
+                      "awaiting_input"):
+            return {"success": False,
+                    "error": f"task is {status}; restart applies to "
+                             "failed/needs_revision/cancelled/done"}
+        if from_step not in ("auto", "build", "gates", "deploy"):
+            return {"success": False, "error": f"unknown from_step: {from_step}"}
+        metadata = task_obj.get("metadata", {}) or {}
+        if isinstance(metadata, str):
+            try:
+                metadata = json.loads(metadata)
+            except Exception:
+                metadata = {}
+        git_url = (metadata.get("git_url") or "").strip() or \
+                  (self._recover_git_url(task_id) or "")
+        desc = task_obj.get("description", "")
+        want_deploy = bool(metadata.get("deploy_after_implementation"))
+        ws = Path(tempfile.gettempdir()) / "oc-builds" / task_id
+
+        if from_step == "auto":
+            # last activity event tells where it died; fall back to artifacts
+            last_ev = ""
+            try:
+                acts = task_obj.get("activity") or task_obj.get("activity_log") or []
+                for a in reversed(acts if isinstance(acts, list) else []):
+                    ev = a.get("event") if isinstance(a, dict) else str(a)
+                    if ev and ev not in ("restarted",):
+                        last_ev = str(ev)
+                        break
+            except Exception:
+                pass
+            if last_ev.startswith("deploy") and git_url:
+                from_step = "deploy"
+            elif last_ev.startswith(("qa_", "security_", "docs", "gate")) and git_url:
+                from_step = "gates"
+            elif git_url and not ws.exists():
+                from_step = "gates"
+            else:
+                from_step = "build"
+
+        if from_step == "build" and not git_url and not ws.exists():
+            return {"success": False,
+                    "error": "nothing to restart from: no artifact tree and no "
+                             "opencode workspace - resubmit the task instead"}
+        if from_step in ("gates", "deploy") and not git_url:
+            return {"success": False,
+                    "error": f"cannot restart from {from_step}: task has no "
+                             "artifact (git_url) - restart from build instead"}
+
+        self._update_task_status(task_id, "in_progress", f"restarted from {from_step}",
+                                 metadata={"auto_retry": None}, force=True)
+        self._log_activity(task_id, "restarted", agent="it-lead",
+                           detail=f"from_step={from_step} git_url={'yes' if git_url else 'no'} "
+                                  f"workspace={'yes' if ws.exists() else 'no'}")
+        # tell the retry WHY the previous run died - deploy/gate failures happen
+        # after the coder session ends, so without this it repeats the same mistake
+        brief = self._failure_brief(task_id)
+
+        def _run():
+            try:
+                if from_step == "build":
+                    if ws.exists():
+                        # live workspace: resume the SAME opencode session
+                        try:
+                            ep = self.routing_engine.get_agent_endpoint(
+                                "implementation-engineer").replace("0.0.0.0", "127.0.0.1")
+                            # clear a stuck session from the interrupted run: serve
+                            # queues prompts behind a phantom-busy session and never
+                            # runs them silently. The workspace is the source of truth
+                            # and the RETRY prompt is self-contained, so a fresh
+                            # session over the same workspace is the correct restart.
+                            try:
+                                requests.post(ep, json={
+                                    "jsonrpc": "2.0", "id": f"abort-{task_id}",
+                                    "method": "tools/call", "params": {
+                                        "name": "abort_build",
+                                        "arguments": {"task_id": task_id}}}, timeout=30)
+                            except Exception:
+                                pass
+                            # same observability as _build_via_opencode: a start
+                            # event + the SSE watcher streaming agent_step entries,
+                            # otherwise the history looks dead for the whole build
+                            self._log_activity(task_id, "build_project",
+                                               agent="implementation-engineer",
+                                               detail="opencode session resumed (restart from build)")
+                            sid = f"ses-build-{task_id}"
+                            stop = threading.Event()
+                            beat = {}
+                            watcher = threading.Thread(
+                                target=self._watch_session,
+                                args=(task_id, sid, stop),
+                                kwargs={"beat": beat}, daemon=True)
+                            watcher.start()
+                            threading.Thread(
+                                target=self._silence_watchdog,
+                                args=(task_id, stop, beat), daemon=True).start()
+                            threading.Event().wait(3)  # let the SSE stream connect
+                            try:
+                                r = requests.post(ep, json={
+                                    "jsonrpc": "2.0", "id": f"restart-{task_id}",
+                                    "method": "tools/call", "params": {
+                                        "name": "resume_build", "arguments": {
+                                            "task_id": task_id,
+                                            "message": ("RETRY after a failed run."
+                                                        + (f" Previous failure from the pipeline "
+                                                           f"history: {brief}." if brief else "")
+                                                        + " Inspect the current workspace state, "
+                                                        "fix the ROOT CAUSE of that failure "
+                                                        "(do not just re-run the same steps), "
+                                                        "verify, and finish the build.")}}},
+                                    timeout=3600)
+                            finally:
+                                stop.set()
+                            out = r.json().get("result", {})
+                            if isinstance(out, dict) and isinstance(out.get("result"), dict):
+                                out = out["result"]
+                            if isinstance(out, dict) and out.get("success") and out.get("git_url"):
+                                git = out["git_url"]
+                                self._merge_metadata(task_id, {"git_url": git})
+                                self._execute_multifile_plan(
+                                    task_id, desc, [], metadata=metadata,
+                                    prebuilt_git_url=git)
+                                return
+                            self._update_task_status(
+                                task_id, "failed",
+                                f"restart(build/resume) failed: "
+                                f"{str(out.get('error') if isinstance(out, dict) else out)[:300]}")
+                            return
+                        except Exception as e:
+                            self._update_task_status(
+                                task_id, "failed", f"restart(build/resume) error: {str(e)[:300]}")
+                            return
+                    # no live workspace but artifact exists: rework-style rebuild
+                    self._execute_rework_plan(
+                        task_id,
+                        "RETRY after a failed run." + (f" Previous failure from the "
+                        f"pipeline history: {brief}." if brief else "") +
+                        " Re-verify the existing tree, fix the ROOT CAUSE of that "
+                        "failure, and complete the gates.",
+                        git_url, want_deploy=want_deploy)
+                elif from_step == "gates":
+                    self._execute_multifile_plan(task_id, desc, [],
+                                                 metadata=metadata,
+                                                 prebuilt_git_url=git_url)
+                elif from_step == "deploy":
+                    res = self._deploy_multifile(task_id, git_url)
+                    if isinstance(res, dict) and res.get("error"):
+                        self._update_task_status(task_id, "failed",
+                                                 f"restart(deploy) failed: {str(res['error'])[:300]}")
+                    else:
+                        self._log_activity(task_id, "deploy_restarted_done",
+                                           agent="devops-engineer", detail=str(res)[:200])
+                        self._update_task_status(task_id, "done", "redeployed on restart")
+            except Exception as e:
+                self._update_task_status(task_id, "failed",
+                                         f"restart error: {type(e).__name__}: {str(e)[:300]}")
+
+        threading.Thread(target=_run, daemon=True).start()
+        return {"success": True, "task_id": task_id, "restarted_from": from_step,
+                "artifact": bool(git_url), "workspace": ws.exists()}
 
     def _execute_rework_plan(self, task_id, rework_prompt, base_git_url, want_deploy=True):
         """In-place rework: fix the existing artifact tree (or rebuild from the
@@ -3306,8 +4598,9 @@ Please generate the complete, corrected code with proper {metadata.get('language
             self._log_activity(task_id, "contract_invalidated", agent="it-lead",
                                detail="stale run contract dropped before rework")
             if base_git_url:
-                git_url = self._build_via_opencode(task_id, rework_prompt, [],
-                                                   coder_endpoint, {}, base_tree=base_git_url)
+                git_url, _why, _berr = self._build_via_opencode(
+                    task_id, rework_prompt, [],
+                    coder_endpoint, {}, base_tree=base_git_url)
                 if not git_url:
                     self._update_task_status(task_id, "needs_revision",
                                              "rework failed: fix build error")

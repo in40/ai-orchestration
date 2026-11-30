@@ -127,7 +127,9 @@ class RequirementEngineerHandlers(McpServerHandlers):
         try:
             from mcp_std_server.utils.agent_git_helper import get_agent_git_helper
             import os
-            repo_url = os.environ.get("MCP_GIT_REPO_URL", "ssh://sorokin@192.168.51.187/home/sorokin/mcp-results.git")
+            repo_url = (os.environ.get("MCP_GIT_REPO_URL") or "").strip()
+            if not repo_url:
+                raise RuntimeError("MCP_GIT_REPO_URL is not set - set it in .env")
             
             helper = get_agent_git_helper(
                 agent_name="requirements-engineer",
@@ -1154,7 +1156,9 @@ Please return a document containing:
         try:
             # Try to make a simple call to the LLM
             import requests
-            url = "http://192.168.51.237:1234/v1/models"
+            import os
+            _base = (os.environ.get("LLM_PROVIDER_URL") or "").rsplit("/chat/completions", 1)[0]
+            url = (_base or "http://127.0.0.1:1234/v1") + "/models"
             response = requests.get(url, timeout=5)
             if response.status_code == 200:
                 return "ok"
