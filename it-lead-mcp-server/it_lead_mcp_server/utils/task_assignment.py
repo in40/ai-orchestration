@@ -3620,7 +3620,10 @@ class TaskAssignmentManager:
                             print(f"   Error: {error_message}", flush=True)
                             self._trigger_code_regeneration(task_id, task_description, error_message, workflow_sequence, llm_plan)
 
-                import threading
+                # NOTE: no local `import threading` here - it shadowed the
+                # module-level name and made earlier threading.Thread() calls
+                # in this function raise UnboundLocalError (task-1796030203664
+                # died silently in the build continuation)
                 threading.Thread(target=workflow_poller, daemon=True).start()
                 print(f"✅ Workflow polling thread spawned for task {task_id}")
             else:
