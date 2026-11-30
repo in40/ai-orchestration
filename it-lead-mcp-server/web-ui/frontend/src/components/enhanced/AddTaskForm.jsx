@@ -550,6 +550,24 @@ const AddTaskForm = ({
               )}
             </Box>
 
+            {/* Prerequisites: this task waits for those tasks to be done */}
+            <TextField
+              fullWidth
+              margin="dense"
+              size="small"
+              label="Зависит от задач (id через запятую)"
+              placeholder="task-1796049405138, task-..."
+              value={(taskData.context?.depends_on || []).join(', ')}
+              onChange={(e) => setTaskData(prev => ({
+                ...prev,
+                context: {
+                  ...prev.context,
+                  depends_on: e.target.value.split(',').map(s => s.trim()).filter(Boolean)
+                }
+              }))}
+              helperText="Не начнётся, пока указанные задачи не станут done. Отменённая (cancelled) зависимость считается снятой."
+            />
+
             {/* Acceptance Criteria */}
             <TextField
               fullWidth

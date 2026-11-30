@@ -1317,6 +1317,7 @@ const TaskManagement = () => {
               ['Framework', cp.framework || '—'],
               ['Нужен клиент', cp.requires_client ? 'да' : 'нет'],
               ['Картинки для UI', ({ generate: 'разрешена генерация', forbid: 'запрещена' })[cp.visual_assets] || 'на усмотрение кодера'],
+              ['Зависит от', (cp.depends_on || []).join(', ') || '—'],
               ['Acceptance', cp.acceptance || '—'],
             ];
             return (

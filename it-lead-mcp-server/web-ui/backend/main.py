@@ -537,6 +537,9 @@ async def handle_task_assignment_via_it_lead(task_data: dict):
                     "requires_client": context.get("requires_client", False),
                     "spec_first": context.get("spec_first", False),
                     "visual_assets": context.get("visual_assets") or None,
+                    "depends_on": [str(x).strip() for x in
+                                   (context.get("depends_on") or [])
+                                   if str(x).strip()],
                     "product_id": context.get("product_id")
                 }
                 logger.info(f"Built metadata with deploy_after_implementation={base_arguments['metadata'].get('deploy_after_implementation')}")
@@ -1223,6 +1226,7 @@ def _extract_creation_params(task: dict) -> dict:
         "language": g("programming_language"),
         "requires_client": g("requires_client"),
         "visual_assets": g("visual_assets"),
+        "depends_on": g("depends_on"),
         "acceptance": g("acceptance_criteria"),
         "business_context": g("business_context"),
     }

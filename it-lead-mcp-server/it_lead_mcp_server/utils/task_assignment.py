@@ -232,8 +232,25 @@ class TaskAssignmentManager:
                     "WHERE status='needs_revision' "
                     "AND metadata->'auto_retry' IS NOT NULL")
                 rows = cur.fetchall()
+                # blocked tasks wake up on their own once every prerequisite is
+                # done - nobody has to remember to press a button
+                cur.execute(
+                    "SELECT task_id, metadata FROM task_registry "
+                    "WHERE status='blocked' ORDER BY updated_at LIMIT 50")
+                blocked = cur.fetchall()
                 self.task_storage.connection.commit()
                 cur.close()
+                for tid, raw in blocked:
+                    try:
+                        bmd = raw if isinstance(raw, dict) else json.loads(raw or "{}")
+                        if self._prereq_pending(tid, bmd):
+                            continue
+                        self._log_activity(tid, "prereq_satisfied", agent="it-lead",
+                                           detail="все предшественники done — стартую")
+                        threading.Thread(target=self._auto_retry_task, args=(tid,),
+                                         daemon=True, name=f"prereq:{tid}").start()
+                    except Exception as e:
+                        print(f"⚠️ prereq wake for {tid}: {e}", flush=True)
                 now = _t.time()
                 for tid, raw in rows:
                     try:
@@ -269,7 +286,11 @@ class TaskAssignmentManager:
                             tid, "auto_retry", agent="it-lead",
                             detail=f"reason={ar.get('reason')}, attempts left: "
                                    f"{left - 1}")
-                        self._auto_retry_task(tid)
+                        # never run the pipeline inside the sweeper thread:
+                        # planning is synchronous and one slow task would
+                        # freeze recovery for every other task
+                        threading.Thread(target=self._auto_retry_task, args=(tid,),
+                                         daemon=True, name=f"retry:{tid}").start()
                     except Exception as e:
                         print(f"⚠️ auto-recovery tick for {tid}: {e}", flush=True)
             except Exception as e:
@@ -285,7 +306,8 @@ class TaskAssignmentManager:
                     or md.get("metadata") or {})
             meta = {k: orig[k] for k in
                     ("deploy_after_implementation", "requires_client",
-                     "spec_first", "product_id", "visual_assets") if k in orig}
+                     "spec_first", "product_id", "visual_assets",
+                     "depends_on") if k in orig}
             self.assign_and_forward_task(
                 task_id, task.get("description", ""),
                 priority=task.get("priority", "medium") or "medium",
@@ -908,6 +930,51 @@ class TaskAssignmentManager:
                        json.dumps(metadata or {}).lower())
         return m.group(1) if m else ""
 
+    @staticmethod
+    def _md_list(metadata, name, depth=0):
+        """First list-of-strings found under `name` at any nesting level."""
+        if not isinstance(metadata, dict) or depth > 5:
+            return []
+        v = metadata.get(name)
+        if isinstance(v, list):
+            return [str(x).strip() for x in v if str(x).strip()]
+        if isinstance(v, str) and v.strip():
+            return [s.strip() for s in v.replace(";", ",").split(",") if s.strip()]
+        for val in metadata.values():
+            got = TaskAssignmentManager._md_list(val, name, depth + 1)
+            if got:
+                return got
+        return []
+
+    def _prereq_pending(self, task_id, metadata):
+        """Task ids this task waits on that are not 'done' yet.
+
+        A prerequisite is a hard gate: the pipeline must not build on top of
+        work that has not landed. 'cancelled' counts as resolved (the requestor
+        gave up on it) so a dead dependency cannot block the chain forever."""
+        deps = [d for d in self._md_list(metadata, "depends_on") if d != task_id]
+        if not deps or not self.task_storage:
+            return []
+        try:
+            cur = self.task_storage.connection.cursor()
+            cur.execute(
+                "SELECT task_id, status FROM task_registry WHERE task_id = ANY(%s)",
+                (deps,))
+            found = dict(cur.fetchall())
+            self.task_storage.connection.commit()
+            cur.close()
+        except Exception as e:
+            print(f"⚠️ prereq lookup failed for {task_id}: {e}", flush=True)
+            return []
+        pending = [d for d in deps if found.get(d) not in ("done", "cancelled")]
+        # a dependency we cannot find blocks too (with a visible reason): a typo
+        # must not silently unlock the gate
+        missing = [d for d in deps if d not in found]
+        if missing:
+            self._log_activity(task_id, "prereq_unknown", agent="it-lead",
+                               detail="нет таких задач: " + ", ".join(missing))
+        return pending
+
     def _route_policy(self, task_description, metadata, llm_plan):
         """Deterministic routing policy: which pipeline a task takes.
 
@@ -1276,7 +1343,11 @@ class TaskAssignmentManager:
                 from .opencode_run import opencode_agent
                 ok, text, err = opencode_agent(
                     "spec-writer", work, prompt,
-                    session=f"ses-spec-{task_id}", timeout=600)
+                    session=f"ses-spec-{task_id}",
+                    # 600s was too tight for a big tree: on the platform
+                    # mirror (738 files) the spec-writer timed out and the
+                    # task went spec_gen_failed. Long work is normal here.
+                    timeout=1500)
                 change = {}
                 if ok and os.path.isdir(cdir):
                     for root, _, files in os.walk(cdir):
@@ -1753,6 +1824,14 @@ class TaskAssignmentManager:
             self._update_task_status(task_id, "failed", "implementation-engineer unavailable for fan-out")
             return
         coder_endpoint = coder_endpoint.replace("0.0.0.0", "127.0.0.1")
+        # prerequisites: do not build on top of work that has not landed
+        pending = self._prereq_pending(task_id, metadata)
+        if pending:
+            self._update_task_status(task_id, "blocked",
+                                     "ждёт завершения: " + ", ".join(pending))
+            self._log_activity(task_id, "prereq_pending", agent="it-lead",
+                               detail="пока не done: " + ", ".join(pending))
+            return
         # Sample passport: if the requestor attached images, extract their
         # metadata deterministically (no LLM) BEFORE anything reasons about
         # the task - the spec writer, the coder and QA all get the same
@@ -4206,6 +4285,20 @@ Please implement this corrected code in {original_language} and prepare it for d
             additional_comments: Optional additional comments from the user
             priority: Priority for the rework task
         """
+        # prerequisites apply to reworks too (self-heal and manual rework both
+        # come through here): a task waiting on another must not be rebuilt
+        try:
+            _, _md = self._md_of(task_id)
+            pending = self._prereq_pending(task_id, _md)
+            if pending:
+                self._update_task_status(task_id, "blocked",
+                                         "ждёт завершения: " + ", ".join(pending))
+                self._log_activity(task_id, "prereq_pending", agent="it-lead",
+                                   detail="rework отложен, пока не done: "
+                                          + ", ".join(pending))
+                return
+        except Exception as e:
+            print(f"⚠️ prereq check in rework failed for {task_id}: {e}", flush=True)
         try:
             print(f"🔄 Starting rework workflow for task {task_id}", flush=True)
             print(f"   Issue: {issue_description[:100]}...", flush=True)
