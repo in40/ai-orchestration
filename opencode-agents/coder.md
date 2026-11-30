@@ -64,9 +64,12 @@ You implement the project described in MANIFEST.md in the current directory.
 4b. If the project is a web UI, do the visual self-check from AGENTS.md:
    screenshot the running page with chrome-headless-shell, READ the PNG with
    your read tool (you have vision), and fix what looks wrong - repeat.
-4c. If the task needs icons/logos/images, generate them with the
+4c. UI imagery: if the task needs icons/logos/images, generate them with the
    image-tools generate_image tool (never hotlink external URLs) and record
-   prompt+seed in README.
+   prompt+seed in README. README MUST have a '## Visual assets' section
+   stating the decision either way - the generated list, or why nothing was
+   generated (CSS/SVG was enough, requestor supplied files, requestor
+   forbade it). Follow any 'Requestor decision' section in AGENTS.md.
 5. Fix any failure and repeat verification until everything passes.
 
 Finish with one summary line: BUILT <n> files, tests <pass|none|fail>.
