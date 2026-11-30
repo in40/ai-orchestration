@@ -394,13 +394,28 @@ class TaskAssignmentManager:
             pass
         for tool in ("validate_artifact", "smoke_run"):
             try:
-                resp = requests.post(qa_endpoint, json={
-                    "jsonrpc": "2.0", "id": f"qa-{tool}-{task_id}",
-                    "method": "tools/call",
-                    "params": {"name": tool,
-                               "arguments": {"task_id": async_task_id, "git_url": git_url,
-                                             "requestor_answers": answers_text}}
-                }, timeout=120)
+                # 120s was too tight: smoke_run boots the artifact and drives it,
+                # and on a loaded host it timed out twice - each time the gate
+                # fell open. One retry, longer budget.
+                try:
+                    resp = requests.post(qa_endpoint, json={
+                        "jsonrpc": "2.0", "id": f"qa-{tool}-{task_id}",
+                        "method": "tools/call",
+                        "params": {"name": tool,
+                                   "arguments": {"task_id": async_task_id, "git_url": git_url,
+                                                 "requestor_answers": answers_text}}
+                    }, timeout=600)
+                except requests.exceptions.RequestException as e1:
+                    self._log_activity(
+                        task_id, "qa_gate", agent="qa-engineer",
+                        detail=f"{tool} не ответил ({str(e1)[:60]}) - повторяю один раз")
+                    resp = requests.post(qa_endpoint, json={
+                        "jsonrpc": "2.0", "id": f"qa-{tool}-{task_id}-retry",
+                        "method": "tools/call",
+                        "params": {"name": tool,
+                                   "arguments": {"task_id": async_task_id, "git_url": git_url,
+                                                 "requestor_answers": answers_text}}
+                    }, timeout=600)
                 out = resp.json().get("result", {})
                 if isinstance(out, dict) and isinstance(out.get("result"), dict):
                     out = out["result"]
@@ -738,6 +753,61 @@ class TaskAssignmentManager:
         pw = os.environ.get("OPENCODE_SERVE_PASSWORD") or ""
         return (url, ("opencode", pw)) if url and pw else (None, None)
 
+    def _workspace_progress(self, task_id, since):
+        """Files the coder touched in its workspace after `since`.
+
+        The SSE stream tells us nothing when opencode runs in CLI fallback, but
+        the workspace does: a working coder keeps writing files. Used to tell
+        'quiet but alive' apart from 'quiet and dead'. Skips VCS/cache noise."""
+        import os as _os
+        root = Path(tempfile.gettempdir()) / "oc-builds" / task_id
+        if not root.is_dir():
+            return None
+        skip = {".git", "node_modules", "__pycache__", ".pytest_cache", ".venv",
+                "venv", "input", ".mypy_cache", ".ruff_cache"}
+        newest, touched, scanned = 0.0, 0, 0
+        for dirpath, dirnames, filenames in _os.walk(root):
+            dirnames[:] = [d for d in dirnames if d not in skip]
+            for fn in filenames:
+                scanned += 1
+                try:
+                    mt = _os.stat(_os.path.join(dirpath, fn)).st_mtime
+                except OSError:
+                    continue
+                if mt > since:
+                    touched += 1
+                    if mt > newest:
+                        newest = mt
+            if scanned > 4000:
+                break
+        return {"touched": touched, "newest": newest, "scanned": scanned}
+
+    def _silence_verdict(self, task_id, beat, now, quiet_s=300):
+        """Decide what a silent build means. Returns (event, detail) or None.
+
+        'No steps' is not evidence of death: in CLI fallback the serve SSE
+        never sees the session, while a live coder keeps editing files. Only
+        when the workspace has been frozen for the whole window too is the
+        build actually worth an alert."""
+        quiet = now - float(beat.get("ts") or now)
+        if quiet <= quiet_s:
+            return None
+        try:
+            prog = self._workspace_progress(task_id, float(beat.get("ws_mark", now)))
+        except Exception:
+            prog = None
+        if prog and prog["touched"] and now - prog["newest"] < quiet_s:
+            beat["ws_mark"] = prog["newest"]
+            return ("build_quiet_progress",
+                    f"шагов нет {int(quiet // 60)} мин (serve не стримит "
+                    f"в CLI-фолбэке), но сборка жива: изменено файлов "
+                    f"{prog['touched']}, последняя правка "
+                    f"{int((now - prog['newest']) / 60)} мин назад")
+        return ("build_silent",
+                f"нет шагов {int(quiet // 60)} мин и в воркспейсе тихо: "
+                "opencode, вероятно, в CLI-фолбэке и завис — "
+                "смотри journalctl -u mcp-implementation-engineer")
+
     def _silence_watchdog(self, task_id, stop, beat, quiet_s=300, label="build"):
         """A quiet SSE stream does not mean a quiet coder: when opencode falls
         back to the CLI (serve HTTP failed) the session runs in a child
@@ -746,22 +816,23 @@ class TaskAssignmentManager:
         import time as _t
         started = _t.time()
         beat.setdefault("ts", started)
+        beat.setdefault("ws_mark", started)
         last_alert = 0.0
         while not stop.is_set():
             _t.sleep(60)
             if stop.is_set():
                 break
-            quiet = _t.time() - float(beat.get("ts") or started)
-            if quiet > quiet_s and _t.time() - last_alert > 2 * quiet_s:
-                last_alert = _t.time()
-                try:
-                    self._log_activity(
-                        task_id, "build_silent", agent="implementation-engineer",
-                        detail=f"нет шагов {int(quiet//60)} мин: opencode, вероятно, "
-                               "в CLI-фолбэке (serve не стримит) или завис — "
-                               "смотри journalctl -u mcp-implementation-engineer")
-                except Exception:
-                    pass
+            if _t.time() - last_alert <= 2 * quiet_s:
+                continue
+            verdict = self._silence_verdict(task_id, beat, _t.time())
+            if not verdict:
+                continue
+            last_alert = _t.time()
+            try:
+                self._log_activity(task_id, verdict[0],
+                                   agent="implementation-engineer", detail=verdict[1])
+            except Exception:
+                pass
 
     def _watch_session(self, task_id, sid, stop, agent_label="implementation-engineer",
                        max_events=50, beat=None):
@@ -2017,8 +2088,15 @@ class TaskAssignmentManager:
                 self._invalidate_qa_contract(task_id)
                 qa_ok, qa_info = self._run_qa_gate(task_id, git_url, task_id,
                                                    answers_text=self._answers_text(task_id))
-        self._log_activity(task_id, "qa_gate", agent="qa-engineer",
-                           detail="PASS" if qa_ok else f"FAIL: {json.dumps(qa_info)[:200]}")
+        # A gate that could not run is not a gate that passed: the fail-open
+        # branch returns ok=True, and logging that as "PASS" right after a
+        # "SKIPPED fail-open" line is exactly the silent degradation we are
+        # removing. Say SKIPPED and keep the reason visible.
+        if isinstance(qa_info, dict) and qa_info.get("skipped"):
+            _qa_detail = f"SKIPPED (не проверено, а пропущено): {qa_info['skipped']}"[:200]
+        else:
+            _qa_detail = "PASS" if qa_ok else f"FAIL: {json.dumps(qa_info)[:200]}"
+        self._log_activity(task_id, "qa_gate", agent="qa-engineer", detail=_qa_detail)
         if not qa_ok:
             qa_ok, qa_info = self._repair_and_recheck(
                 task_id, task_description, file_manifest, coder_endpoint,
