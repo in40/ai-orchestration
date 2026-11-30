@@ -582,7 +582,8 @@ class TaskAssignmentManager:
             return False, qa_info
         return self._run_qa_gate(task_id, git_url, task_id)
 
-    def _security_repair(self, task_id, coder_endpoint, git_url, sec_info):
+    def _security_repair(self, task_id, coder_endpoint, git_url, sec_info,
+                         manifest=None, base=None):
         """One automatic security repair pass (mirrors the QA repair loop):
         hand each flagged file to the coder with its findings, then re-scan
         once. Mechanical issues (exec in a test) get fixed; behavior that is
@@ -608,10 +609,53 @@ class TaskAssignmentManager:
             out = self._patch_one(coder_endpoint, task_id, path, note)
             if not out.get("success"):
                 print(f"⚠️ security repair failed for {path}: {str(out)[:120]}", flush=True)
-        return self._security_gate(task_id, git_url)
+        # re-scan with the same scope as the first pass: the repair only touched
+        # files inside the diff, so legacy findings must not block it either
+        return self._security_gate(task_id, git_url, manifest=manifest, base=base)
 
-    def _security_gate(self, task_id, git_url):
-        """Security Reviewer scan; fails open when the reviewer is unavailable."""
+    def _product_base_files(self, metadata):
+        """Paths tracked in the product mirror = the 'before' snapshot.
+
+        Used to tell 'the task created this file' from 'this file was already in
+        the product'. Blobless clone: only the file list is needed, and the
+        results-repo diff is useless here because the whole product tree is
+        committed as one artifact."""
+        import subprocess as _sp
+        try:
+            pid = self._pid_from(metadata or {})
+            if not pid or not self.task_storage:
+                return set()
+            with self.task_storage.connection.cursor() as cur:
+                cur.execute("SELECT mirror_url FROM products WHERE id=%s", (int(pid),))
+                row = cur.fetchone()
+            self.task_storage.connection.commit()
+            mirror = ((row[0] if row else "") or "").strip()
+            if not mirror:
+                return set()
+            work = os.path.join(tempfile.gettempdir(), f"sec-base-{pid}")
+            if os.path.isdir(os.path.join(work, ".git")):
+                _sp.run(["git", "-C", work, "pull", "-q"], capture_output=True,
+                        timeout=300)
+            else:
+                r = _sp.run(["git", "clone", "--filter=blob:none", "--quiet",
+                             mirror, work], capture_output=True, text=True,
+                            timeout=600)
+                if r.returncode != 0:
+                    print(f"⚠️ base clone failed ({mirror}): {r.stderr[:150]}",
+                          flush=True)
+                    return set()
+            r = _sp.run(["git", "-C", work, "ls-tree", "-r", "--name-only", "HEAD"],
+                        capture_output=True, text=True, timeout=120)
+            return {ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()}
+        except Exception as e:
+            print(f"⚠️ product base lookup failed: {e}", flush=True)
+            return set()
+
+    def _security_gate(self, task_id, git_url, manifest=None, base=None):
+        """Security Reviewer scan; fails open when the reviewer is unavailable.
+
+        manifest/base split the verdict into 'what this task changed' and
+        'pre-existing product debt'; with neither, everything is blocking."""
         try:
             services = self.mcp_registry_client.list_services(use_cache=False)
         except Exception:
@@ -635,12 +679,52 @@ class TaskAssignmentManager:
             if isinstance(out, dict) and isinstance(out.get("result"), dict):
                 out = out["result"]
             out = out if isinstance(out, dict) else {}
+            out = self._scope_findings(out, manifest, base)
             return bool(out.get("safe", True)), out
         except Exception as e:
             print(f"⚠️ security gate error: {e}")
             self._log_activity(task_id, "security_gate", agent="security-engineer",
                                detail=f"SKIPPED fail-open: {str(e)[:100]}")
             return True, {"skipped": str(e)}
+
+    @staticmethod
+    def _scope_findings(out, manifest=None, base=None):
+        """Split a scan verdict into 'what this task changed' vs 'legacy debt'.
+
+        A finding is in scope when the task declared the file in its manifest, or
+        when the file was not in the product before this task (the coder created
+        it). Everything else is pre-existing product debt: reported, not blocking
+        - otherwise a task on a legacy codebase can never pass (observed: 31
+        findings in files the task never touched). If we cannot prove a file is
+        legacy, it stays blocking: the failure mode is the strict one."""
+        if not isinstance(out, dict) or not (manifest or base):
+            return out
+        man = set(manifest or [])
+        bas = set(base or [])
+
+        def _in_scope(fn):
+            if fn in man:
+                return True
+            if not bas:
+                return True          # no 'before' snapshot -> keep it blocking
+            return fn not in bas     # new file -> the task owns it
+
+        all_f = out.get("findings") or []
+        inside = [f for f in all_f if _in_scope(str(f.get("file", "")))]
+        legacy = [f for f in all_f if not _in_scope(str(f.get("file", "")))]
+        out["findings"] = inside
+        out["safe"] = not [f for f in inside if f.get("severity") == "high"]
+        out["scoped_to_diff"] = len(man) + len(bas)
+        if legacy:
+            out["pre_existing"] = {
+                "count": len(legacy),
+                "high": len([f for f in legacy if f.get("severity") == "high"]),
+                "sample": [f"{f.get('file')}:{f.get('line')} {f.get('pattern')}"
+                           for f in legacy[:5]],
+                "note": "находки в файлах, которых задача не касала: не блокируют "
+                        "приёмку, но это долг продукта",
+            }
+        return out
 
     def _advisory_review(self, task_id):
         """Non-blocking code review; verdict stored in task metadata.
@@ -2113,16 +2197,40 @@ class TaskAssignmentManager:
                                                    "storage_type": "git"})
             self._update_task_status(task_id, "review", "QA passed, gates in progress")
         if route == "gated":
-            sec_ok, sec_info = self._security_gate(task_id, git_url)
-            self._log_activity(task_id, "security_gate", agent="security-reviewer",
-                               detail="PASS" if sec_ok else f"FAIL: {json.dumps(sec_info)[:200]}")
+            # Scope the scan to what the task changed: on a product task the
+            # artifact tree IS the product, and legacy findings in untouched
+            # files would make the gate unwinnable forever.
+            man = {str(e.get("path")) for e in (file_manifest or [])
+                   if isinstance(e, dict) and e.get("path")}
+            bas = self._product_base_files(metadata)
+            self._log_activity(
+                task_id, "security_scope", agent="it-lead",
+                detail=(f"гейт проверяет дифф задачи: манифест {len(man)} файл(ов), "
+                        f"в продукте до задачи было {len(bas)} файл(ов); находки "
+                        "вне диффа показываются отдельной строкой как "
+                        "предсуществующий долг"
+                        if (man or bas) else
+                        "ни манифеста, ни снимка продукта нет — сканирую всё дерево "
+                        "и всё считается диффом"))
+            sec_ok, sec_info = self._security_gate(task_id, git_url,
+                                                  manifest=man, base=bas)
+            _pre = (sec_info or {}).get("pre_existing") or {}
+            _tail = (f" | вне диффа: {_pre.get('count')} находок "
+                     f"(high: {_pre.get('high')}): "
+                     f"{'; '.join(_pre.get('sample') or [])[:150]}" if _pre else "")
+            self._log_activity(
+                task_id, "security_gate", agent="security-reviewer",
+                detail=("PASS" if sec_ok else f"FAIL: {json.dumps(sec_info)[:200]}") + _tail)
+            if _pre and self.task_storage:
+                self._merge_metadata(task_id, {"security_pre_existing": _pre})
             if not sec_ok:
                 # one automatic repair pass before escalating to the requestor
                 self._log_activity(task_id, "security_repair", agent="it-lead",
                                    detail=f"feeding {len(sec_info.get('findings') or [])} "
                                           f"finding(s) back to the coder, then rescan")
                 sec_ok, sec_rescan = self._security_repair(
-                    task_id, coder_endpoint, git_url, sec_info)
+                    task_id, coder_endpoint, git_url, sec_info,
+                    manifest=man, base=bas)
                 self._log_activity(task_id, "security_gate_rescan", agent="security-reviewer",
                                    detail="PASS" if sec_ok else f"FAIL: {json.dumps(sec_rescan)[:200]}")
             if not sec_ok:
