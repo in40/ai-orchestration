@@ -587,7 +587,11 @@ class TaskAssignmentManager:
             r = requests.post(ep, json={
                 "jsonrpc": "2.0", "id": f"sec-{task_id}", "method": "tools/call",
                 "params": {"name": "scan_artifact",
-                           "arguments": {"task_id": task_id, "git_url": git_url}}}, timeout=180)
+                           "arguments": {"task_id": task_id, "git_url": git_url}}},
+                    # 180s was too tight in practice (task-1796030203664: the
+                    # scan of a 57 KB main.py timed out and the gate went
+                    # fail-open; the retry right after passed)
+                    timeout=600)
             out = r.json().get("result", {})
             if isinstance(out, dict) and isinstance(out.get("result"), dict):
                 out = out["result"]
