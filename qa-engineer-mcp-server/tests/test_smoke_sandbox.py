@@ -81,6 +81,17 @@ def test_sandbox_refusal_only_cares_about_system_paths():
     assert sandbox_refusal("all good\n") is None
 
 
+def test_home_points_inside_the_sandbox():
+    """nobody's home is /nonexistent: pip/venv must not try to write caches there."""
+    if sandbox_mode() != "systemd":
+        import pytest
+        pytest.skip("systemd-run unavailable")
+    p = run_artifact_command("echo $HOME; echo $PIP_CACHE_DIR", ROOT, {}, ROOT, 60)
+    lines = [ln.strip() for ln in (p.stdout or "").splitlines() if ln.strip()]
+    assert lines and lines[0] == ROOT, lines
+    assert len(lines) > 1 and lines[1].startswith(ROOT), lines
+
+
 def test_env_is_not_leaked_into_the_artifact_process():
     env = {"PATH": "/bin", "POSTGRES_PASSWORD": "secret", "SSH_AUTH_SOCK": "/s",
            "LLM_MODEL": "m", "HOME": "/root"}

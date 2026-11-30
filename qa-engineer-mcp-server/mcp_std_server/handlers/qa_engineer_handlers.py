@@ -139,7 +139,7 @@ def minimal_env(env):
     return keep
 
 
-def _sandbox_argv(unit_name, out_file, err_file, env, inner):
+def _sandbox_argv(unit_name, out_file, err_file, env, inner, home=None):
     uid, gid = sandbox_ids()
     argv = ["/usr/bin/systemd-run", "--wait", "--collect", "--quiet",
             "--unit", unit_name,
@@ -155,7 +155,15 @@ def _sandbox_argv(unit_name, out_file, err_file, env, inner):
         # writable, systemctl is refused by polkit, ports above 1024 are free.
         argv += ["-p", f"User={(os.environ.get('QA_SMOKE_USER') or 'nobody').strip()}",
                  "-p", "Group=nogroup"]
-    for k, v in minimal_env(env).items():
+    kept = minimal_env(env)
+    if home:
+        # nobody's home in /etc/passwd is /nonexistent, so pip/npm/venv try to
+        # write caches there and fail. Point every cache inside the sandbox.
+        kept["HOME"] = home
+        kept.setdefault("PIP_CACHE_DIR", os.path.join(home, ".pipcache"))
+        kept.setdefault("XDG_CACHE_HOME", os.path.join(home, ".cache"))
+        kept.setdefault("TMPDIR", home)
+    for k, v in kept.items():
         if "\n" in str(v):
             continue
         argv += ["--setenv", f"{k}={v}"]
@@ -191,8 +199,7 @@ def run_artifact_command(cmd, cwd, env, rw_dir, timeout, shell=True, popen=False
         out_file = os.path.join(rw_dir, ".qa-stdout")
         err_file = os.path.join(rw_dir, ".qa-stderr")
         senv = minimal_env(env)
-        senv["HOME"] = rw_dir
-        argv = _sandbox_argv(tag, out_file, err_file, senv, inner)
+        argv = _sandbox_argv(tag, out_file, err_file, senv, inner, home=rw_dir)
         try:
             p = _sp.run(argv, cwd=cwd, capture_output=True, text=True, timeout=timeout)
         except _sp.TimeoutExpired:
