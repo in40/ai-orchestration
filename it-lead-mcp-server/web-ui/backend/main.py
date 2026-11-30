@@ -1013,7 +1013,18 @@ async def upload_task_attachment(task_id: str, file: UploadFile = File(...)):
     safe = f"{len(os.listdir(d)) + 1:02d}-{name}"
     with open(os.path.join(d, safe), "wb") as f:
         f.write(data)
-    return {"success": True, "name": safe, "size": len(data)}
+    # refresh the sample passport right here: every later stage (planner,
+    # requirements engineer, spec writer, QA) must see the same factual
+    # picture of the data from the first second of the task's life
+    passport_md = ""
+    try:
+        sys.path.insert(0, os.path.join(_BASE_DIR, "it-lead-mcp-server"))
+        from it_lead_mcp_server.utils import sample_passport
+        _pp, passport_md = sample_passport.write_passport(d)
+    except Exception as e:
+        logger.warning(f"sample passport failed: {e}")
+    return {"success": True, "name": safe, "size": len(data),
+            "passport": passport_md}
 
 
 @app.get("/api/tasks/{task_id}/attachments")

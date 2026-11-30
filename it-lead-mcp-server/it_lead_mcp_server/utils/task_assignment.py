@@ -133,10 +133,11 @@ class TaskAssignmentManager:
                         # for lack of git_url)
                         restarted = False
                         try:
-                            with self.task_storage.connection.cursor() as c3:
-                                c3.execute("SELECT description, priority, metadata "
-                                           "FROM task_registry WHERE task_id=%s", (tid,))
+                            c3 = self.task_storage.connection.cursor()
+                            c3.execute("SELECT description, priority, metadata "
+                                       "FROM task_registry WHERE task_id=%s", (tid,))
                             row = c3.fetchone()
+                            c3.close()
                             self.task_storage.connection.commit()
                             if row and row[0]:
                                 desc, prio = row[0], (row[1] or "medium")
@@ -144,7 +145,8 @@ class TaskAssignmentManager:
                                 orig = ((raw.get("original_arguments") or {})
                                         .get("metadata") or {})
                                 meta = {k: orig[k] for k in
-                                        ("deploy_after_implementation", "requires_client")
+                                        ("deploy_after_implementation", "requires_client",
+                                         "spec_first", "product_id")
                                         if k in orig}
                                 print(f"🩹 orphan re-run from scratch: {tid}")
                                 threading.Thread(
@@ -1121,7 +1123,7 @@ class TaskAssignmentManager:
         return _re.sub(r"[^a-z0-9-]+", "-", str(task_id).lower()).strip("-")[:60]
 
     def _generate_spec_via_agent(self, task_id, task_description, mirror, feedback="",
-                                 passport=""):
+                                 passport="", att_dir=""):
         """Spec generation for product tasks: the spec-writer agent explores
         the real mirror (living specs + code) and writes the change files.
         Returns {relpath: content} or None - there is no silent LLM fallback
@@ -1144,6 +1146,14 @@ class TaskAssignmentManager:
                           "требования должны опираться на них):\n" + passport + "\n")
                     with open(os.path.join(work, "SAMPLES.md"), "w") as f:
                         f.write("# Паспорт образцов\n\n" + passport)
+                if att_dir and os.path.isdir(att_dir):
+                    # the agent must SEE the samples, not just their passport:
+                    # requirements about image content are only honest this way
+                    _sh.copytree(att_dir, os.path.join(work, "samples"),
+                                 dirs_exist_ok=True)
+                    pp += ("Файлы образцов лежат в samples/ — открой 2–3 "
+                           "изображений (инструмент read понимает картинки) и "
+                           "основывай требования на том, что реально видно.\n")
                 prompt = (
                     f"Задача от запросившего:\n\"\"\"{task_description[:4000]}\"\"\"\n"
                     f"{pp}{fb}\nЖивые спеки проекта — в openspec/specs/, код — в рабочем "
@@ -1425,7 +1435,8 @@ class TaskAssignmentManager:
         for rnd in range(1, 4):
             if mirror:
                 change = self._generate_spec_via_agent(
-                    task_id, task_description, mirror, feedback, passport)
+                    task_id, task_description, mirror, feedback, passport,
+                    os.path.join(_BASE_DIR, "data", "task-files", task_id))
                 src = "spec-writer agent (mirror explored)"
                 why = "spec-writer agent не смог собрать change (см. logs it-lead)"
             else:
@@ -1509,7 +1520,16 @@ class TaskAssignmentManager:
         if os.path.isdir(att_dir) and os.listdir(att_dir):
             try:
                 from . import sample_passport
-                _pp, pp_md = sample_passport.write_passport(att_dir)
+                pj = os.path.join(att_dir, "passport.json")
+                if os.path.isfile(pj):
+                    # the web-ui backend already built it at upload time
+                    _pp = json.load(open(pj))
+                    pp_md = (f"Sample set passport: {_pp['count']} images, "
+                             f"{_pp['with_capture_time']} with capture time. "
+                             f"Devices: {', '.join(_pp.get('devices') or []) or '—'}. "
+                             f"Formats: {', '.join(_pp.get('formats') or [])}.")
+                else:
+                    _pp, pp_md = sample_passport.write_passport(att_dir)
                 if pp_md:
                     if isinstance(metadata, dict):
                         metadata["sample_passport"] = pp_md
@@ -3116,13 +3136,38 @@ class TaskAssignmentManager:
             r2 = "gated" if "devops" in wf else "simple"
             manifest = (self._gated_manifest_synth() if r2 == "gated"
                         else self._single_manifest_synth(llm_plan))
+            # carry the task's creation metadata into the build: passing {}
+            # silently dropped spec_first/product_id/sample_passport and the
+            # requirements engineer's output (task-1796030203664 built blind)
+            meta = {}
+            try:
+                _, _tmd = self._md_of(task_id)
+                _orig = ((_tmd.get("original_arguments") or {})
+                         .get("original_arguments") or {}).get("metadata") or {}
+                for k in ("deploy_after_implementation", "requires_client",
+                          "spec_first", "product_id", "sample_passport"):
+                    if k in _orig:
+                        meta[k] = _orig[k]
+            except Exception:
+                pass
+            if prev_result:
+                try:
+                    spec_text = (prev_result if isinstance(prev_result, str)
+                                 else json.dumps(prev_result, ensure_ascii=False,
+                                                 default=str))
+                    meta["spec_context"] = ("REQUIREMENTS ANALYSIS (authoritative input "
+                                            "from the requirements engineer):\n"
+                                            + spec_text)[:14000]
+                except Exception:
+                    pass
             self._log_activity(task_id, "route", agent="it-lead",
-                               detail=f"{r2}: workflow continuation via build flow")
+                               detail=f"{r2}: workflow continuation via build flow"
+                                      + (" +req-analysis" if meta.get("spec_context") else ""))
             self._update_task_status(task_id, "in_progress",
                                      f"Build flow continuation: {len(manifest)} files")
             threading.Thread(target=self._execute_multifile_plan,
                              args=(task_id, task_description, manifest,
-                                   llm_plan, {}, r2),
+                                   llm_plan, meta, r2),
                              daemon=True).start()
             return
 

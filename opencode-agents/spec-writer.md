@@ -23,6 +23,10 @@ Ground rules:
   behavior), the source tree holds the truth about names, endpoints, styles.
   Never invent a function, endpoint or CSS class that does not exist; quote
   real ones.
+- If a samples/ directory exists: these are the requestor's real data files.
+  OPEN 2-3 of them (the read tool understands images) and ground every
+  requirement about their content in what you actually see; state explicitly
+  what is NOT present in the samples.
 - Write ONLY these files, under the change directory named in the prompt:
   - proposal.md — "## Why", "## What changes", "## Impact"
   - design.md — technical approach: real files to touch, real contracts to

@@ -3,6 +3,7 @@ Async Task Handlers for IT Lead MCP Server
 Implements asynchronous task management via MCP notifications
 """
 import json
+import os
 import time
 from typing import Dict, Any, List, Optional
 from ..utils.json_rpc import JsonRpcHandler
@@ -122,6 +123,28 @@ class AsyncTaskHandlers:
         """Assign a task asynchronously to an agent"""
         task_id = arguments.get("task_id", f"task_{int(time.time() * 1000)}")
         task_description = arguments.get("task_description", "")
+        # ground the requirements analysis in the attached samples: the
+        # deterministic passport plus the real file paths on this host
+        try:
+            if self.task_storage and "requirement" in (assignee or "").lower():
+                _t = self.task_storage.get_task(task_id) or {}
+                _pp = ((_t.get("metadata") or {}).get("sample_passport") or "")
+                if _pp:
+                    _d = os.path.join(
+                        os.environ.get("BASE_DIR") or "", "data", "task-files", task_id)
+                    try:
+                        _names = sorted(os.listdir(_d))
+                    except Exception:
+                        _names = []
+                    task_description += (
+                        "\n\nSAMPLE DATA attached to this task (deterministic "
+                        "passport):\n" + _pp +
+                        ("\nFiles on disk: " + _d + "/ (" + ", ".join(_names[:10]) + ")"
+                         if _names else "") +
+                        "\nRequirements MUST be grounded in these samples: name "
+                        "only fields and conditions that actually occur in them.")
+        except Exception:
+            pass
         assignee = arguments.get("assignee", "")
         priority = arguments.get("priority", "medium")
         deadline = arguments.get("deadline")
