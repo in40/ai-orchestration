@@ -372,6 +372,11 @@ const ClarificationBell = () => {
             <Box key={q.id} sx={{ mb: 2 }}>
               <Typography variant="subtitle2">{q.field}</Typography>
               <Typography variant="body2">{q.question}</Typography>
+              {!!q.image && (
+                <Box component="img" src={q.image} alt={q.field}
+                     sx={{ display: 'block', maxWidth: '100%', border: 1,
+                           borderColor: 'divider', borderRadius: 1, my: 1 }} />
+              )}
               {!!q.why && (
                 <Typography variant="caption" color="text.secondary" display="block">
                   {q.why}

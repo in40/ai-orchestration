@@ -1282,6 +1282,10 @@ def register_vibe_coding_tool(server_handlers):
                                       "description": "requestor's decision on AI-generated UI "
                                                      "imagery; empty = coder decides (must justify "
                                                      "in README '## Visual assets')"},
+                    "mockup_html": {"type": "string",
+                                    "description": "optional: requestor-approved static mockup; "
+                                                   "written to <workspace>/mockup/index.html and "
+                                                   "becomes the authoritative look"},
                 },
                 "required": ["task_id", "manifest"],
             },
@@ -1503,6 +1507,18 @@ Overall project goal:
                 except Exception:
                     pass
                 va = str(arguments.get("visual_assets") or "").strip().lower()
+                mock_html = str(arguments.get("mockup_html") or "")
+                if mock_html.strip():
+                    (ws / "mockup").mkdir(exist_ok=True)
+                    (ws / "mockup" / "index.html").write_text(mock_html)
+                    agents_text += ("\n## Approved UI mockup (authoritative)\n"
+                                    "mockup/index.html is the layout, palette and "
+                                    "typography the requestor APPROVED. Reproduce it "
+                                    "faithfully in the real implementation (same "
+                                    "structure, colors, spacing, states); keep the "
+                                    "project's own templating/static layout, but do "
+                                    "not redesign. Screenshot your running page and "
+                                    "compare it against mockup/index.html.\n")
                 if va == "generate":
                     agents_text += ("\n## Requestor decision: UI imagery\nThe requestor "
                                     "APPROVED generating artwork (icons, illustrations, "

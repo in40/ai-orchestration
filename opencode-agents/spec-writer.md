@@ -38,6 +38,11 @@ Ground rules:
     with SHALL/ДОЛЖЕН wording, then "#### Scenario: Name" with
     "**WHEN** ..." / "**THEN** ..." bullets. Every requirement needs at
     least one scenario; scenarios are the acceptance criteria.
+  - ui_design.md — ONLY if the deliverable has a user interface: layout
+    blocks top-to-bottom, palette as exact hex values, typography (system
+    font stack), key components, empty/loading/error states, and an explicit
+    "Изображения:" line (генерация / CSS-SVG / файлы заказчика). A UI
+    designer builds a static mockup from this file verbatim, so be concrete.
 - MODIFIED requirements must repeat the full updated block (the merge step
   replaces the old block by requirement name).
 - Russian prose, English paths/keys. Under 250 lines total.

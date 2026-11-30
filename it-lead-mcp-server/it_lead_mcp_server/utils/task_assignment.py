@@ -944,6 +944,8 @@ class TaskAssignmentManager:
                         "conventions": self._retro_conventions_text(),
                         **({"visual_assets": self._md_value(metadata, "visual_assets")}
                            if self._md_value(metadata, "visual_assets") else {}),
+                        **({"mockup_html": (metadata or {}).get("mockup_html")}
+                           if (metadata or {}).get("mockup_html") else {}),
                         **({"attachments_dir": att_dir} if has_att else {}),
                         **({"base_tree": base_tree,
                             "fix_instructions": task_description} if base_tree else {})}}},
@@ -1044,6 +1046,8 @@ class TaskAssignmentManager:
                      "why": str(it.get("why") or "")[:300],
                      "asked_by": asked_by, "status": "pending",
                      "asked_at": time.time()}
+            if it.get("image"):
+                entry["image"] = str(it["image"])[:200]
             cl.append(entry)
             added.append(entry)
         if added:
@@ -1224,6 +1228,11 @@ class TaskAssignmentManager:
                 '"specs/<capability>/spec.md" (delta: "## ADDED Requirements" / '
                 '"## MODIFIED Requirements" with "### Requirement: X" (SHALL/ДОЛЖЕН) '
                 'and "#### Scenario: Y" with **WHEN**/**THEN** bullets).\n'
+                'Plus "ui_design.md" IF the deliverable has a user interface: layout '
+                'blocks top-to-bottom, palette as exact hex values, typography '
+                '(system font stack), key components, empty/loading/error states, and '
+                'an explicit "Изображения:" line (генерация / CSS-SVG / файлы '
+                'заказчика). A designer will build a mockup from it verbatim.\n'
                 "Under 250 lines total. Russian prose, English paths/keys.")
             from .opencode_run import extract_json
             data = None
@@ -1505,12 +1514,122 @@ class TaskAssignmentManager:
                 self._log_activity(task_id, "spec_approved", agent="it-lead",
                                    detail=f"round {rnd}, files: "
                                           + ", ".join(sorted(change)))
-                return None
+                # UI tasks: agree the LOOK with the requestor before code too
+                return self._mockup_flow(task_id, task_description, change, metadata)
+
             feedback = comment
             self._log_activity(task_id, "spec_rejected", agent="it-lead",
                                detail=f"round {rnd}: {comment[:150]}")
         self._update_task_status(task_id, "needs_revision",
                                  "спека отклонена 3 раза — переформулируйте задачу")
+        return "STOP"
+
+    # ------------------------------------------------------------------
+    # UI mockup stage (P4): the spec says WHAT the interface must do, the
+    # designer agent draws it, the requestor approves the picture, and the
+    # coder reproduces the approved HTML instead of inventing the design.
+    # ------------------------------------------------------------------
+    def _generate_mockup(self, task_id, task_description, ui_design, feedback=""):
+        """Run the ui-designer agent -> (screenshot path, mockup html) or None."""
+        try:
+            import subprocess as _sp, tempfile as _tf, shutil as _sh
+            work = _tf.mkdtemp(prefix="mockup-")
+            try:
+                os.makedirs(os.path.join(work, "mockup"), exist_ok=True)
+                fb = (f"\nЗамечания запросившего к предыдущему макету, учесть:\n"
+                      f"{feedback}\n" if feedback else "")
+                prompt = ("Экран, который нужно спроектировать.\n\n"
+                          f"Задача:\n\"\"\"{task_description[:2500]}\"\"\"\n\n"
+                          "УТВЕРЖДЁННЫЙ UI DESIGN (следовать буквально):\n"
+                          + ui_design[:6000] + fb +
+                          "\nЗапиши макет в mockup/index.html.")
+                from .opencode_run import opencode_agent
+                ok, text, err = opencode_agent(
+                    "ui-designer", work, prompt,
+                    session=f"ses-mockup-{task_id}", timeout=900)
+                html_path = os.path.join(work, "mockup", "index.html")
+                if not (ok and os.path.isfile(html_path)):
+                    print(f"⚠️ ui-designer produced nothing (ok={ok}, "
+                          f"{(err or '')[:100]})", flush=True)
+                    return None
+                html = open(html_path).read()
+                if len(html) < 200:
+                    return None
+                shot = self._capture_screenshot(task_id, "file://" + html_path,
+                                                stage=f"mockup")
+                return shot, html
+            finally:
+                _sh.rmtree(work, ignore_errors=True)
+        except Exception as e:
+            print(f"⚠️ mockup generation failed: {e}", flush=True)
+            return None
+
+    def _mockup_approval_gate(self, task_id, ui_design, shot, rnd):
+        """Bell question with the design text + a link to the screenshot."""
+        field = "MOCKUP_APPROVAL" if rnd == 1 else f"MOCKUP_APPROVAL_R{rnd}"
+        q = ("MOCKUP APPROVAL — согласование внешнего вида до кода. "
+             "Ответьте «утвердить», или напишите замечания — дизайнер "
+             "перерисует.\n\n" + ui_design[:5000])
+        if shot:
+            q += f"\n\nСкриншот макета: {shot} (открыть через UI: http://192.168.51.215:5173{shot})"
+        self._create_clarifications(task_id, [{
+            "field": field, "question": q,
+            "why": "ui-designer нарисовал макет по утверждённой спеке; "
+                   "кодер обязан воспроизвести его",
+            "image": shot or ""}], asked_by="ui-designer")
+        self._update_task_status(task_id, "awaiting_input",
+                                 f"ожидание утверждения макета (раунд {rnd})")
+        self._log_activity(task_id, "mockup_proposed", agent="ui-designer",
+                           detail=f"round {rnd}" + (f": {shot}" if shot else ""))
+        if not self._wait_for_clarifications(task_id):
+            return None
+        ans = ""
+        _, md = self._md_of(task_id)
+        for c in (md.get("clarifications") or []):
+            if c.get("field") == field and c.get("status") == "answered":
+                ans = str(c.get("answer") or "")
+        low = ans.strip().lower()
+        if any(low.startswith(w) for w in self.SPEC_APPROVE_WORDS):
+            return "approve", ""
+        return "revise", ans[:500]
+
+    def _mockup_flow(self, task_id, task_description, change, metadata):
+        """Returns 'STOP' (status set) or None to continue into the build."""
+        ui = (change or {}).get("ui_design.md") or ""
+        if not ui.strip():
+            return None          # no UI in the spec: nothing to approve
+        feedback = ""
+        for rnd in range(1, 3):
+            res = self._generate_mockup(task_id, task_description, ui, feedback)
+            if not res:
+                self._log_activity(task_id, "mockup_failed", agent="ui-designer",
+                                   detail="кодер решает UI сам (по конвенциям)")
+                return None
+            shot, html = res
+            verdict = self._mockup_approval_gate(task_id, ui, shot, rnd)
+            if verdict is None:
+                self._update_task_status(
+                    task_id, "needs_revision", "макет не утверждён (таймаут ответа)",
+                    metadata={"auto_retry": {"reason": "mockup_approval_timeout",
+                                             "attempts_left": 2,
+                                             "next_at": time.time() + 3600}})
+                return "STOP"
+            v, comment = verdict
+            if v == "approve":
+                if isinstance(metadata, dict):
+                    metadata["mockup_html"] = html
+                    metadata["ui_design_approved"] = True
+                self._merge_metadata(task_id, {"mockup_html": html,
+                                               "ui_design_approved": True})
+                self._log_activity(task_id, "mockup_approved", agent="ui-designer",
+                                   detail=f"round {rnd}, {len(html)} bytes"
+                                          + (f", shot {shot}" if shot else ""))
+                return None
+            feedback = comment
+            self._log_activity(task_id, "mockup_rejected", agent="ui-designer",
+                               detail=f"round {rnd}: {comment[:150]}")
+        self._update_task_status(task_id, "needs_revision",
+                                 "макет отклонён 2 раза — уточните требования к UI")
         return "STOP"
 
     def _execute_multifile_plan(self, task_id: str, task_description: str, file_manifest: list,
@@ -1781,7 +1900,14 @@ class TaskAssignmentManager:
                     self._merge_metadata(task_id, {"screenshots": [
                         {"stage": "deploy", "url": shot, "ts": time.time()}]})
                     self._log_activity(task_id, "screenshot", agent="it-lead", detail=shot)
-                    self._visual_gate(task_id, task_description)
+                    vis_ok = self._visual_gate(task_id, task_description)
+                    if vis_ok is False:
+                        _rv = ((self._md_of(task_id)[1] or {}).get("visual_review") or {})
+                        self._update_task_status(
+                            task_id, "needs_revision",
+                            "visual review FAIL против утверждённого UI-дизайна: "
+                            + "; ".join(str(x) for x in (_rv.get("issues") or []))[:300])
+                        return
                 acc_ok, acc_out = self._run_client_acceptance(task_id, url)
                 self._log_activity(task_id, "client_acceptance", agent="qa-engineer",
                                    detail=("PASS" if acc_ok else f"FAIL: {acc_out[:200]}")
@@ -2016,6 +2142,13 @@ class TaskAssignmentManager:
                     "forbid": "\n[Requestor decision] Generated artwork is forbidden; CSS/SVG "
                               "graphics are expected and their absence is NOT a defect."
                     }.get(va, "")
+            try:
+                _sc = ((_tmd.get("spec_change") or {}).get("ui_design.md")) or ""
+                if _sc and _tmd.get("ui_design_approved"):
+                    note += ("\n[Approved UI design - verify the screenshot against it]\n"
+                             + str(_sc)[:2500])
+            except Exception:
+                pass
             r = requests.post(ep, json={
                 "jsonrpc": "2.0", "id": f"vis-{task_id}", "method": "tools/call",
                 "params": {"name": "visual_review", "arguments": {
@@ -2029,14 +2162,20 @@ class TaskAssignmentManager:
             if not isinstance(out, dict):
                 out = {}
             verdict = str(out.get("verdict", "skipped")).lower()
-            detail = f"{verdict.upper()} (advisory)"
+            # with an approved design/mockup in play the visual check is no
+            # longer a courtesy: the requestor agreed to a specific look, so
+            # a FAIL means the artifact is not what was agreed
+            blocking = bool(_tmd.get("ui_design_approved"))
+            detail = f"{verdict.upper()} ({'blocking' if blocking else 'advisory'})"
             if verdict == "fail":
                 detail += ": " + "; ".join(str(x) for x in (out.get("issues") or []))[:200]
             self._merge_metadata(task_id, {"visual_review": out})
             self._log_activity(task_id, "visual_gate", agent="qa-engineer", detail=detail)
+            return not (blocking and verdict == "fail")
         except Exception as e:
             self._log_activity(task_id, "visual_gate", agent="qa-engineer",
                                detail=f"error (advisory): {str(e)[:120]}")
+            return True
 
     def _poll_async_task_result(self, agent_endpoint: str, task_id: str, max_retries: int = 7200) -> Optional[Dict[str, Any]]:
         """

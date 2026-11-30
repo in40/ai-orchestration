@@ -768,6 +768,7 @@ class HumanInterfaceHandlers:
                                 "id": c.get("id"), "field": c.get("field"),
                                 "question": c.get("question"), "why": c.get("why"),
                                 "asked_by": c.get("asked_by"),
+                                "image": c.get("image") or "",
                                 "asked_at": c.get("asked_at")})
         return {"success": True, "clarifications": out}
 
