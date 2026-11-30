@@ -3,7 +3,7 @@ import {
   AppBar, Toolbar, Typography, Button, Box, Container,
   IconButton, Badge, Menu, MenuItem,
   Dialog, DialogTitle, DialogContent, DialogActions, TextField,
-  Checkbox, FormControlLabel, Chip
+  Checkbox, FormControlLabel, Chip, FormControl, InputLabel, Select
 } from '@mui/material';
 import { NotificationsNone as BellIcon } from '@mui/icons-material';
 import { Link, useLocation } from 'react-router-dom';
@@ -21,6 +21,7 @@ const ClarificationBell = () => {
   const [sfDiff, setSfDiff] = useState({});
   const [fixDialog, setFixDialog] = useState(false);
   const [fixText, setFixText] = useState('');
+  const [fixArea, setFixArea] = useState('web-ui-frontend');
   const [fixBusy, setFixBusy] = useState(false);
   const seenProposals = useRef(null);
   const seenDigest = useRef(null);
@@ -189,7 +190,7 @@ const ClarificationBell = () => {
   const fileSelfFix = async () => {
     setFixBusy(true);
     try {
-      await axios.post('/api/selffix', { complaint: fixText });
+      await axios.post('/api/selffix', { complaint: fixText, area: fixArea });
       setFixDialog(false); setFixText(''); refresh();
     } catch (e) {
       alert('Не удалось: ' + (e.response?.data?.detail || e.message));
@@ -290,7 +291,7 @@ const ClarificationBell = () => {
           <MenuItem disabled>Нет активных вопросов</MenuItem>}
         <MenuItem onClick={() => { setAnchor(null); setFixDialog(true); }}
           sx={{ color: 'primary.main', fontSize: 13 }}>
-          🔧 Заявить проблему интерфейсу (self-fix)
+          🔧 Заявить проблему платформе (self-fix)
         </MenuItem>
         {selffix.map(p => (
           <Box key={p.id} sx={{ px: 2, py: 1, borderBottom: '1px solid', borderColor: 'divider' }}>
@@ -407,12 +408,21 @@ const ClarificationBell = () => {
         </DialogActions>
       </Dialog>
       <Dialog open={fixDialog} onClose={() => setFixDialog(false)} maxWidth="sm" fullWidth>
-        <DialogTitle>Заявить проблему интерфейсу</DialogTitle>
+        <DialogTitle>Заявить проблему платформе</DialogTitle>
         <DialogContent dividers>
           <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
-            Команда сделает снимок UI-кода, починит копию, прогонит гейты — diff
-            придёт сюда на ревью. В живой репозиторий попадёт только после «Одобрить».
+            Команда сделает снимок выбранной области, починит копию, прогонит
+            гейты — diff придёт сюда на ревью. В живой репозиторий попадёт
+            только после «Одобрить».
           </Typography>
+          <FormControl fullWidth size="small" sx={{ mb: 1 }}>
+            <InputLabel>Область</InputLabel>
+            <Select value={fixArea} label="Область"
+              onChange={e => setFixArea(e.target.value)}>
+              <MenuItem value="web-ui-frontend">интерфейс (web-ui-frontend)</MenuItem>
+              <MenuItem value="platform">платформа конвейера (строгий гейт: обязателен зелёный pytest-тест + рестарт затронутых сервисов)</MenuItem>
+            </Select>
+          </FormControl>
           <TextField
             fullWidth multiline minRows={4} size="small"
             placeholder="Опишите, что не так: вкладка, что видно, что должно быть…"
