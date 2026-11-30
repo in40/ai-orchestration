@@ -146,7 +146,7 @@ class TaskAssignmentManager:
                                         .get("metadata") or {})
                                 meta = {k: orig[k] for k in
                                         ("deploy_after_implementation", "requires_client",
-                                         "spec_first", "product_id")
+                                         "spec_first", "product_id", "visual_assets")
                                         if k in orig}
                                 print(f"🩹 orphan re-run from scratch: {tid}")
                                 threading.Thread(
@@ -234,7 +234,7 @@ class TaskAssignmentManager:
                     or md.get("metadata") or {})
             meta = {k: orig[k] for k in
                     ("deploy_after_implementation", "requires_client",
-                     "spec_first", "product_id") if k in orig}
+                     "spec_first", "product_id", "visual_assets") if k in orig}
             self.assign_and_forward_task(
                 task_id, task.get("description", ""),
                 priority=task.get("priority", "medium") or "medium",
@@ -807,6 +807,14 @@ class TaskAssignmentManager:
         original_arguments.original_arguments.metadata depending on the path)."""
         return ('"%s": true' % name) in json.dumps(metadata or {}).lower()
 
+    @staticmethod
+    def _md_value(metadata, name):
+        """String-valued flag (same nesting tolerance as _md_flag)."""
+        import re as _re
+        m = _re.search(r'"%s":\s*"([a-z_]+)"' % name,
+                       json.dumps(metadata or {}).lower())
+        return m.group(1) if m else ""
+
     def _route_policy(self, task_description, metadata, llm_plan):
         """Deterministic routing policy: which pipeline a task takes.
 
@@ -908,7 +916,9 @@ class TaskAssignmentManager:
                                      for f in file_manifest)
             self._log_activity(task_id, "build_project", agent="implementation-engineer",
                                detail=f"opencode coder session, {len(file_manifest)} files"
-                                      + (" (rework of existing tree)" if base_tree else ""))
+                                      + (" (rework of existing tree)" if base_tree else "")
+                                      + (f" | imagery: {self._md_value(metadata, 'visual_assets')}"
+                                         if self._md_value(metadata, "visual_assets") else ""))
             sid = f"ses-build-{task_id}"
             import threading as _thr
             stop = _thr.Event()
@@ -932,6 +942,8 @@ class TaskAssignmentManager:
                         "project_description": task_description,
                         "spec_context": (metadata or {}).get("spec_context", ""),
                         "conventions": self._retro_conventions_text(),
+                        **({"visual_assets": self._md_value(metadata, "visual_assets")}
+                           if self._md_value(metadata, "visual_assets") else {}),
                         **({"attachments_dir": att_dir} if has_att else {}),
                         **({"base_tree": base_tree,
                             "fix_instructions": task_description} if base_tree else {})}}},
@@ -1997,12 +2009,19 @@ class TaskAssignmentManager:
                                detail="skipped (qa not registered)")
             return
         try:
+            _, _tmd = self._md_of(task_id)
+            va = self._md_value(_tmd, "visual_assets")
+            note = {"generate": "\n[Requestor decision] AI-generated UI imagery is allowed; "
+                                "README '## Visual assets' must list it.",
+                    "forbid": "\n[Requestor decision] Generated artwork is forbidden; CSS/SVG "
+                              "graphics are expected and their absence is NOT a defect."
+                    }.get(va, "")
             r = requests.post(ep, json={
                 "jsonrpc": "2.0", "id": f"vis-{task_id}", "method": "tools/call",
                 "params": {"name": "visual_review", "arguments": {
                     "task_id": task_id,
                     "image_path": f"{os.environ.get('SHOTS_DIR', '/var/www/shots')}/{task_id}/deploy.png",
-                    "task_description": (task_description or "")[:4000]}}},
+                    "task_description": ((task_description or "")[:4000] + note)}}},
                 timeout=300)
             out = r.json().get("result", {})
             if isinstance(out, dict) and isinstance(out.get("result"), dict):
@@ -3151,7 +3170,8 @@ class TaskAssignmentManager:
                 _orig = ((_tmd.get("original_arguments") or {})
                          .get("original_arguments") or {}).get("metadata") or {}
                 for k in ("deploy_after_implementation", "requires_client",
-                          "spec_first", "product_id", "sample_passport"):
+                          "spec_first", "product_id", "sample_passport",
+                     "visual_assets"):
                     if k in _orig:
                         meta[k] = _orig[k]
             except Exception:

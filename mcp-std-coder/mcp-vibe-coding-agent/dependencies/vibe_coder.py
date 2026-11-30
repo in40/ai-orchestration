@@ -1278,6 +1278,10 @@ def register_vibe_coding_tool(server_handlers):
                     "attachments_dir": {"type": "string",
                                         "description": "optional: host directory of files uploaded "
                                                        "with the task; copied into the workspace as input/"},
+                    "visual_assets": {"type": "string", "enum": ["generate", "forbid"],
+                                      "description": "requestor's decision on AI-generated UI "
+                                                     "imagery; empty = coder decides (must justify "
+                                                     "in README '## Visual assets')"},
                 },
                 "required": ["task_id", "manifest"],
             },
@@ -1470,11 +1474,16 @@ Overall project goal:
                     "  --virtual-time-budget=5000 <local URL>; then READ _shot.png with your read\n"
                     "  tool, verify it actually renders styled and matches the task, fix, repeat.\n"
                     "  Delete _shot.png before finishing.\n"
-                    "- Generated images: when the task calls for icons/logos/illustrations, use\n"
-                    "  the image-tools generate_image tool (e.g. static/favicon.png, 512x512).\n"
-                    "  Never hotlink external image URLs - the container is offline. Record every\n"
-                    "  generated asset (prompt + seed + size) in a 'Generated assets' README\n"
-                    "  section; the tool echoes the seed it used.\n"
+                    "- UI imagery: if the task calls for icons/logos/illustrations, generate\n"
+                    "  them with the image-tools generate_image tool (e.g. static/favicon.png,\n"
+                    "  512x512). Never hotlink external image URLs - the container is offline.\n"
+                    "  README.md MUST contain a '## Visual assets' section stating the decision\n"
+                    "  explicitly: either the generated files (one per line: path, prompt, seed,\n"
+                    "  size - the tool echoes the seed) or, when you decided NOT to generate any,\n"
+                    "  the reason (e.g. 'CSS/SVG is sufficient here', 'the requestor supplied\n"
+                    "  images', 'the task forbids generated art'). An unexplained absence of\n"
+                    "  imagery counts as a defect: the visual review and the requestor judge the\n"
+                    "  artifact against this section.\n"
                     "- REST/HTTP services must be self-describing: expose GET /openapi.json\n"
                     "  (FastAPI does it automatically; for Flask/plain http.server serve a static\n"
                     "  OpenAPI 3.0 JSON describing every endpoint) so the generic tester works.\n"
@@ -1493,6 +1502,19 @@ Overall project goal:
                         agents_text += "\n## Learned conventions (retro)\n" + _conv[:4000]
                 except Exception:
                     pass
+                va = str(arguments.get("visual_assets") or "").strip().lower()
+                if va == "generate":
+                    agents_text += ("\n## Requestor decision: UI imagery\nThe requestor "
+                                    "APPROVED generating artwork (icons, illustrations, "
+                                    "decorative images) with image-tools generate_image "
+                                    "where the UI benefits from it. List every asset in "
+                                    "README '## Visual assets' with prompt+seed.\n")
+                elif va == "forbid":
+                    agents_text += ("\n## Requestor decision: no generated imagery\nThe "
+                                    "requestor FORBADE AI-generated artwork. Build the UI "
+                                    "with CSS/SVG/emoji and files attached in input/ only; "
+                                    "do not call generate_image. State this in README "
+                                    "'## Visual assets'.\n")
                 (ws / "AGENTS.md").write_text(agents_text)
                 instruction = ("Read MANIFEST.md and AGENTS.md. The tree already exists: fix "
                                "the listed issues with minimal targeted edits, keep everything "

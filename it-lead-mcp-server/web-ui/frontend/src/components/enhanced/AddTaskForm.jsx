@@ -501,6 +501,27 @@ const AddTaskForm = ({
               label="Спека перед кодом (для продуктовых задач включено по умолчанию; снимите галку, чтобы выключить)"
             />
 
+            {/* Imagery policy: who decides about AI-generated UI art */}
+            <FormControl fullWidth margin="dense" size="small">
+              <InputLabel>Картинки для UI</InputLabel>
+              <Select
+                value={taskData.context?.visual_assets || ''}
+                label="Картинки для UI"
+                onChange={(e) => setTaskData(prev => ({
+                  ...prev,
+                  context: { ...prev.context, visual_assets: e.target.value || undefined }
+                }))}
+              >
+                <MenuItem value="">— решает кодер (обоснует в README)</MenuItem>
+                <MenuItem value="generate">разрешить генерировать (flux2)</MenuItem>
+                <MenuItem value="forbid">не генерировать (только CSS/SVG/свои файлы)</MenuItem>
+              </Select>
+              <FormHelperText>
+                Решение передаётся кодеру явно; в README артефакта обязателен раздел
+                «Visual assets» — список сгенерированного (prompt+seed) или причина отказа
+              </FormHelperText>
+            </FormControl>
+
             {/* Native attachments: photos shipped with the task (input/ in the coder workspace) */}
             <Box sx={{ mt: 1 }}>
               <Button
