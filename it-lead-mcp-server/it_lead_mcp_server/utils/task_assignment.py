@@ -712,9 +712,37 @@ class TaskAssignmentManager:
         pw = os.environ.get("OPENCODE_SERVE_PASSWORD") or ""
         return (url, ("opencode", pw)) if url and pw else (None, None)
 
+    def _silence_watchdog(self, task_id, stop, beat, quiet_s=300, label="build"):
+        """A quiet SSE stream does not mean a quiet coder: when opencode falls
+        back to the CLI (serve HTTP failed) the session runs in a child
+        process and NOTHING streams here - the task looked dead for 15 minutes
+        while it was actually working. Say so instead of staying silent."""
+        import time as _t
+        started = _t.time()
+        beat.setdefault("ts", started)
+        last_alert = 0.0
+        while not stop.is_set():
+            _t.sleep(60)
+            if stop.is_set():
+                break
+            quiet = _t.time() - float(beat.get("ts") or started)
+            if quiet > quiet_s and _t.time() - last_alert > 2 * quiet_s:
+                last_alert = _t.time()
+                try:
+                    self._log_activity(
+                        task_id, "build_silent", agent="implementation-engineer",
+                        detail=f"нет шагов {int(quiet//60)} мин: opencode, вероятно, "
+                               "в CLI-фолбэке (serve не стримит) или завис — "
+                               "смотри journalctl -u mcp-implementation-engineer")
+                except Exception:
+                    pass
+
     def _watch_session(self, task_id, sid, stop, agent_label="implementation-engineer",
-                       max_events=50):
-        """Mirror an opencode session's tool steps into the task activity log (SSE)."""
+                       max_events=50, beat=None):
+        """Mirror an opencode session's tool steps into the task activity log (SSE).
+        `beat` is an optional dict: we stamp it on every mirrored event so a
+        watchdog can tell 'busy but quiet' (e.g. a CLI-fallback run, which the
+        serve SSE never sees) apart from 'dead'."""
         url, auth = self._serve_auth()
         if not url:
             return
@@ -734,6 +762,8 @@ class TaskAssignmentManager:
                 d = ev.get("data") or {}
                 if d.get("sessionID") != sid:
                     continue
+                if beat is not None:
+                    beat["ts"] = time.time()
                 ty = ev.get("type", "")
                 if ty == "permission.asked":
                     self._on_permission_asked(task_id, d)
@@ -981,9 +1011,13 @@ class TaskAssignmentManager:
             sid = f"ses-build-{task_id}"
             import threading as _thr
             stop = _thr.Event()
-            watcher = _thr.Thread(target=self._watch_session, args=(task_id, sid, stop),
-                                  daemon=True)
+            beat = {}
+            watcher = _thr.Thread(target=self._watch_session,
+                                  args=(task_id, sid, stop),
+                                  kwargs={"beat": beat}, daemon=True)
             watcher.start()
+            _thr.Thread(target=self._silence_watchdog, args=(task_id, stop, beat),
+                        daemon=True).start()
             _thr.Event().wait(3)  # let the SSE stream connect before the session starts
             # native attachments (photos shipped with the task): the web-ui
             # backend stores them on THIS host; the coder copies them into
@@ -4451,10 +4485,15 @@ Please generate the complete, corrected code with proper {metadata.get('language
                                                detail="opencode session resumed (restart from build)")
                             sid = f"ses-build-{task_id}"
                             stop = threading.Event()
+                            beat = {}
                             watcher = threading.Thread(
                                 target=self._watch_session,
-                                args=(task_id, sid, stop), daemon=True)
+                                args=(task_id, sid, stop),
+                                kwargs={"beat": beat}, daemon=True)
                             watcher.start()
+                            threading.Thread(
+                                target=self._silence_watchdog,
+                                args=(task_id, stop, beat), daemon=True).start()
                             threading.Event().wait(3)  # let the SSE stream connect
                             try:
                                 r = requests.post(ep, json={
