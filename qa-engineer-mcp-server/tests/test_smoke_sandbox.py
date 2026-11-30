@@ -81,6 +81,23 @@ def test_sandbox_refusal_only_cares_about_system_paths():
     assert sandbox_refusal("all good\n") is None
 
 
+def test_relative_paths_resolve_in_the_artifact_tree():
+    """systemd-run does not inherit the client's cwd: without WorkingDirectory=
+    every relative path in a contract 'does not exist' (observed as
+    'Could not open requirements file: it-lead-mcp-server/requirements.txt')."""
+    if sandbox_mode() != "systemd":
+        import pytest
+        pytest.skip("systemd-run unavailable")
+    deep = os.path.join(ROOT, "it-lead-mcp-server")
+    os.makedirs(deep)
+    with open(os.path.join(deep, "requirements.txt"), "w") as fh:
+        fh.write("pytest\n")
+    # cwd = the artifact's own subdirectory, rw_dir = the tree the sandbox owns
+    p = run_artifact_command("pwd; cat requirements.txt", deep, {}, ROOT, 60)
+    assert p.returncode == 0, p.stderr
+    assert "pytest" in p.stdout, p.stdout
+
+
 def test_home_points_inside_the_sandbox():
     """nobody's home is /nonexistent: pip/venv must not try to write caches there."""
     if sandbox_mode() != "systemd":

@@ -139,7 +139,7 @@ def minimal_env(env):
     return keep
 
 
-def _sandbox_argv(unit_name, out_file, err_file, env, inner, home=None):
+def _sandbox_argv(unit_name, out_file, err_file, env, inner, home=None, workdir=None):
     uid, gid = sandbox_ids()
     argv = ["/usr/bin/systemd-run", "--wait", "--collect", "--quiet",
             "--unit", unit_name,
@@ -149,6 +149,11 @@ def _sandbox_argv(unit_name, out_file, err_file, env, inner, home=None):
             "-p", "LimitNOFILE=4096",
             "-p", "StandardOutput=file:" + out_file,
             "-p", "StandardError=file:" + err_file]
+    if workdir:
+        # cwd passed to subprocess() applies to the systemd-run CLIENT, not to
+        # the transient unit it starts: without this the artifact command runs in
+        # / and every relative path in the contract "does not exist"
+        argv += ["-p", "WorkingDirectory=" + workdir]
     if uid is not None:
         # mount namespaces are refused on this host (status=226/NAMESPACE), so
         # isolation comes from running as an unprivileged user: /etc is not
@@ -199,7 +204,8 @@ def run_artifact_command(cmd, cwd, env, rw_dir, timeout, shell=True, popen=False
         out_file = os.path.join(rw_dir, ".qa-stdout")
         err_file = os.path.join(rw_dir, ".qa-stderr")
         senv = minimal_env(env)
-        argv = _sandbox_argv(tag, out_file, err_file, senv, inner, home=rw_dir)
+        argv = _sandbox_argv(tag, out_file, err_file, senv, inner,
+                             home=rw_dir, workdir=cwd)
         try:
             p = _sp.run(argv, cwd=cwd, capture_output=True, text=True, timeout=timeout)
         except _sp.TimeoutExpired:
