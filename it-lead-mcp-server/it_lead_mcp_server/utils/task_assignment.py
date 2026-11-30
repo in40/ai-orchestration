@@ -341,6 +341,8 @@ class TaskAssignmentManager:
             services = self.mcp_registry_client.list_services(use_cache=False)
         except Exception as e:
             print(f"⚠️ QA gate: registry lookup failed: {e}")
+            self._log_activity(task_id, "qa_gate", agent="qa-engineer",
+                               detail=f"SKIPPED fail-open: registry unreachable ({str(e)[:80]})")
             return True, {"skipped": str(e)}
         qa_endpoint = None
         for s in services if isinstance(services, list) else []:
@@ -351,6 +353,8 @@ class TaskAssignmentManager:
                 break
         if not qa_endpoint:
             print("⚠️ QA gate: QA Engineer not registered, skipping")
+            self._log_activity(task_id, "qa_gate", agent="qa-engineer",
+                               detail="SKIPPED fail-open: QA Engineer not registered")
             return True, {"skipped": "qa not registered"}
         results = {}
         # the sample passport (if the requestor attached data samples) is
@@ -381,6 +385,8 @@ class TaskAssignmentManager:
                 results[tool] = out if isinstance(out, dict) else {}
             except Exception as e:
                 print(f"⚠️ QA gate {tool} error: {e}")
+                self._log_activity(task_id, "qa_gate", agent="qa-engineer",
+                                   detail=f"SKIPPED fail-open: {tool} error ({str(e)[:80]})")
                 return True, {"skipped": f"{tool} error: {e}"}
         passed = bool(results.get("validate_artifact", {}).get("valid")) and \
             bool(results.get("smoke_run", {}).get("passed"))
@@ -589,6 +595,8 @@ class TaskAssignmentManager:
             return bool(out.get("safe", True)), out
         except Exception as e:
             print(f"⚠️ security gate error: {e}")
+            self._log_activity(task_id, "security_gate", agent="security-engineer",
+                               detail=f"SKIPPED fail-open: {str(e)[:100]}")
             return True, {"skipped": str(e)}
 
     def _advisory_review(self, task_id):
@@ -1363,6 +1371,8 @@ class TaskAssignmentManager:
                                detail=f"openspec/changes/{slug}/")
         except Exception as e:
             print(f"⚠️ spec mirror push failed (non-fatal): {e}", flush=True)
+            self._log_activity(task_id, "spec_push_failed", agent="it-lead",
+                               detail=f"change не попал в зеркало: {str(e)[:120]}")
 
     # -- auto-archive (P3): merge the approved delta into the living specs --
     @staticmethod
@@ -1489,6 +1499,11 @@ class TaskAssignmentManager:
                 _sh.rmtree(work, ignore_errors=True)
         except Exception as e:
             print(f"⚠️ spec archive failed (non-fatal): {e}", flush=True)
+            try:
+                self._log_activity(task_id, "spec_archive_failed", agent="it-lead",
+                                   detail=f"живые спеки не обновлены: {str(e)[:120]}")
+            except Exception:
+                pass
 
     def _product_mirror(self, metadata):
         try:
@@ -1728,6 +1743,8 @@ class TaskAssignmentManager:
                                               "capture time")
             except Exception as e:
                 print(f"⚠️ sample passport failed: {e}", flush=True)
+                self._log_activity(task_id, "samples_passport_failed", agent="it-lead",
+                                   detail=f"спека и QA будут без паспорта образцов: {str(e)[:120]}")
         # spec-first (P2): agree the change with the requestor before coding.
         # Runs inside the plan thread, so the approval wait never blocks the
         # assignment request.
@@ -2346,6 +2363,8 @@ class TaskAssignmentManager:
                         "llm_plan": None}
         except Exception as e:
             print(f"⚠️ concurrency guard check failed: {e}")
+            self._log_activity(task_id, "concurrency_guard_error", agent="it-lead",
+                               detail=f"защита от параллельных прогонов не сработала: {str(e)[:100]}")
 
         result = {
             "task_id": task_id,
@@ -2403,6 +2422,8 @@ class TaskAssignmentManager:
                 print(f"✅ LLM planner returned, llm_plan type: {type(llm_plan)}")
             except Exception as e:
                 print(f"❌ LLM planner ERROR: {e}")
+                self._log_activity(task_id, "planner_failed", agent="it-lead",
+                                   detail=f"правила вместо LLM-плана: {str(e)[:150]}")
                 import traceback
                 traceback.print_exc()
                 # Fallback plan - check deployment flag FIRST
@@ -3299,6 +3320,8 @@ class TaskAssignmentManager:
                     print(f"✅ Deployment flag enabled for task {task_id} (from UI checkbox)")
         except Exception as e:
             print(f"⚠️  Could not check deployment flag: {e}")
+            self._log_activity(task_id, "deploy_flag_unreadable", agent="it-lead",
+                               detail=f"деплой может быть пропущен ошибкой: {str(e)[:120]}")
 
         if (any(kw in task_lower for kw in deployment_keywords) or deploy_flag_enabled) and "implementation-engineer" in current_agent_normalized:
             if not workflow_sequence or workflow_sequence[-1] != "devops-engineer":
@@ -3814,6 +3837,9 @@ class TaskAssignmentManager:
                                 
                             except Exception as e:
                                 print(f"❌ Failed to store inline code to git: {e}")
+                                self._log_activity(task_id, "artifact_store_failed",
+                                                   agent="it-lead",
+                                                   detail=f"код не сохранён в git: {str(e)[:150]}")
                                 import traceback
                                 traceback.print_exc()
 
@@ -4111,6 +4137,8 @@ Please implement this corrected code in {original_language} and prepare it for d
                 return tree
         except Exception as e:
             print(f"⚠️ git_url recovery probe failed for {task_id}: {e}", flush=True)
+            self._log_activity(task_id, "git_url_probe_failed", agent="it-lead",
+                               detail=f"артефакт не найден в results-репозитории: {str(e)[:100]}")
         return None
 
     def _trigger_rework_workflow(self, task_id: str, issue_description: str, additional_comments: str, priority: str = "medium"):
@@ -4249,6 +4277,11 @@ Please generate the complete, corrected code with proper {metadata.get('language
 
         except Exception as e:
             print(f"❌ Error triggering rework workflow: {e}", flush=True)
+            try:
+                self._log_activity(task_id, "rework_failed", agent="it-lead",
+                                   detail=f"не удалось запустить доработку: {str(e)[:150]}")
+            except Exception:
+                pass
             import traceback
             traceback.print_exc()
 
@@ -4286,6 +4319,8 @@ Please generate the complete, corrected code with proper {metadata.get('language
             aborted = bool(isinstance(body, dict) and body.get("success"))
         except Exception as e:
             print(f"cancel_task {task_id}: session abort not confirmed ({e})", flush=True)
+            self._log_activity(task_id, "cancel_unconfirmed", agent="it-lead",
+                               detail=f"сессия сборки могла остаться живой: {str(e)[:100]}")
         return {"success": True, "task_id": task_id, "status": "cancelled",
                 "session_aborted": aborted}
 
