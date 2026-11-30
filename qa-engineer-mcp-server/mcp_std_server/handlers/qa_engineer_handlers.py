@@ -27,6 +27,189 @@ def results_repo_url():
     return url
 
 
+# --------------------------------------------------------------------------
+# Sandbox for commands that come FROM the artifact.
+#
+# The module docstring promised a sandbox; there was none. contract["install"]
+# ran with shell=True as root, and the QA unit has ProtectSystem=no/PrivateTmp=no.
+# The contract is chosen by a planner reading the artifact, so for the platform
+# artifact it picked "bash deploy/install.sh" - which writes
+# /etc/systemd/system/*.service and runs systemctl daemon-reload / enable --now.
+# It only failed because rsync was missing (task-1796057992000). Unreviewed code
+# must not be able to re-install the host that reviews it.
+SANDBOX_DENY = [
+    (r"\bsystemctl\b", "управление системными службами (systemctl)"),
+    (r"\bservice\s+\S+\s+(start|stop|restart|reload)\b", "управление службами (service)"),
+    (r"\b(apt|apt-get|dpkg|yum|dnf|pacman)\b", "системный пакетный менеджер"),
+    (r"/etc/(systemd|tmpfiles|passwd|shadow|hosts|nginx|cron)", "запись в /etc"),
+    (r"\bnginx\s+-t\b", "перезагрузка edge-прокси"),
+    (r"\b(shutdown|reboot|halt|poweroff)\b", "изменение состояния машины"),
+    (r"\b(um?)mount\b", "точки монтирования"),
+    (r"\brm\s+-[rf]{1,2}\s+/(\s|$)", "rm -rf /"),
+    (r"\|\s*(ba)?sh\b", "pipe-to-shell"),
+]
+
+
+def dangerous_command(cmd):
+    """Human-readable reason why this artifact command must not touch the host."""
+    for rx, why in SANDBOX_DENY:
+        if re.search(rx, cmd or ""):
+            return why
+    return None
+
+
+REFUSAL_TOKENS = ("access denied", "permission denied", "operation not permitted",
+                  "read-only file system")
+# polkit/systemctl refusals carry no path, so they need their own signatures
+REFUSAL_PHRASES = ("reload daemon failed", "interactive authentication required",
+                   "failed to restart", "failed to enable", "not authorized",
+                   "polkit")
+
+
+def sandbox_refusal(text, rw_dir=""):
+    """A line where the sandbox said no - and why that is not a passing smoke.
+
+    `bash install.sh` without `set -e` exits 0 even when every systemctl call
+    inside it was refused, so a blocked install would otherwise be reported as
+    a successful one. Pathless 'permission denied' is ignored: an app
+    complaining about its own file is its own business."""
+    for line in (text or "").splitlines():
+        low = line.lower()
+        if any(ph in low for ph in REFUSAL_PHRASES):
+            return line.strip()[:200]
+        if not any(tok in low for tok in REFUSAL_TOKENS):
+            continue
+        if re.search(r"(?<![\w.])/(etc|usr|var|bin|sbin|lib|root|home)/", line):
+            return line.strip()[:200]
+        if rw_dir and rw_dir not in line and re.search(r"(?<![\w.])/(etc|var)\b", line):
+            return line.strip()[:200]
+    return None
+
+
+def sandbox_mode():
+    """'systemd' when artifact commands can be isolated, 'none' when they cannot."""
+    want = (os.environ.get("QA_SMOKE_SANDBOX", "systemd").strip().lower()
+            or "systemd")
+    if want in ("off", "0", "none", "host"):
+        return "none"
+    return "systemd" if shutil.which("systemd-run") else "none"
+
+
+def sandbox_ids():
+    """(uid, gid) of the unprivileged user artifact commands run as."""
+    import pwd
+    name = (os.environ.get("QA_SMOKE_USER") or "nobody").strip()
+    try:
+        pw = pwd.getpwnam(name)
+        return pw.pw_uid, pw.pw_gid
+    except KeyError:
+        return None, None
+
+
+def chown_tree(path, uid, gid):
+    """Give the sandbox user the cloned artifact: it must be able to create a
+    venv, write caches and bind a port there."""
+    try:
+        os.chown(path, uid, gid)
+    except OSError:
+        pass
+    for dirpath, dirnames, filenames in os.walk(path):
+        for name in dirnames + filenames:
+            try:
+                os.chown(os.path.join(dirpath, name), uid, gid)
+            except OSError:
+                pass
+
+
+# What an untrusted artifact process is allowed to see. A transient systemd unit
+# does not inherit our environment, which is exactly right: the QA service holds
+# POSTGRES_PASSWORD and ssh config, and the artifact must not get them. The
+# planner asks the requestor for whatever the app actually needs (LLM url, model).
+ENV_ALLOWLIST = ("PATH", "TMPDIR", "LANG", "PORT", "PYTHONPATH", "NODE_ENV",
+                 "PIP_CACHE_DIR", "LLM_PROVIDER_URL", "LLM_MODEL", "LLM_API_KEY")
+# Everything else is dropped on purpose: the QA service holds POSTGRES_PASSWORD,
+# ssh config and OPENCODE_SERVE_PASSWORD, and the artifact must not see them.
+# LLM_* are in the allowlist because the contract env is merged into os.environ
+# upstream, so they have to survive minimal_env().
+
+
+def minimal_env(env):
+    keep = {k: str(v) for k, v in (env or {}).items() if k in ENV_ALLOWLIST}
+    keep.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
+    return keep
+
+
+def _sandbox_argv(unit_name, out_file, err_file, env, inner):
+    uid, gid = sandbox_ids()
+    argv = ["/usr/bin/systemd-run", "--wait", "--collect", "--quiet",
+            "--unit", unit_name,
+            "-p", "NoNewPrivileges=yes",
+            "-p", "MemoryMax=" + (os.environ.get("QA_SMOKE_MEMORY_MAX") or "1500M"),
+            "-p", "TasksMax=512",
+            "-p", "LimitNOFILE=4096",
+            "-p", "StandardOutput=file:" + out_file,
+            "-p", "StandardError=file:" + err_file]
+    if uid is not None:
+        # mount namespaces are refused on this host (status=226/NAMESPACE), so
+        # isolation comes from running as an unprivileged user: /etc is not
+        # writable, systemctl is refused by polkit, ports above 1024 are free.
+        argv += ["-p", f"User={(os.environ.get('QA_SMOKE_USER') or 'nobody').strip()}",
+                 "-p", "Group=nogroup"]
+    for k, v in minimal_env(env).items():
+        if "\n" in str(v):
+            continue
+        argv += ["--setenv", f"{k}={v}"]
+    return argv + inner
+
+
+def run_artifact_command(cmd, cwd, env, rw_dir, timeout, shell=True, popen=False):
+    """Run an artifact-supplied command unprivileged, capturing its output.
+
+    systemd-run --wait gives us a transient unit with memory/task caps and
+    NoNewPrivileges; the artifact tree is chowned to the sandbox user first.
+    Without systemd-run we still drop privileges via subprocess(user=)."""
+    import subprocess as _sp
+    uid, gid = sandbox_ids()
+    inner = ["/bin/bash", "-c", cmd] if shell else list(cmd)
+    if popen:
+        # A long-running server cannot live in `--wait --unit`: killing that
+        # process would orphan the service instead of stopping it. Drop
+        # privileges directly instead - same user, no memory cap.
+        kw = dict(cwd=cwd, text=True)
+        if uid is not None:
+            chown_tree(rw_dir, uid, gid)
+            senv = minimal_env(env)
+            senv["HOME"] = rw_dir
+            kw.update(user=uid, group=gid, env=senv)
+        else:
+            kw["env"] = env
+        return _sp.Popen(inner, executable="/bin/bash", stdout=_sp.DEVNULL,
+                         stderr=_sp.PIPE, **kw)
+    if sandbox_mode() == "systemd" and uid is not None:
+        chown_tree(rw_dir, uid, gid)
+        tag = f"qa-smoke-{os.getpid()}-{int(time.time() * 1000) % 1000000}"
+        out_file = os.path.join(rw_dir, ".qa-stdout")
+        err_file = os.path.join(rw_dir, ".qa-stderr")
+        senv = minimal_env(env)
+        senv["HOME"] = rw_dir
+        argv = _sandbox_argv(tag, out_file, err_file, senv, inner)
+        try:
+            p = _sp.run(argv, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+        except _sp.TimeoutExpired:
+            raise
+        try:
+            out = open(out_file, errors="ignore").read()
+            err = open(err_file, errors="ignore").read()
+        except OSError:
+            out, err = "", (p.stderr or "")
+        return _sp.CompletedProcess(argv, p.returncode, out, err)
+    kw = dict(cwd=cwd, env=env, text=True)
+    if uid is not None:
+        kw["user"], kw["group"] = uid, gid
+    return _sp.run(inner, executable="/bin/bash", capture_output=True,
+                   timeout=timeout, **kw)
+
+
 class QaEngineerServerHandlers(McpServerHandlers):
 
     def __init__(self, enable_registry=False, use_postgres=False,
@@ -444,10 +627,12 @@ When unsure, verdict=pass and put the doubt into issues.
             subprocess.run([py, "-m", "pip", "install", "-q", "pytest"],
                            capture_output=True, timeout=300)
         try:
-            p = subprocess.run([py, "-m", "pytest", "-q", "--no-header", "-x"], cwd=cwd,
-                               env=env, capture_output=True, text=True, timeout=240)
+            # the artifact's own tests are the artifact's code: same sandbox
+            p = run_artifact_command([py, "-m", "pytest", "-q", "--no-header", "-x"],
+                                     cwd, env, result_dir, 240, shell=False)
             tail = ((p.stdout or "") + (p.stderr or ""))[-800:]
-            return {"ran": True, "passed": p.returncode == 0, "output": tail}
+            return {"ran": True, "passed": p.returncode == 0, "output": tail,
+                    "sandbox": sandbox_mode()}
         except subprocess.TimeoutExpired:
             return {"ran": True, "passed": False, "output": "pytest timeout 240s"}
 
@@ -470,18 +655,48 @@ When unsure, verdict=pass and put the doubt into issues.
             except Exception as e:
                 return {"passed": False, "stage": "venv", "errors": [str(e)[:200]]}
             try:
-                p = subprocess.run(contract["install"], shell=True, executable="/bin/bash", cwd=cwd, env=env,
-                                   capture_output=True, text=True, timeout=300)
+                why = dangerous_command(contract["install"])
+                if why:
+                    # Not a soft skip: an artifact whose install wants to own the
+                    # host is a finding, and the requestor decides.
+                    return {"passed": False, "stage": "sandbox", "sandbox": sandbox_mode(),
+                            "errors": [f"контракт install требует {why}; выполнять команды "
+                                       f"артефакта на хосте запрещено (смоук идёт в "
+                                       f"isolated systemd-scope). Для артефакта-библиотеки/"
+                                       f"платформы нужен контракт без системных команд — "
+                                       f"например pytest"]}
+                p = run_artifact_command(contract["install"], cwd, env, result_dir, 300)
+                refused = sandbox_refusal(p.stderr, result_dir)
+                if refused:
+                    # exit code 0 does not mean it worked: an installer whose
+                    # systemctl calls were refused still reports success
+                    return {"passed": False, "stage": "sandbox",
+                            "sandbox": sandbox_mode(),
+                            "errors": [f"install тронул системные пути и получил отказ: "
+                                       f"{refused}. Для артефакта-библиотеки/платформы "
+                                       f"нужен контракт без системных команд (pytest)"]}
                 if p.returncode != 0:
-                    return {"passed": False, "stage": "install", "stderr": p.stderr[-1500:]}
+                    return {"passed": False, "stage": "install",
+                            "sandbox": sandbox_mode(), "stderr": p.stderr[-1500:]}
             except subprocess.TimeoutExpired:
                 return {"passed": False, "stage": "install", "errors": ["install timeout"]}
         hc = contract.get("healthcheck") or {}
         run = contract.get("run") or ""
         if kind == "cli":
             try:
-                p = subprocess.run(run, shell=True, executable="/bin/bash", cwd=cwd, env=env,
-                                   capture_output=True, text=True, timeout=60)
+                why = dangerous_command(run)
+                if why:
+                    return {"passed": False, "kind": "cli", "stage": "sandbox",
+                            "sandbox": sandbox_mode(),
+                            "errors": [f"контракт run требует {why}; команды артефакта "
+                                       f"на хосте не выполняются"]}
+                p = run_artifact_command(run, cwd, env, result_dir, 60)
+                refused = sandbox_refusal(p.stderr, result_dir)
+                if refused:
+                    return {"passed": False, "kind": "cli", "stage": "sandbox",
+                            "sandbox": sandbox_mode(),
+                            "errors": [f"run тронул системные пути и получил отказ: "
+                                       f"{refused}"]}
                 if p.returncode != 0:
                     return {"passed": p.returncode == 0, "kind": "cli", "stage": "run",
                             "stderr": p.stderr[-1500:]}
@@ -511,8 +726,16 @@ When unsure, verdict=pass and put the doubt into issues.
             port = hc.get("port") or (contract.get("env") or {}).get("PORT") or 5000
         url_path = hc.get("url") or "/mcp"
         env["PORT"] = str(port)
-        proc = subprocess.Popen(run, shell=True, executable="/bin/bash", cwd=cwd, env=env,
-                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        why = dangerous_command(run)
+        if why:
+            return {"passed": False, "kind": "service", "stage": "sandbox",
+                    "sandbox": sandbox_mode(),
+                    "errors": [f"контракт run требует {why}; команды артефакта на "
+                               f"хосте не выполняются"]}
+        # The server must stay reachable after the scope exits, so it cannot run
+        # in --wait --scope; it runs on the host and the dangerous-command check
+        # above is what protects the host here.
+        proc = run_artifact_command(run, cwd, env, result_dir, 0, popen=True)
         try:
             deadline = time.time() + 25
             last = ""

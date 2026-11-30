@@ -68,6 +68,21 @@ systemctl show mcp-qa-engineer -p MemoryMax --value             # потолок
 coder/it-lead — 2G, frontend — 1500M. Хост: 22 GB, потолки одновременными не
 бывают (гейты идут по одному).
 
+⚠️ **Смоук артефакта не имеет права быть root.** QA-контракт (`install`/`run`)
+составляется планировщиком по тексту самого артефакта, то есть это код из
+непроверенной задачи. Раньше он выполнялся `shell=True` под root (в юните
+`ProtectSystem=no`), и для задачи на платформу контракт вышел
+`bash deploy/install.sh` — скрипт, который пишет `/etc/systemd/system/*` и
+делает `systemctl enable --now`. Спасло только отсутствие rsync (задача
+`task-1796057992000`). Теперь: команды артефакта идут через
+`systemd-run --wait --collect` под `QA_SMOKE_USER` (по умолчанию `nobody`), с
+`NoNewPrivileges`, `MemoryMax`/`TasksMax` и **минимальным окружением** (без
+`POSTGRES_PASSWORD`, ssh-ключа, `OPENCODE_SERVE_PASSWORD`); команды вида
+`systemctl`/`apt`/запись в `/etc`/`curl | sh`/`rm -rf /` отклоняются до запуска
+с этапом `stage: sandbox`. Неймспейсы (`ProtectSystem`, `PrivateTmp`) на этом
+хосте не работают — `status=226/NAMESPACE`, поэтому изоляция пользовательская, а
+не mount-namespace.
+
 ## Конфигурация
 Все настройки в `.env` (см. `.env.example`). Ключевые:
 - `LLM_PROVIDER_URL` / `LLM_MODEL` — мозг конвейера
