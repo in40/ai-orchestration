@@ -696,9 +696,17 @@ When unsure, verdict=pass and put the doubt into issues.
                            capture_output=True, timeout=300)
         try:
             # the artifact's own tests are the artifact's code: same sandbox
-            p = run_artifact_command([py, "-m", "pytest", "-q", "--no-header", "-x"],
+            p = run_artifact_command([py, "-m", "pytest", "-q", "--no-header",
+                                      "--continue-on-collection-errors", "-x"],
                                      cwd, env, result_dir, 240, shell=False)
             tail = ((p.stdout or "") + (p.stderr or ""))[-800:]
+            if "INTERNALERROR" in tail:
+                # e.g. a legacy script-style test calling sys.exit during import:
+                # pytest dies, and it is not the task's fault - say what to do
+                tail = ("pytest упал на сборе дерева (INTERNALERROR). Обычно это "
+                        "legacy-скрипт с sys.exit. Для задачи на существующий "
+                        "продукт указывайте в контракте путь к тестам задачи: "
+                        "python -m pytest -q <dir>\n--- хвост вывода ---\n" + tail)
             return {"ran": True, "passed": p.returncode == 0, "output": tail,
                     "sandbox": sandbox_mode()}
         except subprocess.TimeoutExpired:
@@ -768,7 +776,16 @@ When unsure, verdict=pass and put the doubt into issues.
                 if p.returncode != 0:
                     return {"passed": p.returncode == 0, "kind": "cli", "stage": "run",
                             "stderr": p.stderr[-1500:]}
-                tests = self._run_generated_tests(result_dir, cwd, env)
+                if "pytest" in (run or "").lower() or "unittest" in (run or "").lower():
+                    # The contract already ran the task's tests. A second,
+                    # whole-tree collection would import every legacy script in
+                    # the product tree and can die on one of them
+                    # (INTERNALERROR: SystemExit) - that is not the task's failure.
+                    tests = {"ran": True, "passed": p.returncode == 0,
+                             "note": f"тесты выполнены контрактом: {run}",
+                             "output": ((p.stdout or "") + (p.stderr or ""))[-800:]}
+                else:
+                    tests = self._run_generated_tests(result_dir, cwd, env)
                 if tests.get("ran") and not tests.get("passed"):
                     return {"passed": False, "kind": "cli", "stage": "tests", "tests": tests}
                 return {"passed": True, "kind": "cli", "stage": "run", "tests": tests}
