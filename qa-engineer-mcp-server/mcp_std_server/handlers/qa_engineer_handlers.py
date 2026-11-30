@@ -530,22 +530,35 @@ When unsure, verdict=pass and put the doubt into issues.
                         'add "need_info": [{"field": "UPPER_SNAKE", "question": "...", '
                         '"why": "..."}] (max 3) to your JSON. Never guess secrets.')
                     instruction += (
-                        '\nDEPLOY IMAGE CONSTRAINT: the container is python:3.11-slim - it '
-                        'has python+pip but NO node/npm/yarn. The "install" field may only '
-                        'contain commands that work there (e.g. pip install -r '
-                        'requirements.txt). If the repo already ships prebuilt frontend '
-                        'output (dist/ or build/ committed), do NOT add any npm build step '
-                        'to install - run the server directly so it serves the prebuilt '
-                        'bundle.')
+                        '\nWHERE IT ACTUALLY RUNS (not a container): the install/run '
+                        'commands execute on the host that reviews the artifact, as the '
+                        'unprivileged user nobody inside a throwaway systemd transient '
+                        'unit (no root, no sudo, /etc not writable, systemctl refused by '
+                        'polkit, no mount namespaces, memory/task caps, minimal env). '
+                        'Commands matching systemctl|service|apt|apt-get|dpkg|yum|dnf|'
+                        'mount|nginx -t|writes to /etc|curl|sh are REJECTED before they '
+                        'start (stage=sandbox), and a script that calls them is rejected '
+                        'too - so deploy/install.sh and start_*.sh that manage services '
+                        'are NEVER valid contract commands.')
+                    instruction += (
+                        '\nFOR A CODEBASE/LIBRARY/PLATFORM ARTIFACT (no single web entry '
+                        'point): kind=cli, install="" or "pip install -r requirements.txt", '
+                        'run="python -m pytest -q <the test dir that exists>". That is the '
+                        'correct smoke for a repo whose acceptance is its own test suite.')
                     instruction += (
                         '\nIf the artifact contains openspec/changes/*/specs or '
                         'openspec/specs directories, derive the healthcheck/smoke '
                         'expectations from their WHEN/THEN scenarios (visible UI '
                         'effects of the scenarios, checked against the running app).')
+                    # A re-plan must not inherit the previous plan's reasoning:
+                    # the session is per attempt, not per task, otherwise the
+                    # planner keeps its old (rejected) answer and the requestor's
+                    # new answers never reach it.
+                    sid = f"ses-contract-{arguments['task_id']}-{int(time.time())}"
                     ok, text, err = opencode_agent(
                         "contract-planner", result_dir,
                         instruction,
-                        session=f"ses-contract-{arguments['task_id']}", timeout=300)
+                        session=sid, timeout=300)
                     contract = extract_json(text) if ok else None
                     if contract and not contract.get("kind"):
                         contract = None
@@ -556,6 +569,39 @@ When unsure, verdict=pass and put the doubt into issues.
                 except Exception as e:
                     contract = None
                     print(f"⚠️ contract opencode error: {str(e)[:150]}", flush=True)
+            # A contract the sandbox will reject is not a contract: say so to the
+            # planner immediately, once, instead of letting the task fail on a
+            # rejection the system already knew about.
+            def _rejected(c):
+                if not isinstance(c, dict):
+                    return None
+                for key in ("install", "run"):
+                    why = dangerous_command(str(c.get(key) or ""))
+                    if why:
+                        return f"{key}={c.get(key)!r}: {why}"
+                return None
+
+            rej = _rejected(contract)
+            if rej and os.environ.get("OPENCODE_QA", "1") != "0":
+                try:
+                    from .opencode_run import opencode_agent as _oa, extract_json as _ej
+                    retry = instruction + (
+                        "\nYOUR PREVIOUS CONTRACT WAS REJECTED BY THE SANDBOX: " + rej
+                        + "\nProduce a DIFFERENT contract that runs entirely as an "
+                        "unprivileged user. If the artifact is a codebase, use kind=cli "
+                        'with run="python -m pytest -q <tests dir>".')
+                    ok2, text2, err2 = _oa(
+                        "contract-planner", result_dir, retry,
+                        session=f"ses-contract-{arguments['task_id']}-retry-{int(time.time())}",
+                        timeout=300)
+                    c2 = _ej(text2) if ok2 else None
+                    if c2 and c2.get("kind") and not _rejected(c2):
+                        contract = dict(c2, source="opencode-retry")
+                    elif c2:
+                        print(f"⚠️ contract retry still rejected: {_rejected(c2)}",
+                              flush=True)
+                except Exception as e:
+                    print(f"⚠️ contract re-plan failed: {str(e)[:150]}", flush=True)
             if contract is None:
                 readme = ""
                 for f in sorted(files):
@@ -590,6 +636,15 @@ When unsure, verdict=pass and put the doubt into issues.
                 else:
                     contract["source"] = "llm"
             contract["task_id"] = arguments["task_id"]
+            _rej = _rejected(contract) if contract is not None else None
+            if _rej:
+                # Loud, not cached: a contract we know the sandbox will refuse
+                # must not be stored as the answer for this task.
+                print(f"⚠️ contract unusable after re-plan: {_rej}", flush=True)
+                return {"valid": False,
+                        "error": f"контракт отклонён песочницей: {_rej}. Нужен контракт, "
+                                 "выполнимый от непривилегированного пользователя "
+                                 "(для репозитория-кодовой базы — pytest)."}
             try:
                 os.makedirs(cache_dir, exist_ok=True)
                 with open(cache, "w") as f:
