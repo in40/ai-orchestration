@@ -1213,9 +1213,15 @@ class TaskAssignmentManager:
                 '"## MODIFIED Requirements" with "### Requirement: X" (SHALL/ДОЛЖЕН) '
                 'and "#### Scenario: Y" with **WHEN**/**THEN** bullets).\n'
                 "Under 250 lines total. Russian prose, English paths/keys.")
-            raw = self.llm_client.call_llm(prompt, temperature=0.3, timeout=240)
             from .opencode_run import extract_json
-            data = extract_json(raw)
+            data = None
+            for _try in range(2):  # observed: the LLM sometimes truncates the
+                raw = self.llm_client.call_llm(prompt,          # big JSON mid-object
+                                               temperature=0.3 if _try == 0 else 0.1,
+                                               timeout=240)
+                data = extract_json(raw)
+                if isinstance(data, dict) and "tasks.md" in data:
+                    break
             if not isinstance(data, dict) or "tasks.md" not in data:
                 return None
             return {str(k): str(v) for k, v in data.items()
