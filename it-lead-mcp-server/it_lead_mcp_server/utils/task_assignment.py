@@ -13,6 +13,7 @@ import json
 import os
 import time
 import tempfile
+import traceback
 import requests  # Use sync HTTP client to match existing server handler pattern
 import threading  # Added for background polling
 from typing import Dict, List, Any, Optional
@@ -122,10 +123,8 @@ class TaskAssignmentManager:
                         except Exception:
                             pass
                         print(f"🩹 orphan self-heal: re-running gates for {tid}")
-                        threading.Thread(
-                            target=self._trigger_rework_workflow,
-                            args=(tid, prompt, "", "medium"),
-                            daemon=True).start()
+                        self._pipe_thread(tid, self._trigger_rework_workflow,
+                                          tid, prompt, "", "medium")
                     else:
                         # nothing pushed to adopt: re-run the original
                         # pipeline from scratch instead of dead-ending in
@@ -167,6 +166,58 @@ class TaskAssignmentManager:
         # timeout) is retried by the IT Lead itself when the due time comes.
         # Humans stay for decisions, not for poking retry buttons.
         threading.Thread(target=self._auto_recovery_loop, daemon=True).start()
+
+        # Last-resort net for threads we do not wrap (fan-out, pollers):
+        # an uncaught exception in ANY thread used to disappear into stdout.
+        try:
+            def _hook(args):
+                tid = ""
+                if args.thread and args.thread.name.startswith("pipe:"):
+                    tid = args.thread.name.split(":", 1)[1]
+                txt = "".join(traceback.format_exception(
+                    type(args.exc_value), args.exc_value, args.exc_traceback))[-600:]
+                print(f"❌ uncaught exception in thread "
+                      f"{args.thread.name if args.thread else '?'}: {txt}", flush=True)
+                if tid:
+                    try:
+                        self._log_activity(tid, "pipeline_thread_died", agent="it-lead",
+                                           detail=txt[:400])
+                    except Exception:
+                        pass
+            threading.excepthook = _hook
+        except Exception:
+            pass
+        threading.Thread(target=self._stall_watch, daemon=True).start()
+
+    def _stall_watch(self):
+        """A thread can also die silently by hanging (no exception at all):
+        alert when a task stays in_progress with no activity for too long."""
+        import time as _t
+        while True:
+            _t.sleep(300)
+            try:
+                if not self.task_storage:
+                    continue
+                cur = self.task_storage.connection.cursor()
+                cur.execute(
+                    "SELECT task_id, EXTRACT(EPOCH FROM (now()-updated_at))::int "
+                    "FROM task_registry WHERE status IN ('in_progress','rework_in_progress') "
+                    "AND updated_at < now() - interval '20 minutes' LIMIT 20")
+                rows = cur.fetchall()
+                self.task_storage.connection.commit()
+                cur.close()
+                for tid, idle in rows:
+                    _, md = self._md_of(tid)
+                    last = float(md.get("stall_alerted_at") or 0)
+                    if _t.time() - last < 1800:
+                        continue
+                    self._merge_metadata(tid, {"stall_alerted_at": _t.time()})
+                    self._log_activity(tid, "pipeline_stalled", agent="it-lead",
+                                       detail=f"нет активности {idle//60} мин — "
+                                              "поток, вероятно, завис (проверь "
+                                              "journalctl -u mcp-it-lead)")
+            except Exception:
+                pass
 
     def _auto_recovery_loop(self, interval: int = 120):
         import time as _t
@@ -2443,10 +2494,9 @@ class TaskAssignmentManager:
                 if self.task_storage:
                     self._update_task_status(task_id, "in_progress",
                                              f"Multi-file plan: {len(file_manifest)} files")
-                threading.Thread(target=self._execute_multifile_plan,
-                                 args=(task_id, task_description, file_manifest,
-                                       llm_plan, metadata, route),
-                                 daemon=True).start()
+                self._pipe_thread(task_id, self._execute_multifile_plan,
+                                  task_id, task_description, file_manifest,
+                                  llm_plan, metadata, route)
                 result["status"] = "in_progress"
                 result["message"] = f"Multi-file plan: {len(file_manifest)} files generated in parallel"
                 result["forwarded_to_agent"] = True
@@ -3166,6 +3216,40 @@ class TaskAssignmentManager:
             traceback.print_exc()
             return False
 
+    def _guard(self, task_id, fn, *args, **kwargs):
+        """Pipeline-thread body wrapper: an exception that escapes the stage
+        code used to vanish into stdout (task-1796030203664 sat in
+        in_progress for 13 minutes with a dead thread and no trace in the
+        task history). Surface it in the activity feed and park the task in
+        an auto-recoverable state instead."""
+        try:
+            fn(*args, **kwargs)
+        except Exception as e:
+            tb = traceback.format_exc()
+            tail = " | ".join(ln.strip() for ln in tb.strip().splitlines()[-3:])
+            print(f"❌ pipeline thread died for {task_id}: {e}", flush=True)
+            try:
+                self._log_activity(task_id, "pipeline_thread_died", agent="it-lead",
+                                   detail=f"{type(e).__name__}: {str(e)[:200]} :: {tail[:400]}")
+                self._update_task_status(
+                    task_id, "needs_revision",
+                    f"внутренняя ошибка конвейера: {type(e).__name__}: {str(e)[:160]}",
+                    metadata={"auto_retry": {"reason": "pipeline_thread_died",
+                                             "attempts_left": 2,
+                                             "next_at": time.time() + 120}})
+            except Exception as e2:
+                print(f"⚠️ could not record pipeline_thread_died for {task_id}: {e2}",
+                      flush=True)
+
+    def _pipe_thread(self, task_id, fn, *args, **kwargs):
+        """Named, guarded pipeline thread (the name lets the global
+        threading.excepthook attribute a crash to the task)."""
+        t = threading.Thread(target=self._guard, args=(task_id, fn) + args,
+                             kwargs=kwargs, daemon=True,
+                             name=f"pipe:{task_id}")
+        t.start()
+        return t
+
     def _log_activity(self, task_id: str, event: str, agent: Optional[str] = None,
                       detail: Optional[str] = None):
         """Best-effort team-activity log entry (who was called, when it finished)."""
@@ -3330,10 +3414,9 @@ class TaskAssignmentManager:
                                       + (" +req-analysis" if meta.get("spec_context") else ""))
             self._update_task_status(task_id, "in_progress",
                                      f"Build flow continuation: {len(manifest)} files")
-            threading.Thread(target=self._execute_multifile_plan,
-                             args=(task_id, task_description, manifest,
-                                   llm_plan, meta, r2),
-                             daemon=True).start()
+            self._pipe_thread(task_id, self._execute_multifile_plan,
+                              task_id, task_description, manifest,
+                              llm_plan, meta, r2)
             return
 
         # Get tool for next agent from LLM plan
