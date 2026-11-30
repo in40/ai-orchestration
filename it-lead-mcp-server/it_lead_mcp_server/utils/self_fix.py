@@ -29,13 +29,69 @@ AREAS = {
         "include": ["src", "index.html", "package.json", "vite.config.js"],
         "restart": [],  # vite HMR picks frontend changes up live
     },
+    # The platform itself. Deliberately stricter than the UI area: a change
+    # here can break every future task, so it must ship a test and the
+    # services it touches have to be restarted through the documented
+    # safe-restart procedure (see DEPLOY.md «Безопасный рестарт»).
+    "platform": {
+        "live": ".",
+        "include": [
+            "it-lead-mcp-server/it_lead_mcp_server",
+            "it-lead-mcp-server/web-ui/backend",
+            "requirements-engineer-mcp-server",
+            "mcp-std-coder",
+            "qa-engineer-mcp-server",
+            "security-reviewer-mcp-server",
+            "devops-release-engineer-mcp-server",
+            "documentation-engineer-mcp-server",
+            "retro", "deploy", "scripts", "systemd",
+        ],
+        "ignore": ["venv", ".venv", "__pycache__", "*.pyc", "node_modules",
+                   "dist", ".git", "*.egg-info", "logs", "data"],
+        "strict": True,
+        "restart": [],   # derived per change from RESTART_MAP
+    },
 }
+
+# path prefix -> systemd units that must be restarted after a merge
+RESTART_MAP = [
+    ("it-lead-mcp-server/it_lead_mcp_server", ["mcp-it-lead"]),
+    ("it-lead-mcp-server/web-ui/backend", ["mcp-web-ui-backend"]),
+    ("requirements-engineer-mcp-server", ["mcp-requirements-engineer"]),
+    ("mcp-std-coder", ["mcp-implementation-engineer"]),
+    ("qa-engineer-mcp-server", ["mcp-qa-engineer"]),
+    ("security-reviewer-mcp-server", ["mcp-security-reviewer"]),
+    ("devops-release-engineer-mcp-server", ["mcp-devops-release-engineer"]),
+    ("documentation-engineer-mcp-server", ["mcp-documentation-engineer"]),
+    ("retro", ["mcp-retro-observer"]),
+]
 
 GUARDRAILS = (
     "SELF-FIX (M6). Работай только внутри выданных файлов, минимально и "
     "адресно. Не добавляй новых зависимостей, не меняй package.json без "
     "крайней необходимости, не трогай бэкенд. Финальная проверка: "
     "npm install (devDependencies обязательны) && npx vite build — зелёный.\n\n"
+    "ЖАЛОБА ЗАКАЗЧИКА:\n")
+
+PLATFORM_GUARDRAILS = (
+    "SELF-FIX PLATFORM (M6, строгий режим). Ты правишь САМ ПЛАТФОРМУ "
+    "конвейера, а не бизнес-задачу. Правила:\n"
+    "1. Минимальное адресное изменение внутри выданных файлов; новые файлы "
+    "только там же.\n"
+    "2. НИКАКИХ хардкодов нашей инфраструктуры в рантайм-коде: пути, URL, "
+    "пароли, имена хостов — только из окружения (.env); нет значения — "
+    "падать громко с подсказкой 'set X in .env'.\n"
+    "3. Никаких новых тихих fail-open: пропущенная проверка обязана быть "
+    "видна в activity задачи.\n"
+    "4. ТЕСТ ОБЯЗАТЕЛЕН. Добавь или измени файл test_*.py рядом с "
+    "изменяемым кодом, который проверяет именно исправленное поведение "
+    "(pytest, без сети и без живых сервисов — моки/fixture-данные). Без "
+    "зелёного теста дифф не будет принят автоматически.\n"
+    "5. Если меняешь поведение, заметное пользователю, обнови README/DEPLOY.md "
+    "в том же диффе.\n"
+    "6. Не запускай сервисы и не трогай живые каталоги — ты работаешь на копии.\n"
+    "7. Проверь себя: python3 -m compileall на изменённых .py и "
+    "python3 -m pytest на своих тестах должны быть зелёными.\n\n"
     "ЖАЛОБА ЗАКАЗЧИКА:\n")
 
 
@@ -79,7 +135,8 @@ def file_self_fix(conn, complaint, area, manager, log_activity=None):
                 log_activity(tid, "selffix_snapshotted", agent="it-lead",
                              detail=f"area={area}")
             manager._trigger_rework_workflow(
-                tid, GUARDRAILS + complaint, "", "medium")
+                tid, AREAS[area].get("guardrails", GUARDRAILS) + complaint,
+                "", "medium")
         except Exception as e:
             c = manager.task_storage.connection
             with c.cursor() as cur2:
@@ -97,6 +154,7 @@ def _snapshot(tid, area):
     spec = AREAS[area]
     live = os.path.join(REPO, spec["live"])
     dest = os.path.join(RESULTS_LOCAL, "results", tid)
+    ignore = shutil.ignore_patterns(*(spec.get("ignore") or ["node_modules", "dist"]))
     _git("pull", "-q")
     os.makedirs(dest, exist_ok=True)
     for item in spec["include"]:
@@ -105,8 +163,7 @@ def _snapshot(tid, area):
             continue
         target = os.path.join(dest, item)
         if os.path.isdir(src):
-            shutil.copytree(src, target, dirs_exist_ok=True,
-                            ignore=shutil.ignore_patterns("node_modules", "dist"))
+            shutil.copytree(src, target, dirs_exist_ok=True, ignore=ignore)
         else:
             shutil.copy2(src, target)
     _git("add", f"results/{tid}")
@@ -141,6 +198,44 @@ def _area_diff(area, tid):
     return (text[:200000], files)
 
 
+def _stat(files, task_id):
+    return (f"{len(files)} file(s): " + ", ".join(
+        f.split(f"results/{task_id}/")[-1] for f in files[:10]))[:500]
+
+
+def _verify_strict(area, tid, files):
+    """Platform-area gate: the change must compile AND must ship a passing
+    pytest test that covers it. Returns (ok, detail)."""
+    fixed = os.path.join(RESULTS_LOCAL, "results", tid)
+    rels = [f.split(f"results/{tid}/", 1)[-1] for f in files]
+    py_changed = [r for r in rels if r.endswith(".py")]
+    tests = [r for r in rels if os.path.basename(r).startswith("test_")]
+    py = os.path.join(REPO, "it-lead-mcp-server", "venv", "bin", "python")
+    if not os.path.exists(py):
+        py = "python3"
+    if tests:
+        # the venv that runs the platform code is the one that must run its tests
+        py = os.path.join(REPO, "it-lead-mcp-server", "venv", "bin", "python")
+    if py_changed:
+        r = subprocess.run([py, "-m", "compileall", "-q"] +
+                           [os.path.join(fixed, p) for p in py_changed],
+                           capture_output=True, text=True, timeout=300, cwd=fixed)
+        if r.returncode != 0:
+            return False, "compileall: " + ((r.stdout or "") + (r.stderr or ""))[-600:]
+    if not tests:
+        return False, ("дифф не содержит теста (нужен test_*.py рядом с "
+                       "изменяемым кодом) — платформенная правка без теста не "
+                       "принимается")
+    r = subprocess.run([py, "-m", "pytest", "-q", "-p", "no:cacheprovider"] + tests,
+                       capture_output=True, text=True, timeout=600, cwd=fixed)
+    tail = ((r.stdout or "") + (r.stderr or ""))[-900:]
+    if r.returncode != 0:
+        return False, f"pytest ({len(tests)} файл(ов)) не прошёл:\n{tail}"
+    if "no tests ran" in tail or "collected 0 items" in tail:
+        return False, "pytest не нашёл ни одного теста в добавленных файлах:\n" + tail
+    return True, f"compileall OK; pytest {len(tests)} файл(ов) зелёные:\n" + tail[-300:]
+
+
 def finalize(conn, task_id):
     """Called when a selffix rework finishes: compute the review diff.
     Returns 'review' | 'failed' | None (not a selffix task / already done)."""
@@ -160,6 +255,16 @@ def finalize(conn, task_id):
         outcome = "failed"
         cur.execute("UPDATE selffix SET status='failed', result='no diff produced "
                     "by the rework' WHERE task_id=%s", (task_id,))
+    elif AREAS.get(area, {}).get("strict"):
+        ok, detail = _verify_strict(area, task_id, files)
+        outcome = "review" if ok else "failed"
+        if ok:
+            cur.execute("UPDATE selffix SET status='review', diff=%s, diff_stat=%s, "
+                        "result=%s WHERE task_id=%s",
+                        (diff, _stat(files, task_id), detail[:400], task_id))
+        else:
+            cur.execute("UPDATE selffix SET status='failed', result=%s WHERE task_id=%s",
+                        (("гейт проверки не пройден: " + detail)[:1500], task_id))
     else:
         stat = f"{len(files)} file(s): " + ", ".join(
             f.split(f"results/{task_id}/")[-1] for f in files[:10])
@@ -207,6 +312,45 @@ def get_diff(conn, pid):
     return row[0] if row else ""
 
 
+def _units_for(rels):
+    """systemd units implied by changed paths."""
+    units = []
+    for prefix, us in RESTART_MAP:
+        if any(r.startswith(prefix) for r in rels):
+            for u in us:
+                if u not in units:
+                    units.append(u)
+    return units
+
+
+def _schedule_restart(units, conn=None):
+    """Restart what the merge touched, through the documented safe order
+    (watchdog down before the backend goes away). Never restart in-process:
+    approving it-lead would kill its own request, so a detached helper does
+    it a few seconds later. Refuses while tasks are in flight."""
+    if not units:
+        return "не требуется"
+    if conn is not None:
+        cur = conn.cursor()
+        cur.execute("SELECT count(*) FROM task_registry WHERE status IN "
+                    "('in_progress','rework_in_progress','awaiting_input')")
+        busy = cur.fetchone()[0]
+        conn.commit()
+        cur.close()
+        if busy:
+            return f"отложено: {busy} активная(ых) задача(и) — рестарт нужен вручную"
+    script = "sleep 8; "
+    if "mcp-web-ui-backend" in units:
+        script += "systemctl stop mcp-web-ui-watchdog; "
+    script += "; ".join(f"systemctl restart {u}" for u in units)
+    if "mcp-web-ui-backend" in units:
+        script += "; systemctl start mcp-web-ui-watchdog"
+    subprocess.Popen(["setsid", "bash", "-c", script],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+    return "запланирован: " + ", ".join(units)
+
+
 def approve(conn, pid):
     """Merge the reviewed diff into the live repo: copy only whitelisted
     changed files, commit, record the revert handle + baseline metric."""
@@ -247,6 +391,10 @@ def approve(conn, pid):
                          capture_output=True, text=True).stdout.strip()
     subprocess.run(["git", "-C", REPO, "push", "-q", "origin", "v0.5.11"],
                    capture_output=True)
+    restart_note = ""
+    if AREAS.get(area, {}).get("strict"):
+        rels = [f.split(f"results/{tid}/", 1)[-1] for f in files]
+        restart_note = " | restart: " + _schedule_restart(_units_for(rels), conn)
     import sys as _sys
     _bd = (os.environ.get("BASE_DIR") or str(Path(__file__).resolve().parents[3]))
     if _bd + "/retro" not in _sys.path:
@@ -256,7 +404,7 @@ def approve(conn, pid):
     cur.execute("UPDATE selffix SET status='merged', merge_commit=%s, "
                 "metric_before=%s::jsonb, applied_at=now(), result=%s WHERE id=%s",
                 (sha, json.dumps(mb, ensure_ascii=False),
-                 f"merged {len(copied)} file(s)", pid))
+                 (f"merged {len(copied)} file(s)" + restart_note)[:400], pid))
     # close the parked task row, else the nightly observer reports it as stuck
     cur.execute("UPDATE task_registry SET status='done', status_reason=%s, "
                 "activity = COALESCE(activity,'[]'::jsonb) || jsonb_build_array(%s::jsonb) "

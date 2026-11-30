@@ -40,3 +40,4 @@ urllib3==2.6.3
 uvicorn==0.40.0
 yarl==1.22.0
 Pillow==13.0.0
+pytest==9.2.0
