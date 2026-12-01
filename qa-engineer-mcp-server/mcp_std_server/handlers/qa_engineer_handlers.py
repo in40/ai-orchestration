@@ -538,16 +538,10 @@ When unsure, verdict=pass and put the doubt into issues.
                             'against these actual files and assert on their known '
                             'properties from the passport - never on invented data.')
                     instruction += (
-                        '\nЕсли артефакт нельзя запустить/протестировать без деталей, '
-                        'которых нет в коде (внешний backend URL, API-ключ, имя модели, '
-                        'тестовый датасет), добавь "need_info": [{"field": '
-                        '"UPPER_SNAKE", "question": "...", "why": "..."}] (max 3). '
-                        "НИКОГДА не спрашивай то, что может быть в окружении хоста "
-                        "(LLM_*, *_URL, *_MODEL, USE_POSTGRES, POSTGRES_*, "
-                        "MCP_GIT_REPO_URL): конвейер подставит такие значения сам из "
-                        ".env, а вопрос у человека — это баг. Значения из окружения "
-                        "описывай через os.environ в env-секции контракта, а не "
-                        "литерами. Никогда не угадывай секреты.")
+                        '\nIf the artifact cannot be run or tested without details absent from '
+                        'the code (external backend URL, API key, model name, test dataset), '
+                        'add "need_info": [{"field": "UPPER_SNAKE", "question": "...", '
+                        '"why": "..."}] (max 3) to your JSON. Never guess secrets.')
                     instruction += (
                         '\nWHERE IT ACTUALLY RUNS (not a container): the install/run '
                         'commands execute on the host that reviews the artifact, as the '
@@ -563,8 +557,7 @@ When unsure, verdict=pass and put the doubt into issues.
                         '\nFOR A CODEBASE/LIBRARY/PLATFORM ARTIFACT (no single web entry '
                         'point): kind=cli, install="" or "pip install -r requirements.txt", '
                         'run="python -m pytest -q <the test dir that exists>". That is the '
-                        'correct smoke for a repo whose acceptance is its own test suite. '
-                        'A virtualenv is already created and writable: never use pip --user.')
+                        'correct smoke for a repo whose acceptance is its own test suite.')
                     instruction += (
                         '\nIf the artifact contains openspec/changes/*/specs or '
                         'openspec/specs directories, derive the healthcheck/smoke '
@@ -634,15 +627,6 @@ When unsure, verdict=pass and put the doubt into issues.
                 contract = self._llm_json(
                     "You are a release engineer. Decide how to install, run and health-check this "
                     "generated artifact on Linux.\n"
-                    "HARD LIMITS (the smoke runs as an unprivileged user on the host that reviews "
-                    "the artifact; systemctl/service/apt/dpkg/mount/writes to /etc/nginx are "
-                    "rejected before they start): never put them in install/run, and never use a "
-                    "repo script that calls them (deploy/install.sh, start_*.sh). For a "
-                    "codebase/library artifact use kind=cli with install=\"\" (or pip install -r "
-                    "requirements.txt) and run=\"python -m pytest -q <existing tests dir>\". "
-                    "Never ask the requestor for values that can live in the host environment "
-                    "(LLM_*, *_URL, *_MODEL, USE_POSTGRES, POSTGRES_*, MCP_GIT_REPO_URL) - the "
-                    "pipeline injects those from .env itself.\n"
                     f"Files: {files}\nREADME excerpt:\n{readme}\nEntry candidates:\n{cands}\n"
                     + (f"Requestor-provided values (authoritative):\n{ra}\n" if ra else "")
                     + "\n"
@@ -757,15 +741,7 @@ When unsure, verdict=pass and put the doubt into issues.
                                        f"isolated systemd-scope). Для артефакта-библиотеки/"
                                        f"платформы нужен контракт без системных команд — "
                                        f"например pytest"]}
-                install_cmd = str(contract["install"])
-                if "--user" in install_cmd:
-                    # A planner told "you run as an unprivileged user" often
-                    # reaches for pip --user - but we already created a venv and
-                    # put it first on PATH, and --user inside a venv is an error.
-                    install_cmd = install_cmd.replace("--user", "").replace("  ", " ").strip()
-                    print("ℹ️ contract install: --user removed (venv is already "
-                          "writable)", flush=True)
-                p = run_artifact_command(install_cmd, cwd, env, result_dir, 300)
+                p = run_artifact_command(contract["install"], cwd, env, result_dir, 300)
                 refused = sandbox_refusal(p.stderr, result_dir)
                 if refused:
                     # exit code 0 does not mean it worked: an installer whose
@@ -798,13 +774,8 @@ When unsure, verdict=pass and put the doubt into issues.
                             "errors": [f"run тронул системные пути и получил отказ: "
                                        f"{refused}"]}
                 if p.returncode != 0:
-                    # pytest and most CLIs write failures to STDOUT: reporting
-                    # only stderr left the gate saying "failed" with nothing to
-                    # read (observed: stage=run, stderr="")
-                    return {"passed": False, "kind": "cli", "stage": "run",
-                            "exit": p.returncode,
-                            "stderr": (p.stderr or "")[-800:],
-                            "stdout": (p.stdout or "")[-2000:]}
+                    return {"passed": p.returncode == 0, "kind": "cli", "stage": "run",
+                            "stderr": p.stderr[-1500:]}
                 if "pytest" in (run or "").lower() or "unittest" in (run or "").lower():
                     # The contract already ran the task's tests. A second,
                     # whole-tree collection would import every legacy script in

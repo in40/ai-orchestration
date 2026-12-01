@@ -120,6 +120,38 @@ curl -s -X POST localhost:3061/mcp -H 'Content-Type: application/json' \
 Дашборд: `http://DEPLOYMENT_HOST:5173` → создать задачу «python script,
 prints date» → дождаться `done`.
 
+### Проверка задачи «гейты приёмки done» (эта поставка)
+
+```bash
+python -m pytest it-lead-mcp-server/tests -q   # 35 тестов, incl. гейт-кейсы
+python -m pytest -q                            # то же дерево, скоуп из pytest.ini
+python result.py                               # self-check гейта: 4 сценария
+```
+
+Файл `result.py` — самодостаточная (stdlib-only, import-safe) копия логики
+гейта из `it-lead-mcp-server/it_lead_mcp_server/utils/task_assignment.py`
+(`_done_gate`); переключатели `.env`: `ACCEPTANCE_REQUIRE_ARTIFACT`,
+`ACCEPTANCE_REQUIRE_PRODUCT_DIFF` (по умолчанию включены).
+
+**Смоук-контракт для QA (`kind=cli`):** `install=""`,
+`run="python -m pytest -q it-lead-mcp-server/tests"` — тесты задачи поднимаются
+без третьесторонних пакетов (см. ниже), `python result.py` проходит как
+standalone-проверка.
+
+Две правки, из-за которых проверка артефакта раньше падала не на коде гейта:
+
+- `pytest.ini` — `python -m pytest -q` от корня дерева собирал все
+  legacy-скрипты `test_*.py`; `devops-release-engineer-mcp-server/test_port_detection.py`
+  вызывает `exit(0)` на импорте и ронял весь прогон с
+  `INTERNALERROR: SystemExit: 0`. Теперь сбор огранизован на `testpaths =
+  it-lead-mcp-server/tests` (легаси-скрипты и `mcp-std-coder/**/tests` — не
+  часть приёмки этой задачи).
+- `it_lead_mcp_server/__init__.py` — импортировал `server` (а через него
+  fastapi/uvicorn/requests) eagerly, поэтому импорт любого utils-модуля падал
+  в чистом venv с одним pytest. Инициализация стала ленивой (PEP 562
+  `__getattr__`), публичные имена не изменились; `tests/conftest.py`
+  дополнительно подставляет inert-заглушку `requests`, если пакета нет.
+
 ## Далее
 
 - [DEPLOY.md](DEPLOY.md) — требования к хосту, конфигурация `.env`, SQLite
@@ -129,3 +161,10 @@ prints date» → дождаться `done`.
   ставятся `deploy/install.sh`); `deploy/provision.sh` — bootstrap хоста;
   `*-mcp-server/` — агенты; `it-lead-mcp-server/web-ui/` — дашборд;
   `scripts/promote_service.py` — превращение deliverable в ставящийся сервис.
+
+## Visual assets
+
+Сгенерированных изображений нет: задача (гейты приёмки задач в
+`it-lead-mcp-server/it_lead_mcp_server/utils/task_assignment.py`) — чистый
+backend, UI не затрагивается — существующая графика дашборда (CSS/SVG)
+достаточна.
