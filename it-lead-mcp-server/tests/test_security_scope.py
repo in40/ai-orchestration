@@ -49,6 +49,26 @@ def test_without_a_base_snapshot_unlisted_files_stay_blocking():
     assert out["safe"] is False and out["findings"] == [LEGACY]
 
 
+def test_dependency_advisories_do_not_veto_a_product_task():
+    """pip-audit reports versions the product already pins. Blocking every task
+    for a CVE in an existing pin means nothing can ever merge."""
+    vuln = {"file": "requirements.txt", "line": 0, "severity": "high",
+            "pattern": "dependency-vuln", "detail": "Found 2 known vulnerabilities"}
+    out = T._scope_findings({"safe": False, "findings": [vuln]}, MAN, BASE)
+    assert out["safe"] is True
+    assert out["findings"] == []
+    assert out["dependency_advisories"]["count"] == 1
+
+
+def test_a_newly_added_vulnerable_pin_still_blocks():
+    """If THIS task wrote the requirements file, its advisories are its own."""
+    vuln = {"file": "requirements.txt", "line": 0, "severity": "high",
+            "pattern": "dependency-vuln", "detail": "Found 1 vulnerability"}
+    out = T._scope_findings({"safe": False, "findings": [vuln]},
+                            {"requirements.txt"}, BASE)
+    assert out["safe"] is False
+
+
 def test_medium_findings_never_block_even_inside_the_diff():
     med = dict(MINE, severity="medium")
     out = T._scope_findings({"safe": False, "findings": [med]}, MAN, BASE)

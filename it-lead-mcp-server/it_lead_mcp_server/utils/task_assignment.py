@@ -652,6 +652,30 @@ class TaskAssignmentManager:
             print(f"⚠️ product base lookup failed: {e}", flush=True)
             return set()
 
+    def _is_codebase_artifact(self, metadata):
+        """True when the artifact is a codebase (a product mirror), not a small
+        standalone app - the case where 'install it and probe its HTTP port'
+        is the wrong smoke test.
+
+        Decided from the product's own 'before' snapshot: hundreds of tracked
+        files means the task edited a repo, and the repo's acceptance is its
+        test suite. Cached per task: the QA gate and the security gate ask."""
+        pid = None
+        try:
+            pid = self._pid_from(metadata or {})
+        except Exception:
+            pid = None
+        if not pid:
+            return False
+        cache = getattr(self, "_codebase_cache", None)
+        if cache is None:
+            cache = self._codebase_cache = {}
+        if pid in cache:
+            return cache[pid]
+        verdict = len(self._product_base_files(metadata)) > 100
+        cache[pid] = verdict
+        return verdict
+
     def _security_gate(self, task_id, git_url, manifest=None, base=None):
         """Security Reviewer scan; fails open when the reviewer is unavailable.
 
@@ -711,6 +735,21 @@ class TaskAssignmentManager:
             return fn not in bas     # new file -> the task owns it
 
         all_f = out.get("findings") or []
+        # pip-audit advisories are about versions the product already pins, not
+        # about this task's diff: they are reported, never a veto on a task that
+        # did not introduce the pin (a greenfield task keeps them blocking).
+        advisories = [f for f in all_f
+                      if str(f.get("pattern", "")).startswith("dependency-vuln")
+                      and str(f.get("file", "")) not in man]
+        if advisories:
+            all_f = [f for f in all_f if f not in advisories]
+            out["dependency_advisories"] = {
+                "count": len(advisories),
+                "sample": [f"{f.get('file')}: {f.get('detail')}" for f in advisories[:3]],
+                "note": "уязвимости в уже закреплённых версиях зависимостей: "
+                        "это отдельная задача обновления pinned-версий, а не "
+                        "дифф этой задачи",
+            }
         inside = [f for f in all_f if _in_scope(str(f.get("file", "")))]
         legacy = [f for f in all_f if not _in_scope(str(f.get("file", "")))]
         out["findings"] = inside
@@ -2150,7 +2189,20 @@ class TaskAssignmentManager:
                                                "storage_type": "git"})
             except Exception:
                 pass
-        qa_ok, qa_info = self._run_qa_gate(task_id, git_url, task_id)
+        # A product artifact is a CODEBASE, not a web app to boot: without this
+        # the contract planner keeps choosing "start the backend and probe it"
+        # for tasks that only edited library code, and the smoke dies on
+        # unrelated startup errors (observed: web-ui/backend/main.py import).
+        _hint = ""
+        if self._is_codebase_artifact(metadata):
+            _hint = ("АРТЕФАКТ = кодовая база продукта (зеркало репозитория), а не "
+                     "отдельное веб-приложение. Контракт обязан быть kind=cli: "
+                     "install='' (или pip install -r <requirements>), run="
+                     "\"python -m pytest -q <каталог тестов из дерева>\". Не "
+                     "запускать серверы и не делать HTTP-healthcheck: приёмка "
+                     "такой задачи - её собственный pytest.")
+        qa_ok, qa_info = self._run_qa_gate(task_id, git_url, task_id,
+                                           answers_text=_hint)
         # QA-side clarification: the contract planner could not decide how to
         # run/test this artifact without requestor input (backend URL, creds,
         # test target). Pause THIS thread, wait for answers, re-plan the
@@ -2174,7 +2226,9 @@ class TaskAssignmentManager:
                                    detail="QA contract re-planned with requestor answers")
                 self._invalidate_qa_contract(task_id)
                 qa_ok, qa_info = self._run_qa_gate(task_id, git_url, task_id,
-                                                   answers_text=self._answers_text(task_id))
+                                                   answers_text=(
+                                                       (_hint + "\n\n") if _hint else "")
+                                                       + self._answers_text(task_id))
         # A gate that could not run is not a gate that passed: the fail-open
         # branch returns ok=True, and logging that as "PASS" right after a
         # "SKIPPED fail-open" line is exactly the silent degradation we are
