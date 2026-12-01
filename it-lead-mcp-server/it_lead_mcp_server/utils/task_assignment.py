@@ -169,7 +169,8 @@ class TaskAssignmentManager:
                                         .get("metadata") or {})
                                 meta = {k: orig[k] for k in
                                         ("deploy_after_implementation", "requires_client",
-                                         "spec_first", "product_id", "visual_assets")
+                                         "spec_first", "product_id", "visual_assets",
+                                         "artifact_kind", "artifact_subtype")
                                         if k in orig}
                                 print(f"🩹 orphan re-run from scratch: {tid}")
                                 threading.Thread(
@@ -355,7 +356,8 @@ class TaskAssignmentManager:
             meta = {k: orig[k] for k in
                     ("deploy_after_implementation", "requires_client",
                      "spec_first", "product_id", "visual_assets",
-                     "depends_on") if k in orig}
+                     "depends_on", "artifact_kind", "artifact_subtype")
+                    if k in orig}
             self.assign_and_forward_task(
                 task_id, task.get("description", ""),
                 priority=task.get("priority", "medium") or "medium",
@@ -4326,7 +4328,7 @@ class TaskAssignmentManager:
                          .get("original_arguments") or {}).get("metadata") or {}
                 for k in ("deploy_after_implementation", "requires_client",
                           "spec_first", "product_id", "sample_passport",
-                     "visual_assets"):
+                     "visual_assets", "artifact_kind", "artifact_subtype"):
                     if k in _orig:
                         meta[k] = _orig[k]
             except Exception:
