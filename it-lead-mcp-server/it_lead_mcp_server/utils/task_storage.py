@@ -883,7 +883,7 @@ class TaskStorage:
         try:
             cursor = self.connection.cursor()
             entry = json.dumps({"ts": time.time(), "event": event,
-                                "agent": agent, "detail": (detail[:500] if detail else None)})
+                                "agent": agent, "detail": (detail[:2000] if detail else None)})
             cursor.execute("""
                 UPDATE task_registry
                 SET activity = COALESCE(activity, '[]'::jsonb) || %s::jsonb

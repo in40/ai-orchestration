@@ -790,7 +790,9 @@ When unsure, verdict=pass and put the doubt into issues.
                             "sandbox": sandbox_mode(),
                             "errors": [f"контракт run требует {why}; команды артефакта "
                                        f"на хосте не выполняются"]}
-                p = run_artifact_command(run, cwd, env, result_dir, 60)
+                # 60s was too tight: a cli suite that builds its own venv
+                # (sandbox tests do) spends most of it on pip downloads
+                p = run_artifact_command(run, cwd, env, result_dir, 240)
                 refused = sandbox_refusal(p.stderr, result_dir)
                 if refused:
                     return {"passed": False, "kind": "cli", "stage": "sandbox",
