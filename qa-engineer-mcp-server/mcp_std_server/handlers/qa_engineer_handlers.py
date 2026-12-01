@@ -538,10 +538,16 @@ When unsure, verdict=pass and put the doubt into issues.
                             'against these actual files and assert on their known '
                             'properties from the passport - never on invented data.')
                     instruction += (
-                        '\nIf the artifact cannot be run or tested without details absent from '
-                        'the code (external backend URL, API key, model name, test dataset), '
-                        'add "need_info": [{"field": "UPPER_SNAKE", "question": "...", '
-                        '"why": "..."}] (max 3) to your JSON. Never guess secrets.')
+                        '\nЕсли артефакт нельзя запустить/протестировать без деталей, '
+                        'которых нет в коде (внешний backend URL, API-ключ, имя модели, '
+                        'тестовый датасет), добавь "need_info": [{"field": '
+                        '"UPPER_SNAKE", "question": "...", "why": "..."}] (max 3). '
+                        "НИКОГДА не спрашивай то, что может быть в окружении хоста "
+                        "(LLM_*, *_URL, *_MODEL, USE_POSTGRES, POSTGRES_*, "
+                        "MCP_GIT_REPO_URL): конвейер подставит такие значения сам из "
+                        ".env, а вопрос у человека — это баг. Значения из окружения "
+                        "описывай через os.environ в env-секции контракта, а не "
+                        "литерами. Никогда не угадывай секреты.")
                     instruction += (
                         '\nWHERE IT ACTUALLY RUNS (not a container): the install/run '
                         'commands execute on the host that reviews the artifact, as the '

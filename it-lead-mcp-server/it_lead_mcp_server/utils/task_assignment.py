@@ -1394,6 +1394,61 @@ class TaskAssignmentManager:
                 md = {}
         return task, md
 
+    # Host facts the orchestrator already knows. An agent must not page a human
+    # for something the running installation can answer: yesterday the QA planner
+    # asked for LLM_PROVIDER_URL / LLM_MODEL / USE_POSTGRES, all of which are in
+    # the .env of the very host that runs the gate (and were answered on another
+    # task a day earlier).
+    ENV_AUTOANSWER = ("LLM_PROVIDER_URL", "LLM_MODEL", "USE_POSTGRES",
+                      "POSTGRES_HOST", "POSTGRES_PORT", "POSTGRES_DB",
+                      "MCP_GIT_REPO_URL", "OPENCODE_SERVE_URL", "BASE_DIR",
+                      "DATA_DIR", "PROJECTS_SSH", "PROJECTS_DIR", "QA_SMOKE_USER")
+    SECRET_MARKERS = ("PASSWORD", "TOKEN", "SECRET", "KEY", "PAT")
+
+    def _autoanswer(self, field):
+        """(text, is_secret) if this host can answer `field` itself, else None.
+
+        Not a whitelist: if the installation actually has an environment
+        variable with that name, the host answers it - a list of names would rot
+        the day someone adds a variable and the planner asks for it. The list
+        above only documents the usual suspects; a field that is NOT in the
+        environment still goes to the human."""
+        f = (field or "").strip().upper()
+        secret = any(m in f for m in self.SECRET_MARKERS)
+        val = (os.environ.get(f) or "").strip()
+        if not val and f not in self.ENV_AUTOANSWER:
+            return None
+        if not val:
+            return None
+        if secret:
+            return (f"задано в .env прод-хоста как {f}; значение не передаётся — "
+                    "читай его через os.environ, не подставляй в код и не печатай"
+                    ), True
+        return f"{f}={val} (взято из .env хоста, на котором крутится конвейер)" \
+               f" - не хардкодь, читай os.environ['{f}']", False
+
+    def _prior_answer(self, task_id, field):
+        """An answer the requestor already gave for this field on another task."""
+        try:
+            if not self.task_storage:
+                return None
+            with self.task_storage.connection.cursor() as cur:
+                cur.execute(
+                    "SELECT task_id, jsonb_array_elements(c.value)->>'answer' "
+                    "FROM task_registry t, "
+                    "     jsonb_array_elements(t.metadata->'clarifications') c "
+                    "WHERE t.task_id <> %s AND c.value->>'field' = %s "
+                    "  AND c.value->>'status' = 'answered' "
+                    "  AND (c.value->>'is_secret') IS DISTINCT FROM 'true' "
+                    "ORDER BY t.updated_at DESC LIMIT 1", (task_id, field))
+                row = cur.fetchone()
+            self.task_storage.connection.commit()
+            if row and row[1]:
+                return f"{row[1]} (тот же ответ, что дан в задаче {row[0]})"
+        except Exception:
+            return None
+        return None
+
     def _create_clarifications(self, task_id, items, asked_by):
         """Normalize need_info items into metadata.clarifications. Fields that
         are already pending or answered are skipped: never re-ask the requestor
@@ -1402,11 +1457,28 @@ class TaskAssignmentManager:
         cl = md.get("clarifications") or []
         known = {c.get("field") for c in cl}
         added = []
+        self._last_auto = []
         for i, it in enumerate(items[:5]):
             if not isinstance(it, dict):
                 continue
             field = str(it.get("field") or "").strip().upper().replace(" ", "_")[:60]
             if not field or field in known:
+                continue
+            # the host answers what the host knows; only the rest reaches the
+            # requestor's bell
+            auto = self._autoanswer(field) or self._prior_answer(task_id, field)
+            if auto:
+                text, is_secret = auto if isinstance(auto, tuple) else (auto, False)
+                entry = {"id": f"clr-{int(time.time())}-{i}", "field": field,
+                         "question": str(it.get("question") or field)[:6000],
+                         "why": str(it.get("why") or "")[:300],
+                         "asked_by": asked_by, "status": "answered",
+                         "asked_at": time.time(), "answer": text[:4000],
+                         "is_secret": is_secret, "answered_by": "host_env",
+                         "answered_at": time.time()}
+                cl.append(entry)
+                known.add(field)
+                self._last_auto.append(entry)
                 continue
             entry = {"id": f"clr-{int(time.time())}-{i}", "field": field,
                      "question": str(it.get("question") or field)[:6000],
@@ -1417,8 +1489,13 @@ class TaskAssignmentManager:
                 entry["image"] = str(it["image"])[:200]
             cl.append(entry)
             added.append(entry)
-        if added:
+        if added or self._last_auto:
             self._merge_metadata(task_id, {"clarifications": cl})
+        if self._last_auto:
+            self._log_activity(
+                task_id, "clarification_autoanswered", agent="it-lead",
+                detail="ответил хост, не человек: "
+                       + ", ".join(a["field"] for a in self._last_auto))
         return added
 
     def _pending_clarifications(self, task_id):
@@ -2275,6 +2352,16 @@ class TaskAssignmentManager:
             if isinstance(qa_info, dict) else None
         if isinstance(need, list) and need:
             added = self._create_clarifications(task_id, need, asked_by="qa-engineer")
+            if not added and getattr(self, "_last_auto", []):
+                # nothing to ask the human: the host answered it. The contract
+                # was still planned WITHOUT those values, so re-plan now.
+                self._log_activity(task_id, "clarification_resumed", agent="it-lead",
+                                   detail="QA contract re-planned с ответами хоста")
+                self._invalidate_qa_contract(task_id)
+                qa_ok, qa_info = self._run_qa_gate(
+                    task_id, git_url, task_id,
+                    answers_text=((_hint + "\n\n") if _hint else "")
+                    + self._answers_text(task_id))
             if added:
                 self._update_task_status(
                     task_id, "awaiting_input",

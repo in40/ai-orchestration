@@ -715,6 +715,23 @@ class HumanInterfaceHandlers:
                 c["in_env"] = c["field"] in env_set
                 c["is_secret"] = c["field"] in secret_set
                 updated += 1
+        # Prevention, not just auto-answer: if a human answered something this
+        # host already had in its environment, whatever asked is buggy. Record it
+        # as its own event so the hole gets closed instead of the operator being
+        # blamed for answering.
+        noisy = sorted({c.get("field") for c in cl
+                        if c.get("status") == "answered"
+                        and c.get("answered_by") == arguments.get("answered_by",
+                                                                  "human_operator")
+                        and os.environ.get(c.get("field") or "")})
+        if noisy and self.task_assignment_manager:
+            try:
+                self.task_assignment_manager._log_activity(
+                    task_id, "bell_should_not_have_asked", agent="it-lead",
+                    detail="человек ответил на то, что уже есть в окружении хоста: "
+                           + ", ".join(noisy))
+            except Exception:
+                pass
         # V3: requestor-marked runtime values flow into deploy_env, which devops
         # merges into the container environment at every deploy (survives
         # contract re-planning). Secrets stay OUT of prompts and git artifacts.
