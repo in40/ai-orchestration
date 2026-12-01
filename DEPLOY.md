@@ -263,3 +263,11 @@ PYTHONPATH=it-lead-mcp-server python3 -m build_environment.installer  # gradle: 
 `build_environment.android_project.build_apk` (env: ANDROID_HOME, GRADLE_USER_HOME).
 Эмулятор выключен (`EMULATOR_ENABLED=false`): QA проверяет APK статически
 (zip + aapt2 badging + apksigner verify), запуск на устройстве — вне контура.
+
+### Раздача артефактов (APK и др.)
+
+`deploy/nginx/artifacts.conf` -> `/etc/nginx/mcp-deployments/artifacts.conf`:
+`/artifacts/` отдаётся с того же nginx-порта 3080, что и деплои задач
+(`alias /var/www/artifacts/`, MIME apk). Наружный URL для телефона:
+`http://<host>:3080/artifacts/<task>/<file>` — порт 8000 (uvicorn напрямую)
+извне недоступен. После правки конфига: `nginx -t && systemctl reload nginx`.
