@@ -17,6 +17,17 @@ import traceback
 import requests  # Use sync HTTP client to match existing server handler pattern
 import re
 import threading  # Added for background polling
+import contextlib
+
+# How many tasks may run their heavy phase (build + gates) at once. One build
+# spawns an opencode serve/CLI pair and a QA smoke on a two-core host: with
+# several at once they starve each other and the slowest one gets blamed by the
+# stall watchdog. Queued tasks wait in 'queued', they are not lost.
+try:
+    PIPELINE_SLOTS = max(1, int(os.environ.get("MAX_CONCURRENT_TASKS", "2") or 2))
+except ValueError:
+    PIPELINE_SLOTS = 2
+_PIPELINE_SEM = threading.BoundedSemaphore(PIPELINE_SLOTS)
 from typing import Dict, List, Any, Optional
 from .task_routing_engine import TaskRoutingEngine, RoutingDecision
 from .llm_task_planner import LLMTaskPlanner
@@ -99,7 +110,7 @@ class TaskAssignmentManager:
                     "UPDATE task_registry SET status='needs_revision', "
                     "status_reason='pipeline thread lost on IT Lead restart; "
                     "request rework to resume' "
-                    "WHERE status IN ('in_progress','rework_in_progress') "
+                    "WHERE status IN ('in_progress','rework_in_progress','queued') "
                     "OR (status='review' AND COALESCE(metadata->>'selffix_area','')='') "
                     "RETURNING task_id")
                 orphans = [r[0] for r in cur.fetchall()]
@@ -2145,7 +2156,42 @@ class TaskAssignmentManager:
                                  "макет отклонён 2 раза — уточните требования к UI")
         return "STOP"
 
+    @contextlib.contextmanager
+    def _task_slot(self, task_id):
+        """One slot per concurrently running task (MAX_CONCURRENT_TASKS).
+
+        A task that cannot get a slot waits in status 'queued' - visible, with a
+        reason, and it starts by itself when a slot frees."""
+        if not _PIPELINE_SEM.acquire(blocking=False):
+            self._update_task_status(
+                task_id, "queued",
+                f"ждёт слот: одновременно выполняется не более {PIPELINE_SLOTS} "
+                f"(MAX_CONCURRENT_TASKS)")
+            self._log_activity(task_id, "queued_slot", agent="it-lead",
+                               detail=f"активных уже {PIPELINE_SLOTS} - жду освобождения")
+            _PIPELINE_SEM.acquire()
+            self._log_activity(task_id, "slot_granted", agent="it-lead",
+                               detail="слот освобождён — продолжаю")
+        try:
+            yield
+        finally:
+            _PIPELINE_SEM.release()
+
+    def _with_slot(self, task_id, fn):
+        with self._task_slot(task_id):
+            return fn()
+
     def _execute_multifile_plan(self, task_id: str, task_description: str, file_manifest: list,
+                                llm_plan: dict = None, metadata: dict = None,
+                                route: str = "gated", prebuilt_git_url: str = None,
+                                deploy_task_id: str = None):
+        with self._task_slot(task_id):
+            return self._execute_multifile_plan_body(
+                task_id, task_description, file_manifest, llm_plan=llm_plan,
+                metadata=metadata, route=route, prebuilt_git_url=prebuilt_git_url,
+                deploy_task_id=deploy_task_id)
+
+    def _execute_multifile_plan_body(self, task_id: str, task_description: str, file_manifest: list,
                                 llm_plan: dict = None, metadata: dict = None, route: str = "gated",
                                 prebuilt_git_url: str = None, deploy_task_id: str = None):
         """Fan-out: one coder generate_file call per manifest file, then QA gate on the tree.
@@ -5126,7 +5172,8 @@ Please generate the complete, corrected code with proper {metadata.get('language
                 self._update_task_status(task_id, "failed",
                                          f"restart error: {type(e).__name__}: {str(e)[:300]}")
 
-        threading.Thread(target=_run, daemon=True).start()
+        threading.Thread(target=lambda: self._with_slot(task_id, _run),
+                         daemon=True).start()
         return {"success": True, "task_id": task_id, "restarted_from": from_step,
                 "artifact": bool(git_url), "workspace": ws.exists()}
 

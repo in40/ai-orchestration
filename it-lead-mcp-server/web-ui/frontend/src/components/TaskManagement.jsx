@@ -389,7 +389,7 @@ const TaskManagement = () => {
 
   // ---- triage: the board had 70+ rows and no way to see what needs a human ----
   const ATTENTION = ['awaiting_input', 'needs_revision', 'blocked', 'failed'];
-  const ACTIVE = ['in_progress', 'rework_in_progress', 'review', 'submitted', 'pending'];
+  const ACTIVE = ['in_progress', 'rework_in_progress', 'review', 'submitted', 'pending', 'queued'];
   const needsAttention = (t) => ATTENTION.includes(t.status);
   const isActive = (t) => ACTIVE.includes(t.status);
   // A blocked task is not an alarm: it waits on another task and wakes up by
@@ -698,6 +698,7 @@ const TaskManagement = () => {
                             task.status === 'completed' || task.status === 'done' ? 'success' : 
                             task.status === 'in-progress' || task.status === 'in_progress' ? 'info' : 
                             task.status === 'awaiting_input' ? 'warning' : 
+                            task.status === 'queued' ? 'warning' :
                             task.status === 'pending' ? 'warning' : 'default'
                           } 
                         />
