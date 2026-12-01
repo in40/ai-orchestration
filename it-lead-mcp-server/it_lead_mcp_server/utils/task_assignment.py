@@ -15,6 +15,7 @@ import time
 import tempfile
 import traceback
 import requests  # Use sync HTTP client to match existing server handler pattern
+import re
 import threading  # Added for background polling
 from typing import Dict, List, Any, Optional
 from .task_routing_engine import TaskRoutingEngine, RoutingDecision
@@ -2591,9 +2592,23 @@ class TaskAssignmentManager:
                                        detail=f"push failed: "
                                               f"{_prod.redact(p.stderr)[:140]}")
                     return
+                pr_extra = ""
+                st = run("git", "diff", "--shortstat", "HEAD~1", "HEAD")
+                m = re.search(r"(\d+) insertions?.*?(\d+) deletions?",
+                              (st.stdout or ""))
+                if m and int(m.group(2)) > 500 and int(m.group(2)) > 2 * int(m.group(1)):
+                    # the signature of a stale base: the coder's copy of a file
+                    # predates current main, so "changing" it reverts real work
+                    pr_extra = ("\n\n⚠️ **Похоже на устаревшую базу**: удалено "
+                                f"{m.group(2)} строк против добавленных {m.group(1)}. "
+                                "Сравни содержимое с текущим main перед мержем.\n")
+                    self._log_activity(
+                        task_id, "pr_suspicious", agent="it-lead",
+                        detail=f"дифф удаляет {m.group(2)} строк, добавляет "
+                               f"{m.group(1)} - проверь актуальность базы")
                 pr = _prod.open_pr(self.task_storage.connection, int(pid), branch,
                                    f"{pname}: task {task_id}",
-                                   self._pr_body(task_id, pname))
+                                   self._pr_body(task_id, pname) + pr_extra)
                 if pr.get("success"):
                     self._log_activity(task_id, "pr_opened", agent="it-lead",
                                        detail=f"PR #{pr.get('number')} → "
