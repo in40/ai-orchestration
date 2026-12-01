@@ -239,7 +239,7 @@ class TaskAssignmentManager:
             try:
                 if not self.task_storage:
                     continue
-                cur = self.task_storage.connection.cursor()
+                cur = self.task_storage.new_connection().cursor()
                 cur.execute(
                     "SELECT task_id, metadata FROM task_registry "
                     "WHERE status='needs_revision' "
@@ -251,7 +251,7 @@ class TaskAssignmentManager:
                     "SELECT task_id, metadata FROM task_registry "
                     "WHERE status='blocked' ORDER BY updated_at LIMIT 50")
                 blocked = cur.fetchall()
-                self.task_storage.connection.commit()
+                cur.connection.commit()
                 cur.close()
                 for tid, raw in blocked:
                     try:
@@ -282,7 +282,7 @@ class TaskAssignmentManager:
                         # atomic claim: only proceed if THIS thread flips the
                         # row (status still needs_revision); a manual restart
                         # in the meantime makes the UPDATE match 0 rows
-                        claim = self.task_storage.connection.cursor()
+                        claim = cur.connection.cursor()
                         claim.execute(
                             "UPDATE task_registry SET metadata = "
                             "COALESCE(metadata::jsonb,'{}') || %s::jsonb "
@@ -291,7 +291,7 @@ class TaskAssignmentManager:
                                 **ar, "attempts_left": left - 1,
                                 "next_at": now + 3600}}), tid))
                         claimed = claim.rowcount
-                        self.task_storage.connection.commit()
+                        cur.connection.commit()
                         claim.close()
                         if not claimed:
                             continue
@@ -1206,13 +1206,16 @@ class TaskAssignmentManager:
         if not deps or not self.task_storage:
             return []
         try:
-            cur = self.task_storage.connection.cursor()
+            # own connection: this runs from the recovery thread too
+            conn = self.task_storage.new_connection()
+            cur = conn.cursor()
             cur.execute(
                 "SELECT task_id, status FROM task_registry WHERE task_id = ANY(%s)",
                 (deps,))
             found = dict(cur.fetchall())
-            self.task_storage.connection.commit()
+            conn.commit()
             cur.close()
+            conn.close()
         except Exception as e:
             print(f"⚠️ prereq lookup failed for {task_id}: {e}", flush=True)
             return []

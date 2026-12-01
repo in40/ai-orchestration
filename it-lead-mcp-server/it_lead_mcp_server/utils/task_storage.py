@@ -64,6 +64,18 @@ class TaskStorage:
                 return v
         return v
 
+    def new_connection(self):
+        """A separate connection for background threads.
+
+        psycopg2 connections are not thread-safe: the recovery loop sharing the
+        main one raised inside its own thread, so ticks were silently skipped and
+        blocked tasks were never woken."""
+        if not getattr(self, "psycopg2", None) or not getattr(self, "host", None):
+            return self.connection
+        return self.psycopg2.connect(host=self.host, port=self.port,
+                                     database=self.database, user=self.user,
+                                     password=self.password)
+
     def _connect_postgres(self):
         """Establish connection to PostgreSQL database"""
         try:
