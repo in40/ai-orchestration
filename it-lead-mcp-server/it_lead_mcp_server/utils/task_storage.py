@@ -33,6 +33,12 @@ class TaskStorage:
         self.database = database
         self.user = user
         self.password = password
+        import threading as _th
+        self._tl = _th.local()
+        self._main_conn = None
+        self._conn_args = {"host": self.host, "port": self.port,
+                           "database": self.database, "user": self.user,
+                           "password": self.password}
         self.connection = None
         self.backend = None
 
@@ -69,12 +75,45 @@ class TaskStorage:
 
         psycopg2 connections are not thread-safe: the recovery loop sharing the
         main one raised inside its own thread, so ticks were silently skipped and
-        blocked tasks were never woken."""
-        if not getattr(self, "psycopg2", None) or not getattr(self, "host", None):
-            return self.connection
-        return self.psycopg2.connect(host=self.host, port=self.port,
-                                     database=self.database, user=self.user,
-                                     password=self.password)
+        blocked tasks were never woken. Must really open a NEW connection:
+        callers close what they get, so falling back to the shared one would
+        leave the thread with a closed connection (seen: 'connection already
+        closed' right after prereq_satisfied)."""
+        try:
+            from . import db_compat
+            conn, _backend = db_compat.connect(**self._conn_args)
+            return conn
+        except Exception as e:
+            print(f"⚠️ new_connection failed: {e}", flush=True)
+            # never hand out the shared connection here: the caller will close it
+            return None
+
+    @property
+    def connection(self):
+        """A connection per thread.
+
+        psycopg2 connections are not thread-safe, and the pipeline runs a thread
+        per task plus a recovery sweeper, all sharing one object: the sweeper
+        woke a blocked task, called get_task() from its own thread and died in
+        a traceback the caller swallowed - so 'prereq_satisfied' appeared while
+        the task stayed blocked. SQLite has the same hazard, so db_compat gets
+        the same treatment."""
+        conn = getattr(self._tl, "conn", None)
+        if conn is None and getattr(self, "_conn_args", None):
+            try:
+                from . import db_compat
+                conn, _backend = db_compat.connect(**self._conn_args)
+                self._tl.conn = conn
+            except Exception as e:
+                print(f"⚠️ per-thread connection failed: {e}", flush=True)
+                return getattr(self, "_main_conn", None)
+        return conn if conn is not None else getattr(self, "_main_conn", None)
+
+    @connection.setter
+    def connection(self, value):
+        if getattr(self, "_main_conn", None) is None:
+            self._main_conn = value
+        self._tl.conn = value
 
     def _connect_postgres(self):
         """Establish connection to PostgreSQL database"""

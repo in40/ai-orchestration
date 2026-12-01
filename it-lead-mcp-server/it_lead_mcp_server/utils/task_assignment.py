@@ -110,8 +110,19 @@ class TaskAssignmentManager:
                     "UPDATE task_registry SET status='needs_revision', "
                     "status_reason='pipeline thread lost on IT Lead restart; "
                     "request rework to resume' "
-                    "WHERE status IN ('in_progress','rework_in_progress','queued') "
-                    "OR (status='review' AND COALESCE(metadata->>'selffix_area','')='') "
+                    "WHERE (status IN ('in_progress','rework_in_progress','queued') "
+                    "       OR (status='review' AND COALESCE(metadata->>'selffix_area','')='')) "
+                    # freshness guard: this sweep runs ~5 min after startup, and
+                    # the prereq-wake may have started a real pipeline in that
+                    # window (seen: a woken task was swept to needs_revision and
+                    # re-run from scratch, throwing away a live coder session).
+                    # A live thread appends activity events; updated_at only moves
+                    # on status changes, so measure the last event.
+                    "AND GREATEST(updated_at, COALESCE(("
+                    "  SELECT to_timestamp(max((a->>'ts')::double precision)) "
+                    "  FROM jsonb_array_elements(COALESCE(activity,'[]'::jsonb)) a"
+                    "  WHERE (a->>'ts') ~ '^[0-9]'), to_timestamp(0))) "
+                    "< now() - interval '15 minutes' "
                     "RETURNING task_id")
                 orphans = [r[0] for r in cur.fetchall()]
                 self.task_storage.connection.commit()
@@ -213,9 +224,14 @@ class TaskAssignmentManager:
                     continue
                 cur = self.task_storage.connection.cursor()
                 cur.execute(
-                    "SELECT task_id, EXTRACT(EPOCH FROM (now()-updated_at))::int "
-                    "FROM task_registry WHERE status IN ('in_progress','rework_in_progress') "
-                    "AND updated_at < now() - interval '20 minutes' LIMIT 20")
+                    "SELECT task_id, EXTRACT(EPOCH FROM (now()-last_beat))::int FROM ("
+                    "  SELECT task_id, GREATEST(updated_at, COALESCE(("
+                    "    SELECT to_timestamp(max((a->>'ts')::double precision)) "
+                    "    FROM jsonb_array_elements(COALESCE(activity,'[]'::jsonb)) a"
+                    "    WHERE (a->>'ts') ~ '^[0-9]'), to_timestamp(0))) AS last_beat, status"
+                    "  FROM task_registry) x "
+                    "WHERE status IN ('in_progress','rework_in_progress') "
+                    "AND last_beat < now() - interval '20 minutes' LIMIT 20")
                 rows = cur.fetchall()
                 self.task_storage.connection.commit()
                 cur.close()
@@ -236,10 +252,14 @@ class TaskAssignmentManager:
         import time as _t
         while True:
             _t.sleep(interval)
+            conn = None
             try:
                 if not self.task_storage:
                     continue
-                cur = self.task_storage.new_connection().cursor()
+                conn = self.task_storage.new_connection()
+                if conn is None:
+                    continue
+                cur = conn.cursor()
                 cur.execute(
                     "SELECT task_id, metadata FROM task_registry "
                     "WHERE status='needs_revision' "
@@ -253,6 +273,10 @@ class TaskAssignmentManager:
                 blocked = cur.fetchall()
                 cur.connection.commit()
                 cur.close()
+                # without this the loop is invisible: when it silently stopped
+                # waking tasks there was nothing to look at
+                print(f"♻️ recovery tick: blocked={len(blocked)} "
+                      f"auto_retry={len(rows)}", flush=True)
                 for tid, raw in blocked:
                     try:
                         bmd = raw if isinstance(raw, dict) else json.loads(raw or "{}")
@@ -307,7 +331,17 @@ class TaskAssignmentManager:
                     except Exception as e:
                         print(f"⚠️ auto-recovery tick for {tid}: {e}", flush=True)
             except Exception as e:
+                import traceback as _tb
                 print(f"⚠️ auto-recovery loop: {e}", flush=True)
+                _tb.print_exc()
+            finally:
+                # one connection per tick, closed at the end of it: leaking these
+                # would exhaust postgres max_connections within a day
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
 
     def _auto_retry_task(self, task_id):
         """Re-run the original pipeline for an auto-recoverable task: same
@@ -1182,18 +1216,29 @@ class TaskAssignmentManager:
 
     @staticmethod
     def _md_list(metadata, name, depth=0):
-        """First list-of-strings found under `name` at any nesting level."""
-        if not isinstance(metadata, dict) or depth > 5:
+        """First list-of-strings found under `name`, searched level by level.
+
+        Breadth-first on purpose: metadata nests a copy of the original
+        arguments (original_arguments.original_arguments.metadata...), and a
+        depth-first search can return the stale nested copy while the fresh,
+        shallow value sits right next to it - which made a re-pointed task keep
+        waiting on dependencies it no longer had."""
+        if not isinstance(metadata, dict):
             return []
-        v = metadata.get(name)
-        if isinstance(v, list):
-            return [str(x).strip() for x in v if str(x).strip()]
-        if isinstance(v, str) and v.strip():
-            return [s.strip() for s in v.replace(";", ",").split(",") if s.strip()]
-        for val in metadata.values():
-            got = TaskAssignmentManager._md_list(val, name, depth + 1)
-            if got:
-                return got
+        queue = [metadata]
+        seen = 0
+        while queue and seen < 200:
+            level, queue = queue, []
+            for node in level:
+                seen += 1
+                if not isinstance(node, dict):
+                    continue
+                v = node.get(name)
+                if isinstance(v, list) and v:
+                    return [str(x).strip() for x in v if str(x).strip()]
+                if isinstance(v, str) and v.strip():
+                    return [s.strip() for s in v.replace(";", ",").split(",") if s.strip()]
+                queue.extend(val for val in node.values() if isinstance(val, dict))
         return []
 
     def _prereq_pending(self, task_id, metadata):
@@ -1208,6 +1253,8 @@ class TaskAssignmentManager:
         try:
             # own connection: this runs from the recovery thread too
             conn = self.task_storage.new_connection()
+            if conn is None:
+                raise RuntimeError("new_connection returned None")
             cur = conn.cursor()
             cur.execute(
                 "SELECT task_id, status FROM task_registry WHERE task_id = ANY(%s)",
@@ -1218,7 +1265,9 @@ class TaskAssignmentManager:
             conn.close()
         except Exception as e:
             print(f"⚠️ prereq lookup failed for {task_id}: {e}", flush=True)
-            return []
+            # fail-closed: an unverified dependency list must keep the task
+            # waiting; returning [] here would wake it without checking
+            return deps
         pending = [d for d in deps if found.get(d) not in ("done", "cancelled")]
         # a dependency we cannot find blocks too (with a visible reason): a typo
         # must not silently unlock the gate
