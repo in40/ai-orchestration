@@ -357,6 +357,29 @@ const TaskManagement = () => {
   };
   const isArchived = (t) => (typeof t.archived === 'boolean' ? t.archived : archivedIds.has(tidOf(t)));
 
+  // ---- triage: the board had 70+ rows and no way to see what needs a human ----
+  const ATTENTION = ['awaiting_input', 'needs_revision', 'blocked', 'failed'];
+  const ACTIVE = ['in_progress', 'rework_in_progress', 'review', 'submitted', 'pending'];
+  const needsAttention = (t) => ATTENTION.includes(t.status);
+  const isActive = (t) => ACTIVE.includes(t.status);
+  // A blocked task is not an alarm: it waits on another task and wakes up by
+  // itself. Counting it into "требуют внимания" made a healthy chain look like
+  // four broken tasks.
+  const isAlarm = (t) => (t.status === 'blocked' ? false : needsAttention(t));
+  const [view, setView] = useState('attention');   // attention | active | all
+  const VIEW_LABELS = { attention: 'Требуют внимания', active: 'В работе', all: 'Все' };
+  const rank = (t) => (isAlarm(t) ? 0 : isActive(t) ? 1 : t.status === 'blocked' ? 2 : 3);
+  const inView = (t) => view === 'all'
+    ? true
+    : view === 'active'
+      ? (isActive(t) || t.status === 'blocked')
+      : isAlarm(t);
+  const counts = {
+    attention: tasks.filter(isAlarm).length,
+    active: tasks.filter(t => isActive(t) || t.status === 'blocked').length,
+    all: tasks.length,
+  };
+
   const doArchive = async (task) => {
     const tid = tidOf(task);
     const next = !isArchived(task);
@@ -553,6 +576,20 @@ const TaskManagement = () => {
       <Grid item xs={12}>
         <Card>
           <CardContent>
+            {/* One click to "what do I have to look at": attention first, active
+                next, everything only on demand */}
+            <Box sx={{ display: 'flex', gap: 1, mb: 1.5, flexWrap: 'wrap' }}>
+              {['attention', 'active', 'all'].map((v) => (
+                <Chip
+                  key={v}
+                  size="small"
+                  label={`${VIEW_LABELS[v]} (${counts[v]})`}
+                  color={view === v ? 'primary' : 'default'}
+                  variant={view === v ? 'filled' : 'outlined'}
+                  onClick={() => setView(v)}
+                />
+              ))}
+            </Box>
             <TableContainer component={Paper}>
               <Table sx={{ minWidth: 650 }} aria-label="tasks table">
                 <TableHead>
@@ -567,15 +604,32 @@ const TaskManagement = () => {
                   </TableRow>
                 </TableHead>
                 <TableBody>
-                  {tasks.filter(t => showArchived || !isArchived(t)).map((task) => (
+                  {tasks.filter(t => (showArchived || !isArchived(t)) && inView(t))
+                    .sort((a, b) => rank(a) - rank(b)
+                      || String(b.updated_at || '').localeCompare(String(a.updated_at || '')))
+                    .map((task) => (
                     <TableRow
                       key={task.id}
                       sx={{ '&:last-child td, &:last-child th': { border: 0 } }}
                     >
-                      <TableCell component="th" scope="row" sx={{ maxWidth: 200 }}>
+                      <TableCell component="th" scope="row" sx={{ maxWidth: 260 }}>
                         <Tooltip title={task.title} placement="top">
                           <Typography variant="body2" noWrap>{task.title}</Typography>
                         </Tooltip>
+                        {/* the reason is the triage signal: "what stopped it" */}
+                        {task.status_reason && (
+                          <Tooltip title={task.status_reason} placement="bottom-start">
+                            <Typography
+                              variant="caption"
+                              color={task.status === 'blocked' ? 'text.secondary' : 'error.main'}
+                              sx={{ display: 'block', maxWidth: 260 }}
+                              noWrap
+                            >
+                              {task.status === 'blocked' ? '⏳ ' : '⚠ '}
+                              {task.status_reason}
+                            </Typography>
+                          </Tooltip>
+                        )}
                       </TableCell>
                       <TableCell sx={{ maxWidth: 300 }}>
                         <Tooltip title="Click to view and copy the full description" placement="top">

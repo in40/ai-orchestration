@@ -21,6 +21,7 @@ from .task_routing_engine import TaskRoutingEngine, RoutingDecision
 from .llm_task_planner import LLMTaskPlanner
 from .mcp_registry_client import McpRegistryClient  # NEW: MCP protocol-based registry client
 from .env_helpers import results_repo_url
+from ..utils.titles import human_title
 
 _BASE_DIR = os.environ.get("BASE_DIR") or str(Path(__file__).resolve().parents[3])
 
@@ -2961,7 +2962,7 @@ class TaskAssignmentManager:
 
             self.task_storage.store_received_task(
                 task_id=task_id,
-                title=f"Task: {task_id}",
+                title=human_title(task_id, task_description),
                 description=task_description,
                 submitter="api_user",
                 submitter_type="api",

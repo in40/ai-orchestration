@@ -19,6 +19,7 @@ from .quality_gate_handlers import QualityGateHandlers
 from .human_interface_handlers import HumanInterfaceHandlers
 from .advanced_orchestration_handlers import AdvancedOrchestrationHandlers
 from .async_task_handlers import AsyncTaskHandlers
+from ..utils.titles import human_title
 
 
 class ExtendedItLeadServerHandlers:
@@ -1140,6 +1141,9 @@ class ExtendedItLeadServerHandlers:
                             "title": task["title"],
                             "description": task["description"],
                             "status": task["status"],
+                            # the board shows this under the title: without it a
+                            # needs_revision row is just a red chip and a shrug
+                            "status_reason": task.get("status_reason") or "",
                             "assigned_to": task["assigned_to"],
                             "priority": task["priority"],
                             "deadline": task["deadline"],
@@ -1495,7 +1499,7 @@ class ExtendedItLeadServerHandlers:
             try:
                 success = self.task_storage.store_received_task(
                     task_id=task_id,
-                    title=f"Task: {task_id}",
+                    title=human_title(task_id, task_description),
                     description=task_description,
                     submitter="api_user",
                     submitter_type="api",
@@ -1605,7 +1609,7 @@ class ExtendedItLeadServerHandlers:
             try:
                 success = self.task_storage.store_received_task(
                     task_id=task_id,
-                    title=f"Task: {task_id}",
+                    title=human_title(task_id, task_description),
                     description=task_description,
                     submitter="api_user",
                     submitter_type="api",

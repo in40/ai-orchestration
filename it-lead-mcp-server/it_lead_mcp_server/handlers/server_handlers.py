@@ -8,6 +8,7 @@ import os
 from typing import Dict, Any, List, Optional
 from ..utils.json_rpc import JsonRpcHandler, JsonRpcMessage
 import requests
+from ..utils.titles import human_title
 
 
 class ItLeadServerHandlers:
@@ -473,7 +474,7 @@ class ItLeadServerHandlers:
             if self.task_storage:
                 self.task_storage.store_received_task(
                     task_id=task_id,
-                    title=f"Task: {task_id}",
+                    title=human_title(task_id, task_description),
                     description=task_description,
                     assigned_to=assignee,
                     priority=priority,

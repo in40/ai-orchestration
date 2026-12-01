@@ -1274,6 +1274,9 @@ async def fetch_tasks_from_it_lead():
                                 "status": task.get("status", "pending"),
                                 "priority": task.get("priority", "medium"),
                                 "progress": task.get("progress_percentage", 0),
+                                # the board shows this under the title: it is the
+                                # triage signal ("what stopped it / what it waits on")
+                                "status_reason": task.get("status_reason") or "",
                                 "git_url": metadata.get("git_url"),
                                 "deployment_url": metadata.get("deployment_url"),
                                 "storage_type": metadata.get("storage_type"),
