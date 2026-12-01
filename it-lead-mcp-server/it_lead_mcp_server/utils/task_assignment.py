@@ -432,7 +432,11 @@ class TaskAssignmentManager:
                 s = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
                 s = str(s)
                 return s if len(s) <= 600 else s[:280] + " … " + s[-280:]
-            for k in ("exit", "errors", "stderr", "stdout", "output"):
+            # order = actionability: 'output' carries the pytest verdict,
+            # 'stdout' is often dominated by pip noise from the install stage -
+            # when both compete for the limit, the verdict must win (seen: a
+            # sandbox-test failure the coder could not see, so it could not fix)
+            for k in ("exit", "errors", "output", "stderr", "stdout"):
                 v = smoke.get(k)
                 if v:
                     bits.append(f"{k}: {_clip(v)}")
