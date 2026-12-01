@@ -633,6 +633,15 @@ When unsure, verdict=pass and put the doubt into issues.
                 contract = self._llm_json(
                     "You are a release engineer. Decide how to install, run and health-check this "
                     "generated artifact on Linux.\n"
+                    "HARD LIMITS (the smoke runs as an unprivileged user on the host that reviews "
+                    "the artifact; systemctl/service/apt/dpkg/mount/writes to /etc/nginx are "
+                    "rejected before they start): never put them in install/run, and never use a "
+                    "repo script that calls them (deploy/install.sh, start_*.sh). For a "
+                    "codebase/library artifact use kind=cli with install=\"\" (or pip install -r "
+                    "requirements.txt) and run=\"python -m pytest -q <existing tests dir>\". "
+                    "Never ask the requestor for values that can live in the host environment "
+                    "(LLM_*, *_URL, *_MODEL, USE_POSTGRES, POSTGRES_*, MCP_GIT_REPO_URL) - the "
+                    "pipeline injects those from .env itself.\n"
                     f"Files: {files}\nREADME excerpt:\n{readme}\nEntry candidates:\n{cands}\n"
                     + (f"Requestor-provided values (authoritative):\n{ra}\n" if ra else "")
                     + "\n"
