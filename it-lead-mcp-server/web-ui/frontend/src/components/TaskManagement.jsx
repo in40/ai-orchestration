@@ -109,6 +109,29 @@ class TableBoundary extends React.Component {
   }
 }
 
+class RowBoundary extends React.Component {
+  // If one row cannot render, the board must still tell us WHICH one.
+  constructor(props) {
+    super(props);
+    this.state = { err: null };
+  }
+  static getDerivedStateFromError(e) {
+    return { err: String((e && e.message) || e) };
+  }
+  render() {
+    if (this.state.err) {
+      return (
+        <TableRow>
+          <TableCell colSpan={7} sx={{ color: 'error.main' }}>
+            строка {String(this.props.task && (this.props.task.id || this.props.task.task_id))}: {this.state.err}
+          </TableCell>
+        </TableRow>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 const TaskManagement = () => {
   const [tasks, setTasks] = useState([]);
   const [showArchived, setShowArchived] = useState(false);
@@ -655,8 +678,8 @@ const TaskManagement = () => {
                     .sort((a, b) => rank(a) - rank(b)
                       || String(b.updated_at || '').localeCompare(String(a.updated_at || '')))
                     .map((task) => (
+                    <RowBoundary key={task.id} task={task}>
                     <TableRow
-                      key={task.id}
                       sx={{ '&:last-child td, &:last-child th': { border: 0 } }}
                     >
                       <TableCell component="th" scope="row" sx={{ maxWidth: 260 }}>
@@ -668,8 +691,11 @@ const TaskManagement = () => {
                           <Tooltip title={task.status_reason} placement="bottom-start">
                             <Typography
                               variant="caption"
-                              color={task.status === 'blocked' ? 'text.secondary' : 'error.main'}
-                              sx={{ display: 'block', maxWidth: 260 }}
+                              sx={{
+                                display: 'block', maxWidth: 260,
+                                color: task.status === 'blocked'
+                                  ? 'text.secondary' : 'error.main',
+                              }}
                               noWrap
                             >
                               {task.status === 'blocked' ? '⏳ ' : '⚠ '}
@@ -837,6 +863,7 @@ const TaskManagement = () => {
                       </IconButton>
                     </TableCell>
                     </TableRow>
+                    </RowBoundary>
                   ))}
                 </TableBody>
               </Table>
