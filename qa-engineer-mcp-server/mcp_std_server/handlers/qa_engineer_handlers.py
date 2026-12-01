@@ -563,7 +563,8 @@ When unsure, verdict=pass and put the doubt into issues.
                         '\nFOR A CODEBASE/LIBRARY/PLATFORM ARTIFACT (no single web entry '
                         'point): kind=cli, install="" or "pip install -r requirements.txt", '
                         'run="python -m pytest -q <the test dir that exists>". That is the '
-                        'correct smoke for a repo whose acceptance is its own test suite.')
+                        'correct smoke for a repo whose acceptance is its own test suite. '
+                        'A virtualenv is already created and writable: never use pip --user.')
                     instruction += (
                         '\nIf the artifact contains openspec/changes/*/specs or '
                         'openspec/specs directories, derive the healthcheck/smoke '
@@ -756,7 +757,15 @@ When unsure, verdict=pass and put the doubt into issues.
                                        f"isolated systemd-scope). Для артефакта-библиотеки/"
                                        f"платформы нужен контракт без системных команд — "
                                        f"например pytest"]}
-                p = run_artifact_command(contract["install"], cwd, env, result_dir, 300)
+                install_cmd = str(contract["install"])
+                if "--user" in install_cmd:
+                    # A planner told "you run as an unprivileged user" often
+                    # reaches for pip --user - but we already created a venv and
+                    # put it first on PATH, and --user inside a venv is an error.
+                    install_cmd = install_cmd.replace("--user", "").replace("  ", " ").strip()
+                    print("ℹ️ contract install: --user removed (venv is already "
+                          "writable)", flush=True)
+                p = run_artifact_command(install_cmd, cwd, env, result_dir, 300)
                 refused = sandbox_refusal(p.stderr, result_dir)
                 if refused:
                     # exit code 0 does not mean it worked: an installer whose
