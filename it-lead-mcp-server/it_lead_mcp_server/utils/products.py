@@ -70,7 +70,32 @@ def _sql(conn):
     cur.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS upstream_url text")
     cur.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS "
                 "upstream_readonly boolean NOT NULL DEFAULT false")
+    # Variant A: one repo is the source of truth for both the runtime and the
+    # coder. work_url = where branches/PRs go (usually the GitHub repo we run
+    # from); mirror_url stays as the legacy .187 copy.
+    cur.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS work_url text")
     conn.commit()
+
+
+def urls(conn, product_id):
+    """(name, base_url, work_url, upstream_readonly) for a product.
+
+    base_url = what a task builds ON TOP of. For our own products that is the
+    same repo we run from (no more stale .187 snapshot); for a read-only
+    upstream it is the upstream, while work goes to our fork.
+    """
+    with conn.cursor() as cur:
+        cur.execute("SELECT name, mirror_url, github_url, work_url, upstream_url, "
+                    "upstream_readonly FROM products WHERE id=%s", (int(product_id),))
+        row = cur.fetchone()
+    conn.commit()
+    if not row:
+        return None
+    name, mirror, github, work, upstream, ro = row
+    work = (work or github or mirror or "").strip()
+    base = (upstream or "").strip() if ro else work
+    return {"name": name, "base_url": base or work, "work_url": work,
+            "upstream_readonly": bool(ro)}
 
 
 def _run(args, timeout=180, cwd=None):
@@ -206,6 +231,57 @@ def _github_create_repo(pat, repo, private, description):
         except Exception:
             payload = {}
         return e.code, payload
+
+
+def _owner_repo(url):
+    """owner/repo from any GitHub url form (https, ssh, with .git)."""
+    m = re.search(r"github\.com[:/]([^/]+)/([^/.#?]+)", url or "")
+    return (m.group(1), re.sub(r"\.git$", "", m.group(2))) if m else (None, None)
+
+
+def auth_push_url(url):
+    """https url with the PAT embedded, for git push to our own GitHub repo."""
+    owner, repo = _owner_repo(url)
+    pat = get_pat()
+    if not (owner and pat):
+        return None
+    return f"https://x-access-token:{pat}@github.com/{owner}/{repo}.git"
+
+
+def open_pr(conn, product_id, branch, title, body="", base=None):
+    """Open a pull request in the product's work repo. Never merges anything:
+    merging stays a human action, which is the whole point of variant A."""
+    u = urls(conn, product_id)
+    if not u:
+        return {"success": False, "error": f"product {product_id} not found"}
+    owner, repo = _owner_repo(u["work_url"])
+    pat = get_pat()
+    if not (owner and repo and pat):
+        return {"success": False,
+                "error": f"не могу открыть PR: work_url={redact(u['work_url'])} "
+                         "(нужен github-репозиторий у продукта) и GITHUB_PAT в .env"}
+    payload = json.dumps({"title": title[:240], "head": branch,
+                          "base": base or "main", "body": body[:60000]}).encode()
+    req = urllib.request.Request(
+        f"{GITHUB_API}/repos/{owner}/{repo}/pulls", data=payload, method="POST",
+        headers={"Authorization": f"Bearer {pat}",
+                 "Accept": "application/vnd.github+json",
+                 "Content-Type": "application/json",
+                 "User-Agent": "it-lead-products"})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            out = json.loads(resp.read().decode() or "{}")
+        return {"success": True, "pr_url": out.get("html_url"),
+                "number": out.get("number"), "repo": f"{owner}/{repo}"}
+    except urllib.error.HTTPError as e:
+        try:
+            detail = json.loads(e.read().decode() or "{}")
+        except Exception:
+            detail = {}
+        return {"success": False, "status": e.code,
+                "error": redact(str(detail.get("message") or detail))[:300]}
+    except Exception as e:
+        return {"success": False, "error": redact(str(e))[:300]}
 
 
 def publish_product(conn, product_id, github_repo, private=True, confirm="",

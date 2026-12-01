@@ -1735,22 +1735,30 @@ class TaskAssignmentManager:
         parts += ["\n".join(b).rstrip() for _, b in blocks]
         return "\n\n".join(p for p in parts if p) + "\n"
 
-    def _archive_spec_change(self, task_id, metadata):
+    def _archive_spec_change(self, task_id, metadata, work=None, push=True):
         """On done: merge the approved change's delta into openspec/specs/
         and move the change folder to openspec/archive/<date>-<slug>/ so the
-        living specs stay the current truth for the next task."""
+        living specs stay the current truth for the next task.
+
+        work=/push=False: operate inside an existing clone and leave the files
+        uncommitted, so the caller can fold the archive into its own branch."""
         try:
             import subprocess as _sp, tempfile as _tf, shutil as _sh, time as _t
             mirror = self._product_mirror(metadata)
-            if not mirror:
+            if not mirror and not work:
                 return
             slug = self._spec_slug(task_id)
-            work = _tf.mkdtemp(prefix="spec-arch-")
-            try:
+            own_work = work
+            if not own_work:
+                own_work = _tf.mkdtemp(prefix="spec-arch-")
+                work = own_work
                 cl = _sp.run(["git", "clone", "-q", mirror, work],
                              capture_output=True, text=True, timeout=180)
                 if cl.returncode != 0:
                     return
+            else:
+                work = own_work
+            try:
                 cdir = os.path.join(work, "openspec", "changes", slug)
                 if not os.path.isdir(cdir):
                     self._log_activity(task_id, "spec_archived", agent="it-lead",
@@ -1786,6 +1794,14 @@ class TaskAssignmentManager:
                 _sh.move(cdir, arch)
                 run = lambda *a: _sp.run(list(a), cwd=work, capture_output=True,
                                          text=True, timeout=120)
+                if not push:
+                    # the caller commits this onto its PR branch, so specs and
+                    # code land together (or not at all)
+                    self._log_activity(task_id, "spec_archived", agent="it-lead",
+                                       detail=f"{merged} requirements -> living specs "
+                                              f"[{', '.join(sorted(set(caps)))}] "
+                                              "(в ветке PR)")
+                    return
                 run("git", "add", "-A")
                 cm = run("git", "-c", "user.name=it-lead", "-c",
                          "user.email=it-lead@local", "commit", "-m",
@@ -1802,7 +1818,8 @@ class TaskAssignmentManager:
                                            f"change -> archive/")
                                    if p.returncode == 0 else f"failed: {p.stderr[:120]}")
             finally:
-                _sh.rmtree(work, ignore_errors=True)
+                if own_work is None:
+                    _sh.rmtree(work, ignore_errors=True)
         except Exception as e:
             print(f"⚠️ spec archive failed (non-fatal): {e}", flush=True)
             try:
@@ -1811,16 +1828,57 @@ class TaskAssignmentManager:
             except Exception:
                 pass
 
+    def _pr_body(self, task_id, pname):
+        """PR description: what the task asked for and how it was verified."""
+        parts = [f"Задача `{task_id}` для продукта **{pname}**, собранная "
+                 f"конвейером ai-orchestration.", "",
+                 "Мержится человеком: гейты (QA-смоук/тесты, security по диффу) "
+                 "пройдены, но решение о попадании в main остаётся за ревьюером."]
+        try:
+            _, md = self._md_of(task_id)
+            desc = ""
+            if self.task_storage:
+                with self.task_storage.connection.cursor() as cur:
+                    cur.execute("SELECT description FROM task_registry WHERE task_id=%s",
+                                (task_id,))
+                    r = cur.fetchone()
+                    self.task_storage.connection.commit()
+                desc = (r[0] if r else "") or ""
+            if desc:
+                parts += ["", "## Задача", "", desc[:4000]]
+            spec = (md or {}).get("spec_context") or ""
+            if spec:
+                parts += ["", "## Спека (утверждена заказчиком)", "", spec[:4000]]
+            acts = []
+            if self.task_storage:
+                with self.task_storage.connection.cursor() as cur:
+                    cur.execute("SELECT activity FROM task_registry WHERE task_id=%s",
+                                (task_id,))
+                    r = cur.fetchone()
+                    self.task_storage.connection.commit()
+                acts = (r[0] if r else []) or []
+            gates = [a for a in acts if isinstance(a, dict)
+                     and a.get("event") in ("qa_gate", "security_gate", "visual_gate",
+                                            "spec_approved", "prereq_satisfied")]
+            if gates:
+                parts += ["", "## Гейты", ""] + [
+                    f"- `{g.get('event')}`: {str(g.get('detail'))[:160]}"
+                    for g in gates[-8:]]
+        except Exception:
+            pass
+        return "\n".join(parts)
+
     def _product_mirror(self, metadata):
+        """Base repo a product's tasks build on: variant A makes that the work
+        repo (the one we deploy from); for a read-only upstream product it is
+        the upstream, while pushes go to our fork."""
         try:
             pid = self._pid_from(metadata or {})
             if not pid:
                 return None
-            with self.task_storage.connection.cursor() as cur:
-                cur.execute("SELECT mirror_url FROM products WHERE id=%s", (int(pid),))
-                row = cur.fetchone()
-            self.task_storage.connection.commit()
-            return row[0] if row and row[0] else None
+            from . import products as _prod
+            u = _prod.urls(self.task_storage.connection, pid)
+            return (u or {}).get("base_url") or None
         except Exception:
             return None
 
@@ -2411,21 +2469,23 @@ class TaskAssignmentManager:
         return None
 
     def _sync_product_mirror(self, task_id, metadata):
-        """After gates: copy the accepted results/<task> tree into the product
-        mirror so the product accumulates the outcome of its tasks."""
+        """After gates: an accepted task becomes a PULL REQUEST to the product's
+        work repo - never a silent push to main.
+
+        Variant A: the work repo is the same repository the runtime is deployed
+        from, so the coder's diff is always against live code, and a human
+        decides when it lands. The PR carries the artifact tree and the openspec
+        archive, so specs and code merge together."""
         try:
             md = metadata or {}
             pid = self._pid_from(md)
             if not pid:
                 return
-            with self.task_storage.connection.cursor() as c:
-                c.execute("SELECT name, mirror_url FROM products WHERE id=%s",
-                          (int(pid),))
-                row = c.fetchone()
-            self.task_storage.connection.commit()
-            if not row:
+            from . import products as _prod
+            u = _prod.urls(self.task_storage.connection, pid)
+            if not u or not u["work_url"]:
                 return
-            pname, mirror = row
+            pname, mirror, work_repo = u["name"], u["base_url"], u["work_url"]
             import shutil as _sh
             import subprocess as _sp
             import tempfile as _tf
@@ -2452,7 +2512,9 @@ class TaskAssignmentManager:
             tmp = _tf.mkdtemp(prefix="prod-sync-")
             try:
                 work = os.path.join(tmp, "w")
-                cl = _sp.run(["git", "clone", "--", mirror, work],
+                # clone with credentials when the base is our GitHub repo
+                clone_src = _prod.auth_push_url(mirror) or mirror
+                cl = _sp.run(["git", "clone", "--", clone_src, work],
                              capture_output=True, text=True, timeout=300)
                 if cl.returncode != 0:
                     self._log_activity(task_id, "product_sync", agent="it-lead",
@@ -2473,22 +2535,45 @@ class TaskAssignmentManager:
                     _sh.copytree(s, d) if os.path.isdir(s) else _sh.copy(s, d)
                 run = lambda *a: _sp.run(list(a), cwd=work, capture_output=True,
                                          text=True, timeout=300)
+                # fold the spec delta into the SAME branch: living specs and code
+                # merge together, or not at all
+                try:
+                    self._archive_spec_change(task_id, md, work=work, push=False)
+                except Exception as e:
+                    print(f"⚠️ spec archive into PR failed: {e}", flush=True)
+                branch = f"task/{task_id}"
+                run("git", "checkout", "-q", "-B", branch)
                 run("git", "add", "-A")
                 cm = run("git", "-c", "user.name=it-lead", "-c",
                          "user.email=it-lead@local", "commit", "-m",
-                         f"product update from task {task_id}")
+                         f"{pname}: task {task_id}")
                 if "nothing to commit" in (cm.stdout + cm.stderr):
                     self._log_activity(task_id, "product_sync", agent="it-lead",
                                        detail="no changes")
                     return
-                p = run("git", "push", "origin", "HEAD:main")
-                self._log_activity(task_id, "product_sync", agent="it-lead",
-                                   detail=("ok -> " + pname) if p.returncode == 0
-                                   else f"failed: {p.stderr[:120]}")
-                if p.returncode == 0:
-                    # P3: the task is accepted -> fold its spec delta into the
-                    # living specs and archive the change folder.
-                    self._archive_spec_change(task_id, md)
+                push_url = _prod.auth_push_url(work_repo) or work_repo
+                p = run("git", "push", "--force", push_url,
+                        f"HEAD:refs/heads/{branch}")
+                if p.returncode != 0:
+                    self._log_activity(task_id, "product_sync", agent="it-lead",
+                                       detail=f"push failed: "
+                                              f"{_prod.redact(p.stderr)[:140]}")
+                    return
+                pr = _prod.open_pr(self.task_storage.connection, int(pid), branch,
+                                   f"{pname}: task {task_id}",
+                                   self._pr_body(task_id, pname))
+                if pr.get("success"):
+                    self._log_activity(task_id, "pr_opened", agent="it-lead",
+                                       detail=f"PR #{pr.get('number')} → "
+                                              f"{pr.get('repo')}: {pr.get('pr_url')}")
+                    self._merge_metadata(task_id, {"pr_url": pr.get("pr_url"),
+                                                   "pr_number": pr.get("number")})
+                else:
+                    # the branch exists; say so loudly instead of pretending
+                    self._log_activity(
+                        task_id, "product_sync", agent="it-lead",
+                        detail=f"ветка {branch} в {pname} есть, но PR не открыт: "
+                               f"{str(pr.get('error'))[:140]}")
             finally:
                 _sh.rmtree(tmp, ignore_errors=True)
         except Exception as e:
