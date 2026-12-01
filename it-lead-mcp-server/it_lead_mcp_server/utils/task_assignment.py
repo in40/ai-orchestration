@@ -165,8 +165,9 @@ class TaskAssignmentManager:
                             if row and row[0]:
                                 desc, prio = row[0], (row[1] or "medium")
                                 raw = row[2] if isinstance(row[2], dict) else {}
-                                orig = ((raw.get("original_arguments") or {})
-                                        .get("metadata") or {})
+                                _oa = (raw.get("original_arguments") or {})
+                                orig = ((_oa.get("original_arguments") or {}).get("metadata")
+                                        or _oa.get("metadata") or {})
                                 meta = {k: orig[k] for k in
                                         ("deploy_after_implementation", "requires_client",
                                          "spec_first", "product_id", "visual_assets",
@@ -351,8 +352,14 @@ class TaskAssignmentManager:
         self._reclaim_slot(task_id)
         try:
             task, md = self._md_of(task_id)
-            orig = ((md.get("original_arguments") or {}).get("metadata")
-                    or md.get("metadata") or {})
+            # the assign_task handler stores arguments one level deeper than
+            # plain create_task does: original_arguments.original_arguments.metadata.
+            # Reading only one level yields {} and the retry silently loses
+            # product_id/spec_first/artifact_kind (seen: a retried task resolved
+            # kind from keywords because its explicit flag never arrived).
+            _oa = (md.get("original_arguments") or {})
+            orig = ((_oa.get("original_arguments") or {}).get("metadata")
+                    or _oa.get("metadata") or md.get("metadata") or {})
             meta = {k: orig[k] for k in
                     ("deploy_after_implementation", "requires_client",
                      "spec_first", "product_id", "visual_assets",
