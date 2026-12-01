@@ -5353,6 +5353,53 @@ Please generate the complete, corrected code with proper {metadata.get('language
             try:
                 if from_step == "build":
                     if ws.exists():
+                        # a resumed workspace carries the tree cloned when the
+                        # build FIRST started; if the product moved meanwhile,
+                        # the PR will be stale (seen: PR #24 deleted 43 pinned
+                        # deps because its base predated a same-day merge).
+                        # Compare the recorded seed commit with the remote tip
+                        # and re-seed from the current main instead of resuming.
+                        try:
+                            _repo, _sha = (ws / ".build-base").read_text().split()[:2]
+                        except Exception:
+                            _repo = _sha = ""
+                        if _repo and _sha:
+                            try:
+                                import subprocess as _bsp
+                                ls = _bsp.run(["git", "ls-remote", _repo, "HEAD"],
+                                              capture_output=True, text=True,
+                                              timeout=60)
+                                cur = (ls.stdout or "").split()
+                                cur_sha = cur[0] if ls.returncode == 0 and cur else ""
+                            except Exception:
+                                cur_sha = ""
+                            if cur_sha and cur_sha != _sha:
+                                self._log_activity(
+                                    task_id, "build_stale_base", agent="it-lead",
+                                    detail=f"воркспейс посеян с {_sha[:8]}, в продукте "
+                                           f"уже {cur_sha[:8]} — пересев из актуального "
+                                           "main вместо resume (иначе PR понесёт "
+                                           "устаревшие версии файлов)")
+                                ep2 = self.routing_engine.get_agent_endpoint(
+                                    "implementation-engineer").replace("0.0.0.0", "127.0.0.1")
+                                git2, why2, err2 = self._build_via_opencode(
+                                    task_id,
+                                    "RETRY after a failed run on a STALE base: the "
+                                    "workspace was re-seeded from the current product "
+                                    "main." + (f" Previous failure: {brief}." if brief else "")
+                                    + " Finish the original request against this tree.",
+                                    [], ep2, metadata, base_tree=_repo)
+                                if git2:
+                                    self._merge_metadata(task_id, {"git_url": git2})
+                                    self._execute_multifile_plan(
+                                        task_id, desc, [], metadata=metadata,
+                                        prebuilt_git_url=git2)
+                                    return
+                                self._update_task_status(
+                                    task_id, "failed",
+                                    f"restart(build/reseed) failed: "
+                                    f"{str(err2 or why2)[:300]}")
+                                return
                         # live workspace: resume the SAME opencode session
                         try:
                             ep = self.routing_engine.get_agent_endpoint(
