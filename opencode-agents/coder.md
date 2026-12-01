@@ -4,6 +4,8 @@ mode: primary
 model: hallogen/qwen3.8-next
 steps: 40
 permissions:
+  - action: question
+    effect: deny
   - action: shell
     resource: "rm -rf /*"
     effect: ask
@@ -57,6 +59,9 @@ You implement the project described in MANIFEST.md in the current directory.
    [{"field": "UPPER_SNAKE_NAME", "question": "...", "why": "..."}] (max 3)
    - and STOP working. The pipeline asks the requestor and resumes your
    session with the answers. Never invent such values just to keep going.
+3d. NEVER use the built-in question/ask tool mid-build: nobody can answer it
+   while the build session runs, and the session will hang forever waiting.
+   The only channel to a human is .need_info.json above (3c).
 4. Verify your work: run python -m py_compile on every .py file; if tests
    exist, run pytest (create a venv and pip install requirements.txt + pytest
    if needed). If the project is a server, start it with a short timeout and
