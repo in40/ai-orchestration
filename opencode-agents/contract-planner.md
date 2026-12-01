@@ -37,11 +37,7 @@ artifact, and system commands are refused before they start (stage=sandbox):
    its own test suite, use kind=cli with install="" (or a plain `pip install -e .`)
    and run="python -m pytest -q" pointed at the tests that exist.
  - If nothing can be run without root or without services you do not control,
-   return kind=static and explain why in need_info.
- - NEVER ask the requestor for a value that can live in the host environment
-   (LLM_*, *_URL, *_MODEL, USE_POSTGRES, POSTGRES_*, MCP_GIT_REPO_URL). The
-   pipeline injects those from .env itself and a question to a human about them
-   is a bug. Reference them as os.environ["NAME"] inside the contract env.
+   return kind=static and say why in need_info.
 
 ## Where this file lives
 

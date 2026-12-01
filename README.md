@@ -120,6 +120,18 @@ curl -s -X POST localhost:3061/mcp -H 'Content-Type: application/json' \
 Дашборд: `http://DEPLOYMENT_HOST:5173` → создать задачу «python script,
 prints date» → дождаться `done`.
 
+### Проверка задачи «гейты приёмки done» (эта поставка)
+
+```bash
+python -m pytest it-lead-mcp-server/tests -q   # 35 тестов, incl. гейт-кейсы
+python result.py                               # self-check гейта: 4 сценария
+```
+
+Файл `result.py` — самодостаточная (stdlib-only, import-safe) копия логики
+гейта из `it-lead-mcp-server/it_lead_mcp_server/utils/task_assignment.py`
+(`_done_gate`); переключатели `.env`: `ACCEPTANCE_REQUIRE_ARTIFACT`,
+`ACCEPTANCE_REQUIRE_PRODUCT_DIFF` (по умолчанию включены).
+
 ## Далее
 
 - [DEPLOY.md](DEPLOY.md) — требования к хосту, конфигурация `.env`, SQLite
@@ -129,3 +141,10 @@ prints date» → дождаться `done`.
   ставятся `deploy/install.sh`); `deploy/provision.sh` — bootstrap хоста;
   `*-mcp-server/` — агенты; `it-lead-mcp-server/web-ui/` — дашборд;
   `scripts/promote_service.py` — превращение deliverable в ставящийся сервис.
+
+## Visual assets
+
+Сгенерированных изображений нет: задача (гейты приёмки задач в
+`it-lead-mcp-server/it_lead_mcp_server/utils/task_assignment.py`) — чистый
+backend, UI не затрагивается — существующая графика дашборда (CSS/SVG)
+достаточна.
