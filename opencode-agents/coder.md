@@ -5,6 +5,7 @@ model: hallogen/qwen3.8-next
 steps: 40
 permissions:
   - action: question
+    resource: "*"
     effect: deny
   - action: shell
     resource: "rm -rf /*"
