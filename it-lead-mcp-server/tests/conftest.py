@@ -1,58 +1,56 @@
-"""sys.path setup for platform tests: the service directories contain hyphens
-and are not installed packages, so tests import them by path.
+"""Shared fixtures: recipe file, toolchain dir, valid/broken APK fixtures."""
 
-Also makes the suite importable in a bare environment: the QA smoke runs it in
-a throwaway venv that has pytest and nothing else, while `it_lead_mcp_server`
-imports `requests` at module level (used only inside functions). A real
-`requests` always wins; the stub exists so the pure-logic gate tests can be
-collected and run without third-party packages, and never performs network I/O.
-"""
+from __future__ import annotations
+
 import json
-import subprocess
 import sys
-import types
+import tempfile
+import zipfile
 from pathlib import Path
 
-_ROOT = Path(__file__).resolve().parents[2]
-for _p in (_ROOT / "it-lead-mcp-server", _ROOT / "qa-engineer-mcp-server"):
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent  # it-lead-mcp-server/
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+# also importable in a combined run: qa-engineer package + sibling service dir
+_ROOT2 = ROOT.parent
+for _p in (_ROOT2 / "qa-engineer-mcp-server",):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-# build_environment package lives inside it-lead-mcp-server (toolchain bootstrap)
-_LEAD = _ROOT / "it-lead-mcp-server"
-if str(_LEAD) not in sys.path:
-    sys.path.insert(0, str(_LEAD))
-
-import pytest  # noqa: E402
-from build_environment.recipe import BuildEnvironmentRecipe  # noqa: E402
-
-ROOT = _LEAD  # the toolchain fixtures below refer to the service root as ROOT
-
 
 def _stub_requests_if_absent():
-    """Inert stand-in for `requests` when the package is not installed."""
+    """The QA smoke runs this suite in a throwaway venv that has pytest and
+    nothing else, while it_lead_mcp_server imports `requests` at module level
+    (used only inside functions). A real `requests` always wins; the stub
+    exists so pure-logic gate tests can be collected without third-party
+    packages, and it never performs network I/O."""
     try:
         import requests  # noqa: F401
         return
     except ImportError:
         pass
+    import types
 
-    class RequestException(Exception):
-        """Stand-in for requests.exceptions.RequestException."""
+    stub = types.ModuleType("requests")
 
-    class Response:
-        status_code = 0
-        text = ""
-        content = b""
-        headers = {}
-
+    class _Resp:
         def json(self, *args, **kwargs):
-            raise ValueError("requests stub: no response")
+            return {}
+
+        @property
+        def text(self):
+            return ""
+
+        status_code = 200
+        content = b""
 
     def _no_network(*args, **kwargs):
-        raise RequestException("requests stub: network disabled in the test sandbox")
+        raise RuntimeError("requests stub: network access is not available in tests")
 
-    class Session:
+    class _Session:
         def __init__(self, *args, **kwargs):
             pass
 
@@ -62,85 +60,77 @@ def _stub_requests_if_absent():
         def __exit__(self, *exc):
             return False
 
-        request = post = get = put = delete = head = options = patch = _no_network
+        def __getattr__(self, name):
+            return _no_network
 
-    req = types.ModuleType("requests")
-    req.__all__ = ["RequestException", "Response", "Session", "exceptions"]
-    req.RequestException = RequestException
-    req.Response = Response
-    req.Session = Session
-    req.request = req.post = req.get = req.put = req.delete = _no_network
-    exceptions = types.ModuleType("requests.exceptions")
-    exceptions.RequestException = RequestException
-    exceptions.ConnectionError = type("ConnectionError", (RequestException,), {})
-    exceptions.Timeout = type("Timeout", (RequestException,), {})
-    exceptions.HTTPError = type("HTTPError", (RequestException,), {})
-    req.exceptions = exceptions
-    sys.modules["requests"] = req
-    sys.modules["requests.exceptions"] = exceptions
+    stub.Session = _Session
+    stub.Response = _Resp
+    for _m in ("get", "post", "put", "delete", "patch", "head", "options", "request"):
+        setattr(stub, _m, _no_network)
+    sys.modules["requests"] = stub
 
 
 _stub_requests_if_absent()
-@pytest.fixture
-def toolchain_dir(tmp_path, monkeypatch):
-    """Persistent (non-/tmp-semantics) toolchain root via BUILD_TOOLCHAIN_DIR env."""
-    directory = tmp_path / "toolchain"
-    monkeypatch.setenv("BUILD_TOOLCHAIN_DIR", str(directory))
-    monkeypatch.delenv("ANDROID_PLATFORM", raising=False)
-    monkeypatch.delenv("ANDROID_BUILD_TOOLS", raising=False)
-    monkeypatch.delenv("ANDROID_PLATFORM_TOOLS", raising=False)
-    return directory
+
+GRADLE_VERSION = "8.7"
+GRADLE_SHA256 = "544c35d6bd849ae8a5ed0bcea39ba677dc40f49df7d1835561582da2009b961d"
 
 
-@pytest.fixture
-def recipe_path(tmp_path):
-    """A valid recipe JSON file on disk."""
-    path = tmp_path / "build-environment.json"
-    path.write_text(
-        json.dumps(
-            {
-                "name": "android-hello-world",
-                "components": ["android-sdk", "platform-34", "build-tools", "platform-tools"],
-                "toolchain_dir": "/var/lib/mcp-buildtoolchain",
-                "licenses_accepted": True,
-                "emulator_enabled": False,
-            },
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
+def write_recipe(path: Path, *, gradle_sha256: str = GRADLE_SHA256, include_sha: bool = True) -> Path:
+    recipe = {
+        "toolchain_dir": "${MCP_TOOLCHAIN_DIR}",
+        "components": {
+            "android-sdk": {"version": "34"},
+            "gradle": {"version": GRADLE_VERSION, "path": "gradle/${version}"},
+        },
+    }
+    if include_sha:
+        recipe["components"]["gradle"]["sha256"] = gradle_sha256
+    path.write_text(json.dumps(recipe, indent=2), encoding="utf-8")
     return path
 
 
 @pytest.fixture
-def recipe(recipe_path, toolchain_dir):
-    """Parsed BuildEnvironmentRecipe; toolchain_dir keeps it hermetic."""
-    from build_environment.recipe import load_recipe
-
-    return load_recipe(recipe_path)
-
-
-@pytest.fixture
-def hello_project():
-    """Path to the minimal android hello-world fixture project."""
-    return ROOT / "fixtures" / "android_hello_world"
+def toolchain_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    d = tmp_path / "toolchain"
+    d.mkdir()
+    monkeypatch.setenv("MCP_TOOLCHAIN_DIR", str(d))
+    monkeypatch.delenv("ANDROID_HOME", raising=False)
+    monkeypatch.delenv("GRADLE_USER_HOME", raising=False)
+    return d
 
 
 @pytest.fixture
-def output_dir(tmp_path):
-    directory = tmp_path / "out"
-    directory.mkdir()
-    return directory
+def recipe_path(tmp_path: Path, toolchain_dir: Path) -> Path:
+    return write_recipe(tmp_path / "build-environment.json")
 
 
 @pytest.fixture
-def mock_subprocess(monkeypatch):
-    """Replace subprocess.run with a recorder: no network, no real sdkmanager."""
-    calls = []
+def valid_apk(tmp_path: Path) -> Path:
+    """Synthetic APK fixture: a well-formed zip with typical entries."""
+    apk = tmp_path / "valid.apk"
+    with zipfile.ZipFile(apk, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("AndroidManifest.xml", "<manifest package='com.example.hello'/>")
+        zf.writestr("classes.dex", "dex\n035\x00fake")
+        zf.writestr("resources.arsc", "fake-arsc")
+    return apk
 
-    def fake_run(args, **kwargs):
-        calls.append(list(args))
-        return subprocess.CompletedProcess(args, 0, "", "")
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    return calls
+@pytest.fixture
+def broken_apk(tmp_path: Path) -> Path:
+    """Not a zip at all — validation must fail on integrity."""
+    apk = tmp_path / "broken.apk"
+    apk.write_bytes(b"PK\x03\x04 this is not a real archive")
+    return apk
+
+
+@pytest.fixture
+def fake_gradle_zip_bytes() -> bytes:
+    """Bytes of a zip shaped like a gradle -bin.zip distribution."""
+    import io
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(f"gradle-{GRADLE_VERSION}/bin/gradle", "#!/bin/sh\necho 'Gradle 8.7'\n")
+        zf.writestr(f"gradle-{GRADLE_VERSION}/lib/gradle-launcher.jar", "fake-jar")
+    return buf.getvalue()

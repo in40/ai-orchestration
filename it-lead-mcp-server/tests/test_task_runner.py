@@ -1,70 +1,117 @@
-"""End-to-end and negative-case tests for run_build_task."""
+"""Tests for build_environment.task_runner — mocked gradle, no network."""
 
-import json
+from __future__ import annotations
+
+import subprocess
+import zipfile
 from pathlib import Path
 
 import pytest
 
-from build_environment import EMULATOR_DISABLED_REASON
-from build_environment.artifact import sha256_file, validate_binary_artifact
-from build_environment.recipe import BuildEnvironmentRecipe, load_recipe
-from build_environment.task_runner import ActivityLog, TaskResult, run_build_task
+from build_environment import android_project, artifact
+from build_environment.task_runner import TaskRunnerError, run_android_build_task
+
+from .conftest import GRADLE_VERSION
+
+BADGING_OK = "package: name='com.example.hello' versionCode='1' versionName='1.0'\n"
 
 
-def test_end_to_end_build_produces_signed_apk(recipe, hello_project, output_dir, mock_subprocess):
-    result = run_build_task(recipe=recipe, project_dir=hello_project, output_dir=output_dir)
-    assert result.status == "success"
-    assert result.artifact_url.startswith("file://")
-    apk_path = Path(result.artifact_url.removeprefix("file://"))
-    assert apk_path.is_file()
-    # sha256 in the result matches the digest computed on the server side.
-    assert result.sha256 == sha256_file(apk_path)
-    validation = validate_binary_artifact(apk_path, expected_sha256=result.sha256)
-    assert validation.passed is True
-    # Activity shows the full chain and no web deployment.
-    assert "install_build_environment" in result.activity
-    assert "build_apk" in result.activity
-    assert "validate_binary_artifact" in result.activity
-    assert "deploy_web_application" not in result.activity
+class FakeArtifactSubprocess:
+    CompletedProcess = subprocess.CompletedProcess
+    SubprocessError = subprocess.SubprocessError
+    PIPE = subprocess.PIPE
+
+    def __init__(self, stdout_text: str = BADGING_OK, returncode: int = 0):
+        self.stdout_text = stdout_text
+        self.returncode = returncode
+
+    def run(self, cmd, **kwargs):
+        out = kwargs.get("stdout")
+        if out is not None and hasattr(out, "write"):
+            out.write(self.stdout_text.encode("utf-8"))
+        return subprocess.CompletedProcess(cmd, self.returncode, stdout=self.stdout_text, stderr="")
 
 
-def test_end_to_end_repo_recipe(tmp_path, toolchain_dir, mock_subprocess):
-    recipe = load_recipe()  # the committed build-environment.json
-    result = run_build_task(recipe=recipe, output_dir=tmp_path / "artifacts")
-    assert result.status == "success"
-    assert result.sha256 and validate_binary_artifact(
-        Path(result.artifact_url.removeprefix("file://")), expected_sha256=result.sha256
-    ).passed
+class FakeGradleSubprocess:
+    """Mocked gradle: 'builds' a fake APK zip instead of running java."""
+
+    CompletedProcess = subprocess.CompletedProcess
+    SubprocessError = subprocess.SubprocessError
+
+    def __init__(self, project_dir: Path, returncode: int = 0):
+        self.project_dir = project_dir
+        self.returncode = returncode
+        self.calls: list[list[str]] = []
+        self.envs: list[dict] = []
+
+    def run(self, cmd, **kwargs):
+        self.calls.append(list(cmd))
+        self.envs.append(dict(kwargs.get("env") or {}))
+        if self.returncode == 0:
+            out = self.project_dir / "app" / "build" / "outputs" / "apk" / "debug"
+            out.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(out / "app-debug.apk", "w", zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("AndroidManifest.xml", "<manifest package='com.example.hello'/>")
+                zf.writestr("classes.dex", "dex\n035\x00fake")
+        return subprocess.CompletedProcess(cmd, self.returncode, stdout="", stderr="boom")
 
 
-def test_negative_case_missing_toolchain_goes_needs_revision(recipe_path, toolchain_dir, mock_subprocess):
-    data = json.loads(recipe_path.read_text(encoding="utf-8"))
-    data["components"] = ["android-sdk", "flutter-sdk"]
-    bad_recipe = BuildEnvironmentRecipe(**data)
-    result = run_build_task(recipe=bad_recipe, output_dir=toolchain_dir / "out")
-    assert result.status == "needs_revision"
-    assert "flutter-sdk" in result.reason
-    assert result.artifact_url == ""
-    assert mock_subprocess == []  # nothing was installed
+def _stub_validator(monkeypatch, tmp_path):
+    monkeypatch.setenv("ANDROID_HOME", str(tmp_path / "sdk"))
+    fake_aapt = tmp_path / "sdk" / "build-tools" / "34.0.0" / "aapt2"
+    monkeypatch.setattr(artifact, "find_build_tool", lambda sdk, name: fake_aapt)
+    monkeypatch.setattr(artifact, "subprocess", FakeArtifactSubprocess())
 
 
-def test_negative_case_emulator_requirement_goes_needs_revision(recipe_path, toolchain_dir):
-    data = json.loads(recipe_path.read_text(encoding="utf-8"))
-    data["emulator_enabled"] = True
-    bad_recipe = BuildEnvironmentRecipe(**data)
-    result = run_build_task(recipe=bad_recipe)
-    assert result.status == "needs_revision"
-    assert result.reason == EMULATOR_DISABLED_REASON
+def test_run_android_build_task_fake(recipe_path, toolchain_dir, tmp_path, monkeypatch):
+    _stub_validator(monkeypatch, tmp_path)
+    project = tmp_path / "proj"
+    result = run_android_build_task(project, fake=True, recipe_path=recipe_path)
+
+    assert result["ok"] is True
+    assert result["mode"] == "fake"
+    apk = Path(result["apk"])
+    assert apk.is_file()
+    assert result["validation"]["package"] == "com.example.hello"
 
 
-def test_activity_log_forbids_deploy_web_application():
-    log = ActivityLog()
-    with pytest.raises(ValueError):
-        log.record("deploy_web_application")
-    assert "deploy_web_application" not in log
+def test_run_android_build_task_real_with_mocked_gradle(recipe_path, toolchain_dir, tmp_path, monkeypatch):
+    project = tmp_path / "proj"
+    project.mkdir()
+
+    # Pretend the installer already put gradle into the toolchain.
+    gradle_bin = toolchain_dir / "gradle" / GRADLE_VERSION / "bin" / "gradle"
+    gradle_bin.parent.mkdir(parents=True)
+    gradle_bin.write_text("#!/bin/sh\n")
+    gradle_bin.chmod(0o755)
+    (tmp_path / "sdk").mkdir()
+
+    fake_gradle = FakeGradleSubprocess(project)
+    monkeypatch.setattr(android_project, "subprocess", fake_gradle)
+    _stub_validator(monkeypatch, tmp_path)
+
+    result = run_android_build_task(project, recipe_path=recipe_path)
+
+    assert result["ok"] is True
+    assert result["mode"] == "real"
+    assert Path(result["apk"]).is_file()
+    assert fake_gradle.calls[0][0] == str(gradle_bin)
+    assert "assembleDebug" in fake_gradle.calls[0]
+    env = fake_gradle.envs[0]
+    assert env["ANDROID_HOME"] == str(tmp_path / "sdk")
+    assert env["GRADLE_USER_HOME"] == str(toolchain_dir / "gradle-home")
+    assert (toolchain_dir / "gradle-home").is_dir()
 
 
-def test_task_result_defaults():
-    result = TaskResult(status="success", task="x")
-    assert result.artifact_url == ""
-    assert result.activity == []
+def test_run_android_build_task_reports_gradle_failure(recipe_path, toolchain_dir, tmp_path, monkeypatch):
+    project = tmp_path / "proj"
+    project.mkdir()
+    gradle_bin = toolchain_dir / "gradle" / GRADLE_VERSION / "bin" / "gradle"
+    gradle_bin.parent.mkdir(parents=True)
+    gradle_bin.write_text("#!/bin/sh\n")
+    (tmp_path / "sdk").mkdir()
+    monkeypatch.setattr(android_project, "subprocess", FakeGradleSubprocess(project, returncode=1))
+    _stub_validator(monkeypatch, tmp_path)
+
+    with pytest.raises(TaskRunnerError, match="assembleDebug failed"):
+        run_android_build_task(project, recipe_path=recipe_path)

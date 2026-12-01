@@ -69,7 +69,9 @@ def check_host_requirements(recipe) -> None:
                 "recipe requires the emulator but /dev/kvm is unavailable on this host"
             )
 
-    missing = [c for c in recipe.components if c not in constants.ANDROID_SDK_COMPONENTS]
+    # gradle is provided by the installer itself, not by the Android SDK
+    _provided = set(constants.ANDROID_SDK_COMPONENTS) | {"gradle"}
+    missing = [c for c in recipe.components if c not in _provided]
     if missing:
         raise NeedsRevisionError(
             "host does not provide required toolchain components: %s" % ", ".join(missing)

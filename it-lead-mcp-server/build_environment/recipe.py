@@ -1,97 +1,191 @@
-"""Build-environment recipe: declarative description of build-host needs.
+"""Recipe parsing for the Android build environment.
 
-A task/product declares its build environment in ``build-environment.json``
-at the repository root of ``it-lead-mcp-server``. This module parses and
-validates that declaration. No network access happens here.
+Reads ``build-environment.json`` (pinned toolchain components), validates the
+gradle component (version + sha256) and resolves ``toolchain_dir`` from the
+``MCP_TOOLCHAIN_DIR`` environment variable (or the JSON value). No absolute
+host paths are hardcoded: every install directory is derived from
+``recipe.toolchain_dir``.
 """
+
+from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
-from . import constants
-from .exceptions import RecipeError
+DEFAULT_RECIPE_FILENAME = "build-environment.json"
 
-# Default location of the recipe declaration (repo root of it-lead-mcp-server).
-RECIPE_PATH = Path(__file__).resolve().parent.parent / "build-environment.json"
+TOOLCHAIN_DIR_ENV = "MCP_TOOLCHAIN_DIR"
+GRADLE_URL_TEMPLATE = "https://services.gradle.org/distributions/gradle-{version}-bin.zip"
+
+_GRADLE_VERSION_RE = re.compile(r"^(\d+)\.\d+(?:\.\d+)?$")
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_PLACEHOLDER_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+class RecipeError(Exception):
+    """Raised when the build-environment recipe is missing or invalid."""
 
 
 @dataclass
-class BuildEnvironmentRecipe:
-    """Parsed build-environment declaration.
-
-    Fields mirror the JSON keys of ``build-environment.json``:
-    name, components, toolchain_dir, licenses_accepted, emulator_enabled.
-    """
+class Component:
+    """One pinned toolchain component (e.g. ``gradle`` or ``android-sdk``)."""
 
     name: str
-    components: list = field(default_factory=list)
-    toolchain_dir: str = ""
-    licenses_accepted: bool = False
-    emulator_enabled: bool = False
+    version: str = ""
+    sha256: Optional[str] = None
+    url: Optional[str] = None
+    install_dir: Optional[Path] = None
+
+
+@dataclass
+class Recipe:
+    """Parsed build-environment recipe."""
+
+    toolchain_dir: Path
+    components: dict[str, Component] = field(default_factory=dict)
+    path: Optional[Path] = None
+    raw: dict[str, Any] = field(default_factory=dict)
+
+    def component(self, name: str) -> Component:
+        try:
+            return self.components[name]
+        except KeyError:
+            raise RecipeError(f"recipe does not define component {name!r}") from None
 
     @property
-    def effective_toolchain_dir(self) -> str:
-        """Toolchain root: env override (from .env) wins, then recipe, then default.
+    def emulator_enabled(self) -> bool:
+        """Host feasibility flag (kept in raw JSON; host.py reads it)."""
+        return bool(self.raw.get("emulator_enabled", False))
 
-        The root must NOT be under /tmp (tmpfiles cleanup has eaten toolchain
-        clones there); see DEPLOY.md "Build toolchain".
-        """
-        return (
-            os.environ.get(constants.TOOLCHAIN_DIR_ENV, "").strip()
-            or self.toolchain_dir
-            or constants.DEFAULT_TOOLCHAIN_DIR
+    @property
+    def effective_toolchain_dir(self) -> Path:
+        """Back-compat alias: host.py checks free space / writability there."""
+        return self.toolchain_dir
+
+    def gradle(self) -> Component:
+        return self.component("gradle")
+
+
+def _expand(value: str, extra: Optional[dict[str, str]] = None) -> str:
+    """Expand ``${VAR}`` placeholders from os.environ, then from *extra*.
+
+    Unresolved placeholders raise RecipeError instead of silently passing.
+    """
+
+    def repl(match: re.Match[str]) -> str:
+        key = match.group(1)
+        if key in os.environ:
+            return os.environ[key]
+        if extra and key in extra:
+            return extra[key]
+        raise RecipeError(
+            f"cannot expand placeholder ${{{key}}}: set the {key} environment "
+            "variable (see .env.example)"
         )
 
+    return _PLACEHOLDER_RE.sub(repl, value)
 
-def recipe_from_dict(data: Any) -> BuildEnvironmentRecipe:
-    """Build a recipe from a parsed mapping; raise RecipeError on bad shape."""
-    if not isinstance(data, dict):
-        raise RecipeError("recipe must be a JSON object, got %s" % type(data).__name__)
-    required = ("name", "components", "toolchain_dir", "licenses_accepted", "emulator_enabled")
-    missing = [key for key in required if key not in data]
-    if missing:
-        raise RecipeError("recipe is missing required keys: %s" % ", ".join(missing))
-    recipe = BuildEnvironmentRecipe(
-        name=data["name"],
-        components=data["components"],
-        toolchain_dir=data["toolchain_dir"],
-        licenses_accepted=data["licenses_accepted"],
-        emulator_enabled=data["emulator_enabled"],
+
+def _as_str(value: Any, what: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise RecipeError(f"{what} must be a non-empty string")
+    return value.strip()
+
+
+def _validate_gradle(comp: Component) -> None:
+    version = _as_str(comp.version, "gradle version")
+    match = _GRADLE_VERSION_RE.match(version)
+    if not match or int(match.group(1)) < 8:
+        raise RecipeError(
+            f"gradle version {version!r} is invalid: expected a pinned 8.x "
+            "(or newer) version such as 8.7"
+        )
+    if not comp.sha256:
+        raise RecipeError(
+            "gradle component must pin a sha256 for the distribution zip "
+            "(see https://gradle.org/release-checksums/)"
+        )
+    if not _SHA256_RE.match(comp.sha256):
+        raise RecipeError("gradle sha256 must be a 64-character hex digest")
+
+
+def load_recipe(
+    path: Optional[str | os.PathLike[str]] = None,
+    *,
+    toolchain_dir: Optional[str | os.PathLike[str]] = None,
+) -> Recipe:
+    """Load and validate ``build-environment.json``.
+
+    Resolution order for the toolchain root: explicit *toolchain_dir*
+    argument > ``MCP_TOOLCHAIN_DIR`` environment variable > ``toolchain_dir``
+    key in the JSON (env placeholders expanded).
+    """
+    recipe_path = Path(path) if path is not None else Path(__file__).with_name(
+        DEFAULT_RECIPE_FILENAME
     )
-    validate_recipe(recipe)
-    return recipe
-
-
-def validate_recipe(recipe: BuildEnvironmentRecipe) -> None:
-    """Structural validation only; host feasibility is checked in host.py."""
-    if not isinstance(recipe.name, str) or not recipe.name.strip():
-        raise RecipeError("recipe 'name' must be a non-empty string")
-    if not isinstance(recipe.components, list) or not recipe.components:
-        raise RecipeError("recipe 'components' must be a non-empty list")
-    if not all(isinstance(c, str) and c.strip() for c in recipe.components):
-        raise RecipeError("recipe 'components' must contain non-empty strings")
-    if not isinstance(recipe.toolchain_dir, str):
-        raise RecipeError("recipe 'toolchain_dir' must be a string")
-    if recipe.toolchain_dir and not os.path.isabs(recipe.toolchain_dir):
-        raise RecipeError("recipe 'toolchain_dir' must be an absolute path")
-    if not isinstance(recipe.licenses_accepted, bool):
-        raise RecipeError("recipe 'licenses_accepted' must be a boolean")
-    if not isinstance(recipe.emulator_enabled, bool):
-        raise RecipeError("recipe 'emulator_enabled' must be a boolean")
-
-
-def load_recipe(path: "str | os.PathLike | None" = None) -> BuildEnvironmentRecipe:
-    """Load and validate the recipe JSON from disk (RECIPE_PATH by default)."""
-    recipe_path = Path(path) if path is not None else RECIPE_PATH
     try:
-        raw = Path(recipe_path).read_text(encoding="utf-8")
-    except OSError as exc:
-        raise RecipeError("cannot read recipe %s: %s" % (recipe_path, exc)) from exc
-    try:
-        data = json.loads(raw)
-    except ValueError as exc:
-        raise RecipeError("recipe %s is not valid JSON: %s" % (recipe_path, exc)) from exc
-    return recipe_from_dict(data)
+        raw = json.loads(recipe_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise RecipeError(f"recipe file not found: {recipe_path}") from None
+    except json.JSONDecodeError as exc:
+        raise RecipeError(f"recipe {recipe_path} is not valid JSON: {exc}") from exc
+
+    if not isinstance(raw, dict):
+        raise RecipeError(f"recipe {recipe_path} must contain a JSON object")
+
+    # --- toolchain_dir: explicit arg > env > JSON ---
+    resolved_dir: Optional[Path] = None
+    if toolchain_dir is not None:
+        resolved_dir = Path(toolchain_dir).expanduser()
+    elif os.environ.get(TOOLCHAIN_DIR_ENV):
+        resolved_dir = Path(os.environ[TOOLCHAIN_DIR_ENV]).expanduser()
+    else:
+        json_dir = raw.get("toolchain_dir")
+        if json_dir:
+            resolved_dir = Path(_expand(_as_str(json_dir, "toolchain_dir"))).expanduser()
+    if resolved_dir is None or not str(resolved_dir).strip():
+        raise RecipeError(
+            "toolchain_dir is not set: define MCP_TOOLCHAIN_DIR in the "
+            "environment or in the recipe (see .env.example)"
+        )
+
+    components_raw = raw.get("components")
+    if not isinstance(components_raw, dict) or not components_raw:
+        raise RecipeError("recipe must define a non-empty 'components' object")
+
+    components: dict[str, Component] = {}
+    for name, spec in components_raw.items():
+        if not isinstance(spec, dict):
+            raise RecipeError(f"component {name!r} must be an object")
+        version = spec.get("version")
+        version = _expand(str(version)) if version is not None else ""
+        extra = {"version": version}
+        sha256 = spec.get("sha256")
+        url = spec.get("url")
+        rel_path = spec.get("path")
+        if rel_path:
+            rel = Path(_expand(_as_str(rel_path, f"component {name!r} path"), extra))
+        elif name == "gradle":
+            rel = Path("gradle") / version
+        else:
+            rel = Path(name)
+        comp = Component(
+            name=str(name),
+            version=version,
+            sha256=_expand(str(sha256)).lower() if sha256 else None,
+            url=_expand(_as_str(url, f"component {name!r} url"), extra) if url else None,
+            install_dir=resolved_dir / rel,
+        )
+        if name == "gradle" and not comp.url:
+            comp.url = GRADLE_URL_TEMPLATE.format(version=comp.version)
+        components[str(name)] = comp
+
+    if "gradle" not in components:
+        raise RecipeError("recipe must define the 'gradle' component")
+    _validate_gradle(components["gradle"])
+
+    return Recipe(toolchain_dir=resolved_dir, components=components, path=recipe_path, raw=raw)

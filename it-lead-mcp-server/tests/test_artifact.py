@@ -1,74 +1,98 @@
-"""Artifact validation + deterministic APK build/sign tests."""
+"""Tests for build_environment.artifact — APK validation on fixtures."""
 
-import zipfile
+from __future__ import annotations
 
-from build_environment.android_project import (
-    APK_NAME,
-    SIGNING_KEYSTORE_NAME,
-    build_hello_apk,
-    create_fake_apk,
-    sign_apk,
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from build_environment import artifact
+from build_environment.artifact import ApkValidationError, find_build_tool, validate_apk
+
+BADGING_OK = (
+    "package: name='com.example.hello' versionCode='1' versionName='1.0' "
+    "platformBuildVersionName='14'\n"
+    "application-label:'Hello'\n"
+    "launchable-activity: name='com.example.hello.MainActivity'\n"
 )
-from build_environment.artifact import sha256_file, validate_binary_artifact
 
 
-def test_build_hello_apk_is_valid_signed_apk(hello_project, output_dir):
-    apk = build_hello_apk(hello_project, output_dir)
-    assert apk.name == APK_NAME
-    assert (output_dir / SIGNING_KEYSTORE_NAME).is_file()
-    result = validate_binary_artifact(apk)
-    assert result.passed is True
-    assert result.reason == "PASS"
-    with zipfile.ZipFile(apk) as archive:
-        names = set(archive.namelist())
-    assert "AndroidManifest.xml" in names
-    assert "META-INF/MANIFEST.MF" in names
-    assert "META-INF/HELLOWLD.SF" in names
-    assert "META-INF/HELLOWLD.RSA" in names
+class FakeSubprocess:
+    """Stands in for the subprocess module inside artifact/android_project."""
+
+    CompletedProcess = subprocess.CompletedProcess
+    SubprocessError = subprocess.SubprocessError
+    PIPE = subprocess.PIPE
+
+    def __init__(self, stdout_text: str, returncode: int = 0):
+        self.stdout_text = stdout_text
+        self.returncode = returncode
+        self.calls: list[list[str]] = []
+
+    def run(self, cmd, **kwargs):
+        self.calls.append(list(cmd))
+        out = kwargs.get("stdout")
+        if out is not None and hasattr(out, "write"):
+            out.write(self.stdout_text.encode("utf-8"))
+        return subprocess.CompletedProcess(
+            cmd, self.returncode, stdout=self.stdout_text, stderr=""
+        )
 
 
-def test_build_is_deterministic_same_sha256(hello_project, tmp_path):
-    first = build_hello_apk(hello_project, tmp_path / "a")
-    second = build_hello_apk(hello_project, tmp_path / "b")
-    assert sha256_file(first) == sha256_file(second)
+def _stub_tools(monkeypatch, tmp_path, tool: Path | None = None):
+    monkeypatch.setenv("ANDROID_HOME", str(tmp_path / "sdk"))
+    found = tool or (tmp_path / "sdk" / "build-tools" / "34.0.0" / "aapt2")
+    monkeypatch.setattr(artifact, "find_build_tool", lambda sdk, name: found)
+    fake = FakeSubprocess(BADGING_OK)
+    monkeypatch.setattr(artifact, "subprocess", fake)
+    return fake
 
 
-def test_validate_matches_server_sha256(hello_project, output_dir):
-    apk = build_hello_apk(hello_project, output_dir)
-    digest = sha256_file(apk)
-    assert validate_binary_artifact(apk, expected_sha256=digest).passed is True
+def test_find_build_tool(tmp_path):
+    sdk = tmp_path / "sdk"
+    assert find_build_tool(sdk, "aapt2") is None
+    for version in ("33.0.0", "34.0.0"):
+        tool = sdk / "build-tools" / version / "aapt2"
+        tool.parent.mkdir(parents=True, exist_ok=True)
+        tool.write_text("#!/bin/sh\n")
+        tool.chmod(0o755)
+    assert find_build_tool(sdk, "aapt2") == sdk / "build-tools" / "34.0.0" / "aapt2"
 
 
-def test_validate_fails_on_sha256_mismatch(hello_project, output_dir):
-    apk = build_hello_apk(hello_project, output_dir)
-    result = validate_binary_artifact(apk, expected_sha256="0" * 64)
-    assert result.passed is False
-    assert "mismatch" in result.reason
+def test_validate_apk_accepts_valid_zip(valid_apk, monkeypatch, tmp_path):
+    fake = _stub_tools(monkeypatch, tmp_path)
+    result = validate_apk(valid_apk)
+    assert result["apk"] == str(valid_apk)
+    assert result["package"] == "com.example.hello"
+    assert result["badging"] == "ok"
+    assert result["signature"] in ("verified", "skipped (apksigner not found)")
+    assert any("badging" in " ".join(call) for call in fake.calls)
 
 
-def test_validate_fails_on_missing_file(tmp_path):
-    result = validate_binary_artifact(tmp_path / "ghost.apk")
-    assert result.passed is False
-    assert "not found" in result.reason
+def test_validate_apk_rejects_broken_zip(broken_apk, monkeypatch, tmp_path):
+    _stub_tools(monkeypatch, tmp_path)
+    with pytest.raises(ApkValidationError, match="not a valid zip"):
+        validate_apk(broken_apk)
 
 
-def test_validate_fails_on_non_zip(tmp_path):
-    junk = tmp_path / "junk.apk"
-    junk.write_bytes(b"not a zip at all")
-    result = validate_binary_artifact(junk)
-    assert result.passed is False
-    assert "zip" in result.reason
+def test_validate_apk_fails_without_aapt2(valid_apk, monkeypatch, tmp_path):
+    monkeypatch.setenv("ANDROID_HOME", str(tmp_path / "sdk"))
+    monkeypatch.setattr(artifact, "find_build_tool", lambda sdk, name: None)
+    with pytest.raises(ApkValidationError, match="aapt2 not found"):
+        validate_apk(valid_apk)
 
 
-def test_validate_fails_without_manifest(tmp_path):
-    plain = tmp_path / "plain.apk"
-    with zipfile.ZipFile(plain, "w") as archive:
-        archive.writestr("classes.dex", b"dex\n035\x00")
-    result = validate_binary_artifact(plain)
-    assert result.passed is False
-    assert "AndroidManifest.xml" in result.reason
+def test_validate_apk_fails_on_unreadable_badging(valid_apk, monkeypatch, tmp_path):
+    monkeypatch.setenv("ANDROID_HOME", str(tmp_path / "sdk"))
+    found = tmp_path / "sdk" / "build-tools" / "34.0.0" / "aapt2"
+    monkeypatch.setattr(artifact, "find_build_tool", lambda sdk, name: found)
+    monkeypatch.setattr(artifact, "subprocess", FakeSubprocess("ERROR: could not read manifest"))
+    with pytest.raises(ApkValidationError, match="unreadable"):
+        validate_apk(valid_apk)
 
 
-def test_create_fake_apk_without_project_still_valid(output_dir):
-    apk = create_fake_apk(output_dir)
-    assert validate_binary_artifact(apk).passed is True
+def test_validate_apk_missing_file(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANDROID_HOME", str(tmp_path / "sdk"))
+    with pytest.raises(ApkValidationError, match="not found"):
+        validate_apk(tmp_path / "nope.apk")

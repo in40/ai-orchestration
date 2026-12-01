@@ -243,3 +243,23 @@ mcp-web-ui-backend` → `start mcp-web-ui-watchdog`.
 конфиги — `.env`,
 `~/.config/opencode`, `/etc/nginx`. Пример полного бэкапа:
 `/root/backups/20261123-pre-open-hardening/RESTORE.md`.
+
+## Android-тулчейн (сборка APK)
+
+Состав и версии пинятся в `it-lead-mcp-server/build_environment/build-environment.json`
+(android-sdk 34 + gradle 8.7 с sha256). Корень тулчейна берётся из `MCP_TOOLCHAIN_DIR`
+в `.env`, абсолютных путей в коде нет.
+
+Установка на хост (идемпотентно, повторный запуск — no-op):
+
+```bash
+set -a; . ./.env; set +a
+bash it-lead-mcp-server/deploy/install_build_toolchain.sh   # SDK (если ещё не стоит)
+python3 -m pip install --no-deps -e it-lead-mcp-server       # или PYTHONPATH=it-lead-mcp-server
+PYTHONPATH=it-lead-mcp-server python3 -m build_environment.installer  # gradle: скачивание + sha256-проверка
+```
+
+Проверка: `$MCP_TOOLCHAIN_DIR/gradle/8.7/bin/gradle --version`; сборка APK —
+`build_environment.android_project.build_apk` (env: ANDROID_HOME, GRADLE_USER_HOME).
+Эмулятор выключен (`EMULATOR_ENABLED=false`): QA проверяет APK статически
+(zip + aapt2 badging + apksigner verify), запуск на устройстве — вне контура.
