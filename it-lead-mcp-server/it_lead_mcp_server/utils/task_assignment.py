@@ -2569,7 +2569,12 @@ class TaskAssignmentManager:
                      f"{'; '.join(_pre.get('sample') or [])[:150]}" if _pre else "")
             self._log_activity(
                 task_id, "security_gate", agent="security-reviewer",
-                detail=("PASS" if sec_ok else f"FAIL: {json.dumps(sec_info)[:200]}") + _tail)
+                # a scan that could not run is not a scan that passed (seen: the
+                # security service timed out at 600 s and the feed said PASS)
+                detail=(f"SKIPPED (не проверено, а пропущено): {sec_info['skipped']}"[:200]
+                        if isinstance(sec_info, dict) and sec_info.get("skipped")
+                        else ("PASS" if sec_ok
+                              else f"FAIL: {json.dumps(sec_info)[:200]}")) + _tail)
             if _pre and self.task_storage:
                 self._merge_metadata(task_id, {"security_pre_existing": _pre})
             if not sec_ok:
