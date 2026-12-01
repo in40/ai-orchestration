@@ -42,6 +42,17 @@ artifact, and system commands are refused before they start (stage=sandbox):
    (LLM_*, *_URL, *_MODEL, USE_POSTGRES, POSTGRES_*, MCP_GIT_REPO_URL). The
    pipeline injects those from .env itself and a question to a human about them
    is a bug. Reference them as os.environ["NAME"] inside the contract env.
+- Android/binary artifacts (artifact_kind=binary): acceptance on this platform
+   is STATIC - gradle builds the APK in the build workspace, pytest validates
+   the sources, and the pipeline's binary validator (aapt2 badging + apksigner
+   verify + sha256) checks the APK at publish time. Therefore: the APK file is
+   NOT committed to the artifact tree (*.apk in .gitignore is intentional) -
+   tests read it only if present (env APK_PATH or next to the tree) and else
+   pytest.skip with that reason, never ask a human where the APK is; never
+   demand a device/emulator/running-backend in the contract (live UI checks
+   are the requestor's own step after publication) - kind=cli with pytest over
+   the sources is correct; manifest policies (e.g. CAMERA) are checked
+   statically from AndroidManifest.xml/source, not at runtime.
 
 ## Where this file lives
 
