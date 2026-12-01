@@ -12,6 +12,7 @@ class _Mgr:
     """Only the parts _task_slot touches."""
     _task_slot = ta.TaskAssignmentManager._task_slot
     _with_slot = ta.TaskAssignmentManager._with_slot
+    _reclaim_slot = ta.TaskAssignmentManager._reclaim_slot
 
     def __init__(self):
         self.events = []
@@ -78,6 +79,58 @@ def test_two_slots_run_in_parallel():
     [t.join(5) for t in ths]
     assert max(peak) == 2, peak
     assert m.statuses == [], m.statuses      # nobody had to wait in the queue
+
+
+def test_reclaim_frees_a_queued_task_when_the_owner_restarts():
+    """The bug this guards: a restart left the zombie run holding the only slot,
+    so the new run queued forever."""
+    _set_slots(1)
+    m = _Mgr()
+    done = []
+
+    def zombie():
+        with m._task_slot("t"):
+            threading.Event().wait(10)      # never finishes on its own
+
+    th = threading.Thread(target=zombie, daemon=True)
+    th.start()
+    time.sleep(0.3)
+    t2 = threading.Thread(target=lambda: m._with_slot("t", lambda: done.append("restarted")),
+                          daemon=True)
+    t2.start()
+    time.sleep(0.3)
+    assert done == [], "new run must wait while the old one holds the slot"
+    m._reclaim_slot("t")
+    t2.join(5)
+    assert done == ["restarted"], "reclaim must let the restarted run proceed"
+    th.join(2)
+
+
+def test_reclaimed_zombie_does_not_free_an_extra_slot():
+    """Double release would silently raise the limit: the zombie exits after its
+    slot was reclaimed and must not hand out a second one."""
+    _set_slots(1)
+    m = _Mgr()
+    ev = threading.Event()
+
+    def zombie():
+        with m._task_slot("t"):
+            ev.wait(10)
+
+    th = threading.Thread(target=zombie, daemon=True)
+    th.start()
+    time.sleep(0.3)
+    m._reclaim_slot("t")            # restart takes the slot back (permit returns)
+    ev.set()                        # zombie finishes now
+    th.join(5)
+    time.sleep(0.3)
+    # exactly one permit must be free: the reclaimed one. If the zombie also
+    # released, two would be - and the limit would silently double.
+    first = ta._PIPELINE_SEM.acquire(blocking=False)
+    second = ta._PIPELINE_SEM.acquire(blocking=False)
+    assert first and not second, f"permits free: first={first} second={second}"
+    if first:
+        ta._PIPELINE_SEM.release()
 
 
 def test_slot_is_released_even_when_the_body_raises():

@@ -313,6 +313,7 @@ class TaskAssignmentManager:
         """Re-run the original pipeline for an auto-recoverable task: same
         description, same creation metadata (product/spec_first/deploy flags
         survive), fresh planning."""
+        self._reclaim_slot(task_id)
         try:
             task, md = self._md_of(task_id)
             orig = ((md.get("original_arguments") or {}).get("metadata")
@@ -2161,7 +2162,15 @@ class TaskAssignmentManager:
         """One slot per concurrently running task (MAX_CONCURRENT_TASKS).
 
         A task that cannot get a slot waits in status 'queued' - visible, with a
-        reason, and it starts by itself when a slot frees."""
+        reason, and it starts by itself when a slot frees.
+
+        Slots are owned by a handle, not by a thread: restarting a task must be
+        able to reclaim the slot its previous (now orphaned) run still holds,
+        otherwise the new run queues behind a zombie and nothing ever moves."""
+        slots = getattr(self, "_slots", None)
+        if slots is None:
+            slots = self._slots = {}
+        handle = {"task_id": task_id, "released": False, "t0": time.time()}
         if not _PIPELINE_SEM.acquire(blocking=False):
             self._update_task_status(
                 task_id, "queued",
@@ -2169,13 +2178,51 @@ class TaskAssignmentManager:
                 f"(MAX_CONCURRENT_TASKS)")
             self._log_activity(task_id, "queued_slot", agent="it-lead",
                                detail=f"активных уже {PIPELINE_SLOTS} - жду освобождения")
-            _PIPELINE_SEM.acquire()
+            while True:
+                if _PIPELINE_SEM.acquire(timeout=60):
+                    break
+                waited = time.time() - handle["t0"]
+                if waited > 900:
+                    self._log_activity(
+                        task_id, "slot_starved", agent="it-lead",
+                        detail=f"слот не освободился за {int(waited // 60)} мин - "
+                               "владелец, похоже, мёртв; задача возвращена в "
+                               "needs_revision, перезапусти её")
+                    self._update_task_status(
+                        task_id, "needs_revision",
+                        f"не получила слот за {int(waited // 60)} мин")
+                    raise RuntimeError("pipeline slot starved")
             self._log_activity(task_id, "slot_granted", agent="it-lead",
                                detail="слот освобождён — продолжаю")
+        slots[task_id] = handle
         try:
-            yield
+            yield handle
         finally:
+            if slots.get(task_id) is handle:
+                slots.pop(task_id, None)
+            if not handle.get("released"):
+                handle["released"] = True
+                _PIPELINE_SEM.release()
+            # a reclaimed zombie skips this: reclaim already returned the permit
+
+    def _reclaim_slot(self, task_id):
+        """Take the slot away from a previous run of this task (restart/rework).
+
+        The permit is returned exactly once - here - and the zombie's finally is
+        told to skip it (handle marked released). Otherwise the restart queues
+        behind its own dead predecessor, or the permit is returned twice and the
+        limit silently inflates."""
+        handle = getattr(self, "_slots", {}).get(task_id)
+        if handle and not handle["released"]:
+            handle["released"] = True
+            getattr(self, "_slots", {}).pop(task_id, None)
             _PIPELINE_SEM.release()
+            try:
+                self._log_activity(task_id, "slot_reclaimed", agent="it-lead",
+                                   detail="предыдущий поток задачи перезапущен — "
+                                          "его слот освобождён, чтобы очередь не встала")
+            except Exception:
+                pass
 
     def _with_slot(self, task_id, fn):
         with self._task_slot(task_id):
@@ -4793,6 +4840,7 @@ Please implement this corrected code in {original_language} and prepare it for d
             additional_comments: Optional additional comments from the user
             priority: Priority for the rework task
         """
+        self._reclaim_slot(task_id)
         # prerequisites apply to reworks too (self-heal and manual rework both
         # come through here): a task waiting on another must not be rebuilt
         try:
@@ -5001,6 +5049,9 @@ Please generate the complete, corrected code with proper {metadata.get('language
             return ""
 
     def restart_task(self, task_id: str, from_step: str = "auto") -> Dict[str, Any]:
+        # a restart supersedes the previous run: without this the new run queues
+        # behind the slot its own zombie thread still holds
+        self._reclaim_slot(task_id)
         """Restart a failed/stale task from a sensible step instead of redoing
         everything. from_step:
           auto   - infer from artifacts (git_url/workspace) and last activity
