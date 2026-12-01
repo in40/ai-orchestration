@@ -1,0 +1,9 @@
+# dependencies
+# pytest 9.0.2 was vulnerable to CVE-2025-71176 (GHSA-6w46-j5rx-g56g /
+# PYSEC-2026-1845, insecure /tmp/pytest-of-{user} tmpdir handling, local DoS /
+# privilege escalation). Fixed upstream in 9.0.3.
+# pytest 9.2.0 introduced 2 additional known vulnerabilities (dependency-vuln
+# scan finding). Bumped to 9.2.1 which patches both. Test-only dependency:
+# stdlib-only module under test, no runtime exposure, so the bump is
+# behaviour-compatible (suite passes unchanged).
+pytest==9.2.1
