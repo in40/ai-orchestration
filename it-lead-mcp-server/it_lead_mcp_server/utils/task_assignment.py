@@ -5382,7 +5382,14 @@ Please generate the complete, corrected code with proper {metadata.get('language
                                 cur_sha = cur[0] if ls.returncode == 0 and cur else ""
                             except Exception:
                                 cur_sha = ""
-                            if cur_sha and cur_sha != _sha:
+                            # binary tasks are exempt from re-seeding: the
+                            # deliverable IS a built file inside the workspace
+                            # (an APK that took 10 minutes to compile must not
+                            # be thrown away because the repo tip moved; the
+                            # PR rebase gate still guards the code part)
+                            if (self._md_value(metadata, "artifact_kind") or "") == "binary":
+                                _repo = ""
+                            if _repo and _sha and cur_sha and cur_sha != _sha:
                                 self._log_activity(
                                     task_id, "build_stale_base", agent="it-lead",
                                     detail=f"воркспейс посеян с {_sha[:8]}, в продукте "
