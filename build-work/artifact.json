@@ -1,0 +1,86 @@
+{
+  "checks": [
+    {
+      "name": "artifact_present",
+      "passed": true,
+      "detail": "/tmp/oc-builds/task-1796129250634/app-debug.apk"
+    },
+    {
+      "name": "magic_zip",
+      "passed": true,
+      "detail": "b'PK\\x03\\x04'"
+    },
+    {
+      "name": "zip_integrity",
+      "passed": true,
+      "detail": "OK"
+    },
+    {
+      "name": "zip_entry_AndroidManifest",
+      "passed": true,
+      "detail": "9 entries"
+    },
+    {
+      "name": "zip_entry_classes.dex",
+      "passed": true,
+      "detail": ""
+    },
+    {
+      "name": "zip_signed_entries",
+      "passed": true,
+      "detail": "META-INF/com/android/build/gradle/app-metadata.properties, META-INF/CERT.SF, META-INF/CERT.RSA, META-INF/MANIFEST.MF"
+    },
+    {
+      "name": "aapt2_badging",
+      "passed": true,
+      "detail": "package: name='com.example.hello' versionCode='1' versionName='1.0' platformBuildVersionName='14' platformBuildVersionCode='34' compileSdkVersion='34' compileSdkVersionCodename='14'"
+    },
+    {
+      "name": "package_com_example_hello",
+      "passed": true,
+      "detail": "com.example.hello"
+    },
+    {
+      "name": "application_label",
+      "passed": true,
+      "detail": "hello"
+    },
+    {
+      "name": "target_sdk_34",
+      "passed": true,
+      "detail": "34"
+    },
+    {
+      "name": "apksigner_verify",
+      "passed": true,
+      "detail": "verified"
+    },
+    {
+      "name": "signature_v1_v2",
+      "passed": true,
+      "detail": "v1=True v2=True"
+    }
+  ],
+  "errors": [],
+  "report": {
+    "artifact": "app-debug.apk",
+    "path": "app-debug.apk",
+    "size_bytes": 10281,
+    "sha256": "727d0515ce14fe876988062f4fc7dc6bfb9e648cf69ba2c2a00d0c2ea483736d",
+    "package": "com.example.hello",
+    "application_label": "hello",
+    "min_sdk": "21",
+    "target_sdk": "34",
+    "launchable_activity": "com.example.hello.MainActivity",
+    "signed": true,
+    "zip_entries": 9,
+    "built_at_utc": "2026-12-01T14:06:46Z",
+    "toolchain": {
+      "MCP_TOOLCHAIN_DIR": "/var/lib/mcp-buildtoolchain",
+      "gradle": "/var/lib/mcp-buildtoolchain/gradle/8.7/bin/gradle (assembleDebug, --no-daemon)",
+      "android_home": "/var/lib/mcp-buildtoolchain/android-sdk",
+      "build_tools": "/var/lib/mcp-buildtoolchain/android-sdk/build-tools/34.0.0",
+      "java": "system java 21"
+    }
+  }
+}

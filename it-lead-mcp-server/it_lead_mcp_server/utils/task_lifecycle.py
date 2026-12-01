@@ -5,8 +5,7 @@ UI and excluded from retro metrics. Nothing is removed from disk.
 
 delete (double confirm: caller must pass confirm == task_id):
 - full row snapshot (task + selffix rows) into tasks_trash, then removed
-- ephemeral disk state purged (workspaces, qa trees, screenshots, contracts,
-  published binary artifacts under ARTIFACTS_DIR/<task>)
+- ephemeral disk state purged (workspaces, qa trees, screenshots, contracts)
 - results/<task> removed from the results repo HEAD ("purge <task>" commit)
 Products are unaffected: their mirrors live in ~/projects and GitHub.
 Weekly history-level GC (filter-repo) is a separate, later step.
@@ -19,17 +18,8 @@ import subprocess
 
 RESULTS_LOCAL = "/tmp/mcp-vibe-coding-git/repo"
 SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
-
-
-def _disk_purge():
-    """Ephemeral per-task dirs removed with the task. Env roots are read at
-    call time (from .env), never frozen at import: SHOTS_DIR/{task} held the
-    screenshots, ARTIFACTS_DIR/{task} holds the published binary artifacts
-    (artifact_kind=binary) - deleting the task cleans both, like task-files."""
-    return ["/tmp/oc-builds/{task}", "/tmp/qa-{task}",
-            os.environ.get("SHOTS_DIR", "/var/www/shots") + "/{task}",
-            "/tmp/qa-contracts/{task}.json",
-            os.environ.get("ARTIFACTS_DIR", "/var/www/artifacts") + "/{task}"]
+DISK_PURGE = ["/tmp/oc-builds/{task}", "/tmp/qa-{task}",
+              os.environ.get("SHOTS_DIR", "/var/www/shots") + "/{task}", "/tmp/qa-contracts/{task}.json"]
 
 
 def _sql(conn):
@@ -58,7 +48,7 @@ def _purge_disk(task_id):
     report = {}
     if not SAFE_ID.match(task_id):
         return {"error": "unsafe task id"}
-    for pattern in _disk_purge():
+    for pattern in DISK_PURGE:
         path = pattern.format(task=task_id)
         try:
             if os.path.isdir(path) and not os.path.islink(path):

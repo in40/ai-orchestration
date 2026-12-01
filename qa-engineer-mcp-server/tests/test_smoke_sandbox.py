@@ -13,20 +13,46 @@ import subprocess
 import sys
 import tempfile
 
-import pytest
-
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from mcp_std_server.handlers.qa_engineer_handlers import (  # noqa: E402
     dangerous_command, minimal_env, run_artifact_command, sandbox_mode,
     sandbox_refusal)
 
-# Creating a transient systemd unit needs root. When this suite itself runs
-# inside the QA sandbox (the platform's own tests are part of every platform
-# artifact), those tests cannot work - skipping is honest, failing is noise.
-NEEDS_ROOT = os.geteuid() != 0
-
 ROOT = os.path.join(tempfile.gettempdir(), "qa-sandbox-test")
+
+_NESTED = None
+
+
+def nested_sandbox_usable():
+    """True only if run_artifact_command can actually start a transient unit here.
+
+    sandbox_mode() only checks that the systemd-run binary exists. Inside the QA
+    gate the whole suite already runs as 'nobody' inside a transient unit, and a
+    nested systemd-run is refused there ('Failed to start transient service
+    unit: Access denied') even though the binary is present - so the sandbox
+    tests must probe once and skip when nesting is not permitted."""
+    global _NESTED
+    if _NESTED is None:
+        if sandbox_mode() != "systemd":
+            _NESTED = False
+        else:
+            probe_dir = tempfile.mkdtemp(prefix="qa-sbx-probe-")
+            try:
+                p = run_artifact_command("true", probe_dir, {}, probe_dir, 30)
+                _NESTED = p.returncode == 0
+            except Exception:
+                _NESTED = False
+            finally:
+                shutil.rmtree(probe_dir, ignore_errors=True)
+    return _NESTED
+
+
+def require_nested_sandbox():
+    import pytest
+    if not nested_sandbox_usable():
+        pytest.skip("nested systemd-run unusable here "
+                    "(sandbox tests exercise the host runner, not the QA gate)")
 
 
 def setup_function():
@@ -51,13 +77,12 @@ def test_platform_installer_is_refused():
 def test_installer_that_reaches_the_host_is_caught_by_its_content():
     """The planner hands us 'bash deploy/install.sh'; the guard sees the script,
     so a destructive installer is caught where it is actually dangerous."""
-    if sandbox_mode() != "systemd" or NEEDS_ROOT:
-        pytest.skip("нужен root и systemd-run")
     script = os.path.join(ROOT, "install.sh")
     with open(script, "w") as fh:
         fh.write("#!/bin/bash\nsystemctl daemon-reload\n")
     os.chmod(script, 0o755)
     assert dangerous_command(f"bash {script}") is None       # path alone: not enough
+    require_nested_sandbox()   # the rejection under test is polkit's, not the client's
     p = run_artifact_command(f"bash {script}", ROOT, {}, ROOT, 60)
     assert p.returncode != 0
     assert "access denied" in (p.stderr + p.stdout).lower()   # polkit said no
@@ -72,12 +97,11 @@ def test_benign_commands_are_allowed():
 def test_silent_refusal_is_not_a_passing_install():
     """The real shape: install.sh without `set -e` exits 0 although every
     systemctl call inside was refused by the sandbox."""
-    if sandbox_mode() != "systemd" or NEEDS_ROOT:
-        pytest.skip("нужен root и systemd-run")
     script = os.path.join(ROOT, "quiet.sh")
     with open(script, "w") as fh:
         fh.write("#!/bin/bash\nsystemctl daemon-reload\necho done\n")
     os.chmod(script, 0o755)
+    require_nested_sandbox()   # the trap needs a working nested sandbox
     p = run_artifact_command(f"bash {script}", ROOT, {}, ROOT, 60)
     assert p.returncode == 0, p.stderr                 # the trap
     assert sandbox_refusal(p.stderr, ROOT), p.stderr   # and what catches it
@@ -96,8 +120,7 @@ def test_relative_paths_resolve_in_the_artifact_tree():
     """systemd-run does not inherit the client's cwd: without WorkingDirectory=
     every relative path in a contract 'does not exist' (observed as
     'Could not open requirements file: it-lead-mcp-server/requirements.txt')."""
-    if sandbox_mode() != "systemd" or NEEDS_ROOT:
-        pytest.skip("нужен root и systemd-run")
+    require_nested_sandbox()
     deep = os.path.join(ROOT, "it-lead-mcp-server")
     os.makedirs(deep)
     with open(os.path.join(deep, "requirements.txt"), "w") as fh:
@@ -110,8 +133,7 @@ def test_relative_paths_resolve_in_the_artifact_tree():
 
 def test_home_points_inside_the_sandbox():
     """nobody's home is /nonexistent: pip/venv must not try to write caches there."""
-    if sandbox_mode() != "systemd" or NEEDS_ROOT:
-        pytest.skip("нужен root и systemd-run")
+    require_nested_sandbox()
     p = run_artifact_command("echo $HOME; echo $PIP_CACHE_DIR", ROOT, {}, ROOT, 60)
     lines = [ln.strip() for ln in (p.stdout or "").splitlines() if ln.strip()]
     assert lines and lines[0] == ROOT, lines
@@ -128,8 +150,7 @@ def test_env_is_not_leaked_into_the_artifact_process():
 
 
 def test_command_really_runs_unprivileged_and_cannot_touch_etc():
-    if sandbox_mode() != "systemd" or NEEDS_ROOT:
-        pytest.skip("нужен root и systemd-run")
+    require_nested_sandbox()
     probe = os.path.join(ROOT, "probe.txt")
     p = run_artifact_command(
         f"id -un > {probe}; echo out-captured; touch /etc/qa-sandbox-should-fail",
@@ -143,7 +164,6 @@ def test_command_really_runs_unprivileged_and_cannot_touch_etc():
 
 
 def test_output_of_a_failing_command_is_captured():
-    if sandbox_mode() != "systemd" or NEEDS_ROOT:
-        pytest.skip("нужен root и systemd-run")
+    require_nested_sandbox()
     p = run_artifact_command("echo before-fail; exit 3", ROOT, {}, ROOT, 60)
     assert p.returncode == 3 and "before-fail" in p.stdout

@@ -120,40 +120,6 @@ curl -s -X POST localhost:3061/mcp -H 'Content-Type: application/json' \
 Дашборд: `http://DEPLOYMENT_HOST:5173` → создать задачу «python script,
 prints date» → дождаться `done`.
 
-## Бинарные артефакты (`artifact_kind=binary`)
-
-Задача «файл на устройство» (APK, CLI-бинарник, container-only образ) не
-деплоится как веб: конвейер определяет `artifact_kind` детерминированно
-(флаг формы → ключевые слова описания → `web-service` по умолчанию), и для
-`binary` стадии deploy / healthcheck / visual_review / client-acceptance
-**не вызываются** — в activity вместо `deploy_done` пишется
-`artifact_published`.
-
-Собранный файл копируется в дерево результатов задач и отдаётся по HTTP
-web-ui бэкендом (тот же образец, что и `/shots`):
-
-| Путь | Значение |
-|---|---|
-| `ARTIFACTS_DIR/<task>/<file>` | корень из `.env` (`.env.example`), не хардкод |
-| `GET /artifacts/<task>/<file>` | смонтированный каталог (read-only, скачивание) |
-
-В metadata задачи публикуются `artifact_url`, `artifact_sha256`,
-`artifact_size`, `artifact_filename`; в диалоге истории задачи блок
-**«Артефакт»** показывает ссылку на скачивание + SHA-256 (с копированием) +
-размер — чтобы поставить APK одним тапом и сверить целостность. После
-удаления задачи файлы пургируются вместе с ней (как task-files), а в
-диалоге остаётся хеш/размер при `available=false`.
-
-Тесты: `python -m pytest it-lead-mcp-server/tests -q`
-(публикация фикстуры — url+sha256+размер сходятся; отсутствие вызовов
-deploy-стадий для binary; очистка при удалении задачи).
-
-## Visual assets
-
-Изображения не генерировались: заказчик запретил AI-арт. Иконки блока
-«Артефакт» (скачивание, копирование хеша) — `@mui/icons-material` (SVG),
-остальное — CSS/MUI-типографика по утверждённому макету `mockup/index.html`.
-
 ## Далее
 
 - [DEPLOY.md](DEPLOY.md) — требования к хосту, конфигурация `.env`, SQLite
@@ -163,3 +129,24 @@ deploy-стадий для binary; очистка при удалении зад
   ставятся `deploy/install.sh`); `deploy/provision.sh` — bootstrap хоста;
   `*-mcp-server/` — агенты; `it-lead-mcp-server/web-ui/` — дашборд;
   `scripts/promote_service.py` — превращение deliverable в ставящийся сервис.
+
+## APK-сборка фикстуры (end-to-end бинарный путь)
+
+Фикстура android-проекта: `it-lead-mcp-server/fixtures/android_hello_world/`.
+Сборка установочного APK настоящими инструментами (Gradle 8.7 + Android SDK 34,
+только из `$MCP_TOOLCHAIN_DIR=/var/lib/mcp-buildtoolchain`):
+
+```bash
+bash build-work/build_apk.sh      # gradle assembleDebug -> app-debug.apk в корне
+bash build-work/verify_apk.sh     # zip-целостность + aapt2 badging + apksigner verify
+```
+
+Готовый артефакт: `app-debug.apk` (в корне дерева сборки). Вывод проверок —
+в секции «Отчёт о сборке APK» файла `MANIFEST.md`.
+
+## Visual assets
+
+Сгенерированных изображений нет: задача — сборка APK из текстовой фикстуры,
+UI/иконок нет; запросчик запретил AI-генерацию артов (AGENTS.md, Requestor
+decision). Ресурсы приложения (`activity_main.xml`, `strings.xml`) — исходные
+файлы фикстуры, не менялись.

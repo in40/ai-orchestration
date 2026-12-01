@@ -83,60 +83,6 @@ coder/it-lead — 2G, frontend — 1500M. Хост: 22 GB, потолки одн
 хосте не работают — `status=226/NAMESPACE`, поэтому изоляция пользовательская, а
 не mount-namespace.
 
-## Продукт = один репозиторий (вариант A)
-
-Раньше у продукта было две копии: GitHub (откуда работает сервис) и «зеркало»
-на .187 (откуда кодер брал базу). Они разъехались — кодер писал по вчерашней
-копии, её `done` не попадало в рантайм, а ручное слияние откатывало сегодняшние
-фиксы. Теперь источник истины один.
-
-Разделение в таблице `products`:
-
-| поле | смысл |
-|---|---|
-| `work_url` | куда летят ветки и PR (обычно = `github_url`) |
-| `upstream_url` + `upstream_readonly` | чужой read-only реп: база = он, работа = наш форк |
-| `mirror_url` | легаси-копия на .187, используется, если GitHub не настроен |
-
-База для задачи: `upstream_url`, если продукт read-only, иначе `work_url`.
-
-Как выглядит приёмка задачи продукта:
-
-1. кодер собирает поверх **актуального** `work_url`;
-2. гейты (QA = свой pytest, security = по диффу) проходят;
-3. конвейер пушит ветку `task/<id>` и открывает **pull request** — в него же
-   попадает архив openspec-изменения, чтобы спеки и код мержились вместе;
-4. `done` ≠ «в проде»: мержит человек. После мержа — обычный деплой:
-   `git pull` + безопасный рестарт юнитов.
-
-```bash
-# где PR по задаче
-psql ... -c "select metadata->>'pr_url' from task_registry where task_id='...'"
-```
-
-⚠️ Синхронизация продукта в дерево задачи **аддитивна**: файлы, которых задача не
-касалась, не удаляются. Прежний `product_sync` затирал всё дерево деревом артефакта
-и однажды сократил зеркало платформы с 744 файлов до 25 (задача following на этой
-обрезанной базе падала на отсутствующем `ARTIFACTS_DIR`).
-
-## Очередь задач (MAX_CONCURRENT_TASKS)
-
-Тяжёлую фазу (сборка + гейты) может проходить ограниченное число задач сразу:
-
-```bash
-MAX_CONCURRENT_TASKS=1   # в .env; применяется после рестарта mcp-it-lead
-```
-
-Кому слота не хватило — ставится в `queued` с причиной и ждёт сама (в activity
-`queued_slot`, затем `slot_granted`). Ограничитель нужен потому, что каждая
-сборка поднимает свою пару opencode (serve или CLI-фолбэк) плюс QA-смоук, а хост
-двухъядерный: параллельные сборки душат друг друга, медленная попадает в
-`pipeline_stalled`, а дочерние процессы — в OOM.
-
-Если `mcp-it-lead` рестартует, задачи в `queued` считаются осиротевшими (поток
-жил внутри процесса) и уходят в `needs_revision` с объяснением — как и
-`in_progress`.
-
 ## Конфигурация
 Все настройки в `.env` (см. `.env.example`). Ключевые:
 - `LLM_PROVIDER_URL` / `LLM_MODEL` — мозг конвейера
@@ -243,23 +189,3 @@ mcp-web-ui-backend` → `start mcp-web-ui-watchdog`.
 конфиги — `.env`,
 `~/.config/opencode`, `/etc/nginx`. Пример полного бэкапа:
 `/root/backups/20261123-pre-open-hardening/RESTORE.md`.
-
-## Android-тулчейн (сборка APK)
-
-Состав и версии пинятся в `it-lead-mcp-server/build_environment/build-environment.json`
-(android-sdk 34 + gradle 8.7 с sha256). Корень тулчейна берётся из `MCP_TOOLCHAIN_DIR`
-в `.env`, абсолютных путей в коде нет.
-
-Установка на хост (идемпотентно, повторный запуск — no-op):
-
-```bash
-set -a; . ./.env; set +a
-bash it-lead-mcp-server/deploy/install_build_toolchain.sh   # SDK (если ещё не стоит)
-python3 -m pip install --no-deps -e it-lead-mcp-server       # или PYTHONPATH=it-lead-mcp-server
-PYTHONPATH=it-lead-mcp-server python3 -m build_environment.installer  # gradle: скачивание + sha256-проверка
-```
-
-Проверка: `$MCP_TOOLCHAIN_DIR/gradle/8.7/bin/gradle --version`; сборка APK —
-`build_environment.android_project.build_apk` (env: ANDROID_HOME, GRADLE_USER_HOME).
-Эмулятор выключен (`EMULATOR_ENABLED=false`): QA проверяет APK статически
-(zip + aapt2 badging + apksigner verify), запуск на устройстве — вне контура.

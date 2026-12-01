@@ -1,0 +1,19 @@
+// Minimal root build file for the hello-world fixture (no business logic).
+buildscript {
+    repositories {
+        google()
+        mavenCentral()
+    }
+    dependencies {
+        classpath "com.android.tools.build:gradle:8.1.4"
+    }
+}
+plugins {
+    id "com.android.application" version "8.1.4" apply false
+}
+allprojects {
+    // Nothing shared at the root: the android application module configures itself.
+}
+tasks.register("clean", Delete) {
+    delete rootProject.layout.buildDirectory
+}

@@ -656,7 +656,7 @@ def _push_tree(task_id: str, src_dir) -> dict:
                     f"results/{task_id}"],
                    cwd=str(local), capture_output=True)
     _sh.copytree(str(src_dir), str(dest))
-    for scaffold in ("MANIFEST.md", "AGENTS.md", ".need_info.json", ".build-base"):
+    for scaffold in ("MANIFEST.md", "AGENTS.md", ".need_info.json"):
         f = dest / scaffold
         if f.exists():
             f.unlink()
@@ -1426,21 +1426,6 @@ Overall project goal:
                         dst = ws / item.name
                         _sh.copytree(item, dst, dirs_exist_ok=True) if item.is_dir() \
                             else _sh.copy(item, dst)
-                    # remember WHICH commit this tree was seeded from: a restart
-                    # must not resume a workspace whose product base moved on
-                    # (seen: PR #24 carried a tree cloned before a merge and
-                    # its diff deleted 43 pinned dependencies). Product mirrors
-                    # only - the results repo HEAD moves with every task.
-                    try:
-                        if repo != results_repo_url():
-                            sha = subprocess.run(
-                                ["git", "-C", str(tmp), "rev-parse", "HEAD"],
-                                capture_output=True, text=True,
-                                timeout=15).stdout.strip()
-                            if sha:
-                                (ws / ".build-base").write_text(f"{repo}\n{sha}\n")
-                    except Exception:
-                        pass
                     _sh.rmtree(str(tmp), ignore_errors=True)
                 att = str(arguments.get("attachments_dir") or "").strip()
                 if att and os.path.isdir(att) and any(os.scandir(att)):
