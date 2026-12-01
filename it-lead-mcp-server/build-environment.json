@@ -1,0 +1,12 @@
+{
+  "name": "android-hello-world",
+  "components": [
+    "android-sdk",
+    "platform-34",
+    "build-tools",
+    "platform-tools"
+  ],
+  "toolchain_dir": "/var/lib/mcp-buildtoolchain",
+  "licenses_accepted": true,
+  "emulator_enabled": false
+}
