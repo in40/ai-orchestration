@@ -522,6 +522,55 @@ const AddTaskForm = ({
               </FormHelperText>
             </FormControl>
 
+            {/* Artifact kind: binary deliverables (APK/CLI/image) skip the web
+                gates; empty = resolve from the description keywords */}
+            <Box sx={{ display: 'flex', gap: 2 }}>
+              <FormControl fullWidth margin="dense" size="small">
+                <InputLabel>Тип артефакта</InputLabel>
+                <Select
+                  value={taskData.context?.artifact_kind || ''}
+                  label="Тип артефакта"
+                  onChange={(e) => setTaskData(prev => ({
+                    ...prev,
+                    context: {
+                      ...prev.context,
+                      artifact_kind: e.target.value || undefined,
+                      artifact_subtype: e.target.value === 'binary'
+                        ? prev.context?.artifact_subtype : undefined
+                    }
+                  }))}
+                >
+                  <MenuItem value="">— определить по описанию (по умолчанию веб-сервис)</MenuItem>
+                  <MenuItem value="web-service">веб-сервис (deploy + visual review)</MenuItem>
+                  <MenuItem value="binary">бинарный файл (APK / CLI / образ)</MenuItem>
+                </Select>
+              </FormControl>
+              {taskData.context?.artifact_kind === 'binary' && (
+                <FormControl fullWidth margin="dense" size="small">
+                  <InputLabel>Подтип</InputLabel>
+                  <Select
+                    value={taskData.context?.artifact_subtype || ''}
+                    label="Подтип"
+                    onChange={(e) => setTaskData(prev => ({
+                      ...prev,
+                      context: { ...prev.context, artifact_subtype: e.target.value || undefined }
+                    }))}
+                  >
+                    <MenuItem value="">— определить по дереву сборки</MenuItem>
+                    <MenuItem value="android-apk">android-apk</MenuItem>
+                    <MenuItem value="cli">cli</MenuItem>
+                    <MenuItem value="container-only">container-only</MenuItem>
+                  </Select>
+                </FormControl>
+              )}
+            </Box>
+            {taskData.context?.artifact_kind === 'binary' && (
+              <FormHelperText>
+                Стадии deploy / healthcheck / visual_review для такого типа не
+                вызываются; собранный файл публикуется ссылкой со sha256 и размером
+              </FormHelperText>
+            )}
+
             {/* Native attachments: photos shipped with the task (input/ in the coder workspace) */}
             <Box sx={{ mt: 1 }}>
               <Button

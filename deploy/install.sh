@@ -82,7 +82,7 @@ log "USE_POSTGRES=false - sqlite fallback (db_compat), skipping postgres setup"
 fi
 
 log "runtime dirs + nginx edge"
-mkdir -p "${SHOTS_DIR:-/var/www/shots}" /etc/nginx/mcp-deployments
+mkdir -p "${SHOTS_DIR:-/var/www/shots}" "${ARTIFACTS_DIR:-/var/www/artifacts}" /etc/nginx/mcp-deployments
 cp "$TARGET/deploy/nginx-edge.conf" /etc/nginx/conf.d/mcp-deployments.conf
 nginx -t && systemctl reload nginx
 

@@ -1,0 +1,10 @@
+# dependencies actually imported by the changed code paths
+# (artifact publishing: it-lead pipeline utils/handlers, web-ui backend, tests)
+pytest
+requests
+fastapi
+uvicorn
+pydantic
+pydantic-settings
+httpx
+websockets

@@ -181,6 +181,7 @@ MCP_GIT_REPO_URL=${MCP_GIT_REPO_URL:-}
 SECURE_SEARCH_URL=${SECURE_SEARCH_URL:-}
 HEADLESS_SHELL=$(command -v chromium || command -v chromium-browser || echo /usr/bin/chromium)
 SHOTS_DIR=/var/www/shots
+ARTIFACTS_DIR=/var/www/artifacts
 OPENCODE_SERVE_URL=http://127.0.0.1:4097
 OPENCODE_PASSWORD=${OC_PW}
 EOF

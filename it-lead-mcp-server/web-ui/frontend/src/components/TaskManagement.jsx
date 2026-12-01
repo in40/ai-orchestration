@@ -35,13 +35,14 @@ import {
   Link,
   Tooltip
 } from '@mui/material';
-import { Add as AddIcon, Edit as EditIcon, History as HistoryIcon, Delete as DeleteIcon, OpenInNew as OpenInNewIcon, Close as CloseIcon, Description as DescriptionIcon, Launch as LaunchIcon, Refresh as RefreshIcon, Build as BuildIcon, RestartAlt as RestartAltIcon, Visibility as VisibilityIcon, ContentCopy as CopyIcon, Archive as ArchiveIcon, Unarchive as UnarchiveIcon, StopCircle as StopIcon } from '@mui/icons-material';
+import { Add as AddIcon, Edit as EditIcon, History as HistoryIcon, Delete as DeleteIcon, OpenInNew as OpenInNewIcon, Close as CloseIcon, Description as DescriptionIcon, Launch as LaunchIcon, Refresh as RefreshIcon, Build as BuildIcon, RestartAlt as RestartAltIcon, Visibility as VisibilityIcon, ContentCopy as CopyIcon, Archive as ArchiveIcon, Unarchive as UnarchiveIcon, StopCircle as StopIcon, Download as DownloadIcon } from '@mui/icons-material';
 import axios from 'axios';
 
 // Import enhanced AddTaskForm component
 import AddTaskForm from './enhanced/AddTaskForm';
 import PageHeader from './PageHeader';
 
+import ArtifactBlock from './ArtifactBlock';
 // Native attachments shipped with the task (photos): thumbnails + download.
 const TaskAttachments = ({ taskId }) => {
   const [files, setFiles] = useState([]);
@@ -78,36 +79,6 @@ const TaskAttachments = ({ taskId }) => {
     </Box>
   );
 };
-
-class TableBoundary extends React.Component {
-  // One bad row must not blank the whole dashboard: without this, a render error
-  // anywhere in the table unmounts the app and the user sees a white page with
-  // no clue what broke.
-  constructor(props) {
-    super(props);
-    this.state = { err: null };
-  }
-  static getDerivedStateFromError(e) {
-    return { err: String((e && e.message) || e) };
-  }
-  componentDidCatch(e) {
-    console.error('tasks table failed to render', e);
-  }
-  render() {
-    if (this.state.err) {
-      return (
-        <Box sx={{ p: 2 }}>
-          <Typography color="error.main">Таблица задач не отрисовалась: {this.state.err}</Typography>
-          <Typography variant="caption" color="text.secondary">
-            Обнови страницу (Ctrl+F5). Если повторяется — этот текст ищет
-            разработчик в консоли браузера и в логе frontend-сервиса.
-          </Typography>
-        </Box>
-      );
-    }
-    return this.props.children;
-  }
-}
 
 const TaskManagement = () => {
   const [tasks, setTasks] = useState([]);
@@ -389,7 +360,7 @@ const TaskManagement = () => {
 
   // ---- triage: the board had 70+ rows and no way to see what needs a human ----
   const ATTENTION = ['awaiting_input', 'needs_revision', 'blocked', 'failed'];
-  const ACTIVE = ['in_progress', 'rework_in_progress', 'review', 'submitted', 'pending', 'queued'];
+  const ACTIVE = ['in_progress', 'rework_in_progress', 'review', 'submitted', 'pending'];
   const needsAttention = (t) => ATTENTION.includes(t.status);
   const isActive = (t) => ACTIVE.includes(t.status);
   // A blocked task is not an alarm: it waits on another task and wakes up by
@@ -404,15 +375,11 @@ const TaskManagement = () => {
     : view === 'active'
       ? (isActive(t) || t.status === 'blocked')
       : isAlarm(t);
-  const visibleTasks = tasks.filter(t => showArchived || !isArchived(t));
   const counts = {
-    // counted over what the board can actually show: counting archived rows here
-    // produced "Требуют внимания (1)" above an empty table
-    attention: visibleTasks.filter(isAlarm).length,
-    active: visibleTasks.filter(t => isActive(t) || t.status === 'blocked').length,
-    all: visibleTasks.length,
+    attention: tasks.filter(isAlarm).length,
+    active: tasks.filter(t => isActive(t) || t.status === 'blocked').length,
+    all: tasks.length,
   };
-  const hiddenByArchive = tasks.length - visibleTasks.length;
 
   const doArchive = async (task) => {
     const tid = tidOf(task);
@@ -624,7 +591,6 @@ const TaskManagement = () => {
                 />
               ))}
             </Box>
-            <TableBoundary>
             <TableContainer component={Paper}>
               <Table sx={{ minWidth: 650 }} aria-label="tasks table">
                 <TableHead>
@@ -639,19 +605,7 @@ const TaskManagement = () => {
                   </TableRow>
                 </TableHead>
                 <TableBody>
-                  {/* an empty table with a highlighted chip looks like a bug:
-                      say why it is empty */}
-                  {visibleTasks.filter(inView).length === 0 && (
-                    <TableRow>
-                      <TableCell colSpan={7} sx={{ color: 'text.secondary', py: 3 }}>
-                        {VIEW_LABELS[view]} — пусто.
-                        {hiddenByArchive > 0
-                          ? ` В архиве скрыто задач: ${hiddenByArchive} (сними галочку «архив»).`
-                          : ' Смени фильтр сверху.'}
-                      </TableCell>
-                    </TableRow>
-                  )}
-                  {visibleTasks.filter(inView)
+                  {tasks.filter(t => (showArchived || !isArchived(t)) && inView(t))
                     .sort((a, b) => rank(a) - rank(b)
                       || String(b.updated_at || '').localeCompare(String(a.updated_at || '')))
                     .map((task) => (
@@ -698,7 +652,6 @@ const TaskManagement = () => {
                             task.status === 'completed' || task.status === 'done' ? 'success' : 
                             task.status === 'in-progress' || task.status === 'in_progress' ? 'info' : 
                             task.status === 'awaiting_input' ? 'warning' : 
-                            task.status === 'queued' ? 'warning' :
                             task.status === 'pending' ? 'warning' : 'default'
                           } 
                         />
@@ -841,7 +794,6 @@ const TaskManagement = () => {
                 </TableBody>
               </Table>
             </TableContainer>
-            </TableBoundary>
           </CardContent>
         </Card>
       </Grid>
@@ -1059,6 +1011,8 @@ const TaskManagement = () => {
                 );
               })()}
 
+              <ArtifactBlock artifact={selectedTaskHistory.artifact} copyText={copyText} />
+
               {selectedTaskHistory.screenshots?.length > 0 && (
                 <Box sx={{ mb: 2 }}>
                   <Typography variant="subtitle1" gutterBottom>Render</Typography>
@@ -1086,7 +1040,7 @@ const TaskManagement = () => {
                         borderLeft: 4,
                         borderColor:
                           String(ev.event).endsWith('_error') || String(ev.detail).includes('FAIL') ? 'error.main' :
-                          ['agent_done', 'qa_gate', 'security_gate', 'deploy_done'].includes(ev.event) ? 'success.main' :
+                          ['agent_done', 'qa_gate', 'security_gate', 'deploy_done', 'artifact_published'].includes(ev.event) ? 'success.main' :
                           ['agent_call', 'deploy', 'file_generated'].includes(ev.event) ? 'info.main' : 'grey.400'
                       }}
                     >

@@ -1382,6 +1382,18 @@ class ExtendedItLeadServerHandlers:
                             md = json.loads(md)
                         except Exception:
                             md = {}
+                    # binary artifact (artifact_kind=binary): url + sha256 +
+                    # size, published by the pipeline into ARTIFACTS_DIR
+                    _artifact = None
+                    if isinstance(md, dict) and md.get("artifact_url"):
+                        _artifact = {
+                            "kind": md.get("artifact_kind"),
+                            "subtype": md.get("artifact_subtype") or None,
+                            "filename": md.get("artifact_filename"),
+                            "url": md.get("artifact_url"),
+                            "sha256": md.get("artifact_sha256"),
+                            "size": md.get("artifact_size"),
+                        }
                     result = {
                         "task_id": task_id,
                         "title": task.get("title", ""),
@@ -1399,6 +1411,7 @@ class ExtendedItLeadServerHandlers:
                         "activity": activity,
                         "pending_permission": md.get("pending_permission"),
                         "screenshots": md.get("screenshots"),
+                        "artifact": _artifact,
                         "total_status_changes": len(history_entries)
                     }
                     

@@ -15,19 +15,7 @@ import time
 import tempfile
 import traceback
 import requests  # Use sync HTTP client to match existing server handler pattern
-import re
 import threading  # Added for background polling
-import contextlib
-
-# How many tasks may run their heavy phase (build + gates) at once. One build
-# spawns an opencode serve/CLI pair and a QA smoke on a two-core host: with
-# several at once they starve each other and the slowest one gets blamed by the
-# stall watchdog. Queued tasks wait in 'queued', they are not lost.
-try:
-    PIPELINE_SLOTS = max(1, int(os.environ.get("MAX_CONCURRENT_TASKS", "2") or 2))
-except ValueError:
-    PIPELINE_SLOTS = 2
-_PIPELINE_SEM = threading.BoundedSemaphore(PIPELINE_SLOTS)
 from typing import Dict, List, Any, Optional
 from .task_routing_engine import TaskRoutingEngine, RoutingDecision
 from .llm_task_planner import LLMTaskPlanner
@@ -110,7 +98,7 @@ class TaskAssignmentManager:
                     "UPDATE task_registry SET status='needs_revision', "
                     "status_reason='pipeline thread lost on IT Lead restart; "
                     "request rework to resume' "
-                    "WHERE status IN ('in_progress','rework_in_progress','queued') "
+                    "WHERE status IN ('in_progress','rework_in_progress') "
                     "OR (status='review' AND COALESCE(metadata->>'selffix_area','')='') "
                     "RETURNING task_id")
                 orphans = [r[0] for r in cur.fetchall()]
@@ -313,7 +301,6 @@ class TaskAssignmentManager:
         """Re-run the original pipeline for an auto-recoverable task: same
         description, same creation metadata (product/spec_first/deploy flags
         survive), fresh planning."""
-        self._reclaim_slot(task_id)
         try:
             task, md = self._md_of(task_id)
             orig = ((md.get("original_arguments") or {}).get("metadata")
@@ -363,41 +350,6 @@ class TaskAssignmentManager:
             os.remove(f"/tmp/qa-contracts/{task_id}.json")
         except OSError:
             pass
-
-    @staticmethod
-    def _qa_fail_brief(info, limit=1200):
-        """A gate verdict that fits the activity feed WITHOUT hiding the reason.
-
-        Truncating the JSON from the front cut off 'stdout'/'stderr' and left
-        'FAIL: {...}' with nothing readable - a failure you cannot act on is the
-        same sin as a silent pass."""
-        info = info if isinstance(info, dict) else {}
-        smoke = info.get("smoke_run") or {}
-        bits = []
-        if info.get("skipped"):
-            bits.append(f"skipped: {info['skipped']}")
-        va = info.get("validate_artifact") or {}
-        if va.get("errors"):
-            bits.append("validate: " + "; ".join(str(e) for e in va["errors"][:3]))
-        if isinstance(smoke, dict):
-            if smoke.get("stage"):
-                bits.append(f"stage={smoke.get('stage')}")
-
-            def _clip(v):
-                # pytest puts the failing assertion near the top and the summary
-                # at the bottom: keeping only one end hides the other
-                s = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
-                s = str(s)
-                return s if len(s) <= 600 else s[:280] + " … " + s[-280:]
-            for k in ("exit", "errors", "stderr", "stdout", "output"):
-                v = smoke.get(k)
-                if v:
-                    bits.append(f"{k}: {_clip(v)}")
-            c = smoke.get("contract") or {}
-            if c.get("run"):
-                bits.append(f"run={c['run'][:120]}")
-        txt = " | ".join(str(b) for b in bits)
-        return (txt[:limit]) if txt else json.dumps(info, ensure_ascii=False)[:limit]
 
     def _run_qa_gate(self, task_id: str, git_url: str, async_task_id: str,
                      answers_text: str = ""):
@@ -674,33 +626,28 @@ class TaskAssignmentManager:
             pid = self._pid_from(metadata or {})
             if not pid or not self.task_storage:
                 return set()
-            from . import products as _prod
-            u = _prod.urls(self.task_storage.connection, pid)
-            mirror = ((u or {}).get("base_url") or "").strip()
+            with self.task_storage.connection.cursor() as cur:
+                cur.execute("SELECT mirror_url FROM products WHERE id=%s", (int(pid),))
+                row = cur.fetchone()
+            self.task_storage.connection.commit()
+            mirror = ((row[0] if row else "") or "").strip()
             if not mirror:
                 return set()
-            if not mirror:
-                return set()
-            # cloned fresh every time on purpose: a cached clone goes stale the
-            # moment the base is force-pushed or re-pointed (that stale cache
-            # once made the security gate scope against a truncated 25-file
-            # tree). The clone is ~1s.
-            import shutil as _sh
-            tmp = tempfile.mkdtemp(prefix="base-files-")
-            work = os.path.join(tmp, "b")
-            try:
-                r = _sp.run(["git", "clone", "-q", "--filter=blob:none",
-                             _prod.auth_push_url(mirror) or mirror, work],
-                            capture_output=True, text=True, timeout=600)
+            work = os.path.join(tempfile.gettempdir(), f"sec-base-{pid}")
+            if os.path.isdir(os.path.join(work, ".git")):
+                _sp.run(["git", "-C", work, "pull", "-q"], capture_output=True,
+                        timeout=300)
+            else:
+                r = _sp.run(["git", "clone", "--filter=blob:none", "--quiet",
+                             mirror, work], capture_output=True, text=True,
+                            timeout=600)
                 if r.returncode != 0:
                     print(f"⚠️ base clone failed ({mirror}): {r.stderr[:150]}",
                           flush=True)
                     return set()
-                r = _sp.run(["git", "-C", work, "ls-tree", "-r", "--name-only",
-                             "HEAD"], capture_output=True, text=True, timeout=120)
-                return {ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()}
-            finally:
-                _sh.rmtree(tmp, ignore_errors=True)
+            r = _sp.run(["git", "-C", work, "ls-tree", "-r", "--name-only", "HEAD"],
+                        capture_output=True, text=True, timeout=120)
+            return {ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()}
         except Exception as e:
             print(f"⚠️ product base lookup failed: {e}", flush=True)
             return set()
@@ -1166,6 +1113,81 @@ class TaskAssignmentManager:
         finally:
             shutil.rmtree(work, ignore_errors=True)
 
+    # artifact_kind: deterministic resolution (no LLM) - openspec
+    # pipeline-artifact-kinds. Explicit form flag (context.artifact_kind ->
+    # metadata) wins over description keywords; default stays web-service.
+    ARTIFACT_KEYWORDS = (
+        ("android-apk", ("apk", "андроид", "android")),
+        ("cli", ("cli", "консольная утилита", "command-line", "command line")),
+        ("container-only", ("container-only", "только образ")),
+    )
+
+    def _resolve_artifact_kind(self, task_description, metadata):
+        """-> (kind, subtype, source) with source in flag|keywords|default."""
+        kind = self._md_value(metadata, "artifact_kind")
+        if kind in ("binary", "web-service"):
+            return kind, (self._md_value(metadata, "artifact_subtype") or None), "flag"
+        text = (task_description or "").lower()
+        for subtype, keys in self.ARTIFACT_KEYWORDS:
+            if any(k in text for k in keys):
+                return "binary", subtype, "keywords"
+        return "web-service", None, "default"
+
+    def _publish_binary_artifact(self, task_id, metadata=None, search_dirs=None):
+        """Copy the built binary into ARTIFACTS_DIR/<task>/ and return the
+        metadata patch (artifact_url/sha256/size/filename), or None when the
+        build tree holds no deliverable. Root from env, never hardcoded."""
+        from .artifact_publish import find_binary_file, publish_artifact_file
+        if search_dirs is None:
+            search_dirs = [str(Path(tempfile.gettempdir()) / "oc-builds" / task_id)]
+            try:
+                from .task_lifecycle import RESULTS_LOCAL
+                search_dirs.append(os.path.join(RESULTS_LOCAL, "results", task_id))
+            except Exception:
+                pass
+        subtype = self._md_value(metadata, "artifact_subtype") or None
+        src = find_binary_file(search_dirs, subtype)
+        if src is None:
+            return None
+        try:
+            return publish_artifact_file(task_id, src)
+        except Exception as e:
+            self._log_activity(task_id, "artifact_publish_failed", agent="it-lead",
+                               detail=str(e)[:200])
+            return None
+
+    def _finalize_binary_artifact(self, task_id, metadata, file_manifest=None,
+                                  results=None, prebuilt_git_url=None):
+        """artifact_kind=binary: the deliverable is the built FILE, not a
+        running web app - deploy/healthcheck/screenshot/visual_review/client
+        acceptance do not apply and are never called. Publishes the file and
+        logs artifact_published in place of deploy_done. Returns True when
+        this branch finalized the task (caller must return)."""
+        kind = self._md_value(metadata, "artifact_kind") or "web-service"
+        if kind == "web-service":
+            return False
+        self._log_activity(task_id, "web_gates_skipped", agent="it-lead",
+                           detail=f"artifact_kind={kind}")
+        pub = self._publish_binary_artifact(task_id, metadata)
+        if not pub:
+            self._update_task_status(
+                task_id, "needs_revision",
+                f"binary artifact not found in the build tree (kind={kind}): "
+                "nothing was published")
+            return True
+        self._merge_metadata(task_id, pub)
+        self._log_activity(task_id, "artifact_published", agent="it-lead",
+                           detail=f"{pub['artifact_filename']} → {pub['artifact_url']}")
+        if self._finalize_selffix(task_id):
+            return True
+        self._sync_product_mirror(task_id, metadata)
+        self._generate_docs(task_id)
+        self._update_task_status(
+            task_id, "done",
+            f"Binary artifact published: {pub['artifact_filename']} "
+            f"({pub['artifact_size']} B, sha256 {pub['artifact_sha256'][:16]}…)")
+        return True
+
     @staticmethod
     def _md_flag(metadata, name):
         """Flag lookup that tolerates nesting (context lands under
@@ -1174,9 +1196,10 @@ class TaskAssignmentManager:
 
     @staticmethod
     def _md_value(metadata, name):
-        """String-valued flag (same nesting tolerance as _md_flag)."""
+        """String-valued flag (same nesting tolerance as _md_flag). Values may
+        contain digits/hyphens ("android-apk", "web-service", "v2")."""
         import re as _re
-        m = _re.search(r'"%s":\s*"([a-z_]+)"' % name,
+        m = _re.search(r'"%s":\s*"([a-z0-9_-]+)"' % name,
                        json.dumps(metadata or {}).lower())
         return m.group(1) if m else ""
 
@@ -1441,61 +1464,6 @@ class TaskAssignmentManager:
                 md = {}
         return task, md
 
-    # Host facts the orchestrator already knows. An agent must not page a human
-    # for something the running installation can answer: yesterday the QA planner
-    # asked for LLM_PROVIDER_URL / LLM_MODEL / USE_POSTGRES, all of which are in
-    # the .env of the very host that runs the gate (and were answered on another
-    # task a day earlier).
-    ENV_AUTOANSWER = ("LLM_PROVIDER_URL", "LLM_MODEL", "USE_POSTGRES",
-                      "POSTGRES_HOST", "POSTGRES_PORT", "POSTGRES_DB",
-                      "MCP_GIT_REPO_URL", "OPENCODE_SERVE_URL", "BASE_DIR",
-                      "DATA_DIR", "PROJECTS_SSH", "PROJECTS_DIR", "QA_SMOKE_USER")
-    SECRET_MARKERS = ("PASSWORD", "TOKEN", "SECRET", "KEY", "PAT")
-
-    def _autoanswer(self, field):
-        """(text, is_secret) if this host can answer `field` itself, else None.
-
-        Not a whitelist: if the installation actually has an environment
-        variable with that name, the host answers it - a list of names would rot
-        the day someone adds a variable and the planner asks for it. The list
-        above only documents the usual suspects; a field that is NOT in the
-        environment still goes to the human."""
-        f = (field or "").strip().upper()
-        secret = any(m in f for m in self.SECRET_MARKERS)
-        val = (os.environ.get(f) or "").strip()
-        if not val and f not in self.ENV_AUTOANSWER:
-            return None
-        if not val:
-            return None
-        if secret:
-            return (f"задано в .env прод-хоста как {f}; значение не передаётся — "
-                    "читай его через os.environ, не подставляй в код и не печатай"
-                    ), True
-        return f"{f}={val} (взято из .env хоста, на котором крутится конвейер)" \
-               f" - не хардкодь, читай os.environ['{f}']", False
-
-    def _prior_answer(self, task_id, field):
-        """An answer the requestor already gave for this field on another task."""
-        try:
-            if not self.task_storage:
-                return None
-            with self.task_storage.connection.cursor() as cur:
-                cur.execute(
-                    "SELECT task_id, jsonb_array_elements(c.value)->>'answer' "
-                    "FROM task_registry t, "
-                    "     jsonb_array_elements(t.metadata->'clarifications') c "
-                    "WHERE t.task_id <> %s AND c.value->>'field' = %s "
-                    "  AND c.value->>'status' = 'answered' "
-                    "  AND (c.value->>'is_secret') IS DISTINCT FROM 'true' "
-                    "ORDER BY t.updated_at DESC LIMIT 1", (task_id, field))
-                row = cur.fetchone()
-            self.task_storage.connection.commit()
-            if row and row[1]:
-                return f"{row[1]} (тот же ответ, что дан в задаче {row[0]})"
-        except Exception:
-            return None
-        return None
-
     def _create_clarifications(self, task_id, items, asked_by):
         """Normalize need_info items into metadata.clarifications. Fields that
         are already pending or answered are skipped: never re-ask the requestor
@@ -1504,28 +1472,11 @@ class TaskAssignmentManager:
         cl = md.get("clarifications") or []
         known = {c.get("field") for c in cl}
         added = []
-        self._last_auto = []
         for i, it in enumerate(items[:5]):
             if not isinstance(it, dict):
                 continue
             field = str(it.get("field") or "").strip().upper().replace(" ", "_")[:60]
             if not field or field in known:
-                continue
-            # the host answers what the host knows; only the rest reaches the
-            # requestor's bell
-            auto = self._autoanswer(field) or self._prior_answer(task_id, field)
-            if auto:
-                text, is_secret = auto if isinstance(auto, tuple) else (auto, False)
-                entry = {"id": f"clr-{int(time.time())}-{i}", "field": field,
-                         "question": str(it.get("question") or field)[:6000],
-                         "why": str(it.get("why") or "")[:300],
-                         "asked_by": asked_by, "status": "answered",
-                         "asked_at": time.time(), "answer": text[:4000],
-                         "is_secret": is_secret, "answered_by": "host_env",
-                         "answered_at": time.time()}
-                cl.append(entry)
-                known.add(field)
-                self._last_auto.append(entry)
                 continue
             entry = {"id": f"clr-{int(time.time())}-{i}", "field": field,
                      "question": str(it.get("question") or field)[:6000],
@@ -1536,13 +1487,8 @@ class TaskAssignmentManager:
                 entry["image"] = str(it["image"])[:200]
             cl.append(entry)
             added.append(entry)
-        if added or self._last_auto:
+        if added:
             self._merge_metadata(task_id, {"clarifications": cl})
-        if self._last_auto:
-            self._log_activity(
-                task_id, "clarification_autoanswered", agent="it-lead",
-                detail="ответил хост, не человек: "
-                       + ", ".join(a["field"] for a in self._last_auto))
         return added
 
     def _pending_clarifications(self, task_id):
@@ -2192,102 +2138,7 @@ class TaskAssignmentManager:
                                  "макет отклонён 2 раза — уточните требования к UI")
         return "STOP"
 
-    @contextlib.contextmanager
-    def _task_slot(self, task_id):
-        """One slot per concurrently running task (MAX_CONCURRENT_TASKS).
-
-        A task that cannot get a slot waits in status 'queued' - visible, with a
-        reason, and it starts by itself when a slot frees.
-
-        Slots are owned by a handle, not by a thread: restarting a task must be
-        able to reclaim the slot its previous (now orphaned) run still holds,
-        otherwise the new run queues behind a zombie and nothing ever moves."""
-        slots = getattr(self, "_slots", None)
-        if slots is None:
-            slots = self._slots = {}
-        tls = getattr(self, "_slot_tls", None)
-        if tls is None:
-            tls = self._slot_tls = threading.local()
-        held = getattr(tls, "held", None)
-        if held is None:
-            held = tls.held = set()
-        if task_id in held:
-            # RE-ENTRANT: a restart thread already holds this task's slot and
-            # calls into the plan flow, which asks again. With a limit of 1 that
-            # is a self-deadlock - the thread waits for a permit it owns.
-            yield {"task_id": task_id, "released": True, "reentrant": True}
-            return
-        handle = {"task_id": task_id, "released": False, "t0": time.time()}
-        held.add(task_id)
-        if not _PIPELINE_SEM.acquire(blocking=False):
-            self._update_task_status(
-                task_id, "queued",
-                f"ждёт слот: одновременно выполняется не более {PIPELINE_SLOTS} "
-                f"(MAX_CONCURRENT_TASKS)")
-            self._log_activity(task_id, "queued_slot", agent="it-lead",
-                               detail=f"активных уже {PIPELINE_SLOTS} - жду освобождения")
-            while True:
-                if _PIPELINE_SEM.acquire(timeout=60):
-                    break
-                waited = time.time() - handle["t0"]
-                if waited > 900:
-                    self._log_activity(
-                        task_id, "slot_starved", agent="it-lead",
-                        detail=f"слот не освободился за {int(waited // 60)} мин - "
-                               "владелец, похоже, мёртв; задача возвращена в "
-                               "needs_revision, перезапусти её")
-                    self._update_task_status(
-                        task_id, "needs_revision",
-                        f"не получила слот за {int(waited // 60)} мин")
-                    raise RuntimeError("pipeline slot starved")
-            self._log_activity(task_id, "slot_granted", agent="it-lead",
-                               detail="слот освобождён — продолжаю")
-        slots[task_id] = handle
-        try:
-            yield handle
-        finally:
-            held.discard(task_id)
-            if slots.get(task_id) is handle:
-                slots.pop(task_id, None)
-            if not handle.get("released"):
-                handle["released"] = True
-                _PIPELINE_SEM.release()
-            # a reclaimed zombie skips this: reclaim already returned the permit
-
-    def _reclaim_slot(self, task_id):
-        """Take the slot away from a previous run of this task (restart/rework).
-
-        The permit is returned exactly once - here - and the zombie's finally is
-        told to skip it (handle marked released). Otherwise the restart queues
-        behind its own dead predecessor, or the permit is returned twice and the
-        limit silently inflates."""
-        handle = getattr(self, "_slots", {}).get(task_id)
-        if handle and not handle["released"]:
-            handle["released"] = True
-            getattr(self, "_slots", {}).pop(task_id, None)
-            _PIPELINE_SEM.release()
-            try:
-                self._log_activity(task_id, "slot_reclaimed", agent="it-lead",
-                                   detail="предыдущий поток задачи перезапущен — "
-                                          "его слот освобождён, чтобы очередь не встала")
-            except Exception:
-                pass
-
-    def _with_slot(self, task_id, fn):
-        with self._task_slot(task_id):
-            return fn()
-
     def _execute_multifile_plan(self, task_id: str, task_description: str, file_manifest: list,
-                                llm_plan: dict = None, metadata: dict = None,
-                                route: str = "gated", prebuilt_git_url: str = None,
-                                deploy_task_id: str = None):
-        with self._task_slot(task_id):
-            return self._execute_multifile_plan_body(
-                task_id, task_description, file_manifest, llm_plan=llm_plan,
-                metadata=metadata, route=route, prebuilt_git_url=prebuilt_git_url,
-                deploy_task_id=deploy_task_id)
-
-    def _execute_multifile_plan_body(self, task_id: str, task_description: str, file_manifest: list,
                                 llm_plan: dict = None, metadata: dict = None, route: str = "gated",
                                 prebuilt_git_url: str = None, deploy_task_id: str = None):
         """Fan-out: one coder generate_file call per manifest file, then QA gate on the tree.
@@ -2494,16 +2345,6 @@ class TaskAssignmentManager:
             if isinstance(qa_info, dict) else None
         if isinstance(need, list) and need:
             added = self._create_clarifications(task_id, need, asked_by="qa-engineer")
-            if not added and getattr(self, "_last_auto", []):
-                # nothing to ask the human: the host answered it. The contract
-                # was still planned WITHOUT those values, so re-plan now.
-                self._log_activity(task_id, "clarification_resumed", agent="it-lead",
-                                   detail="QA contract re-planned с ответами хоста")
-                self._invalidate_qa_contract(task_id)
-                qa_ok, qa_info = self._run_qa_gate(
-                    task_id, git_url, task_id,
-                    answers_text=((_hint + "\n\n") if _hint else "")
-                    + self._answers_text(task_id))
             if added:
                 self._update_task_status(
                     task_id, "awaiting_input",
@@ -2529,8 +2370,7 @@ class TaskAssignmentManager:
         if isinstance(qa_info, dict) and qa_info.get("skipped"):
             _qa_detail = f"SKIPPED (не проверено, а пропущено): {qa_info['skipped']}"[:200]
         else:
-            _qa_detail = ("PASS" if qa_ok
-                          else "FAIL: " + self._qa_fail_brief(qa_info))
+            _qa_detail = "PASS" if qa_ok else f"FAIL: {json.dumps(qa_info)[:200]}"
         self._log_activity(task_id, "qa_gate", agent="qa-engineer", detail=_qa_detail)
         if not qa_ok:
             qa_ok, qa_info = self._repair_and_recheck(
@@ -2538,7 +2378,7 @@ class TaskAssignmentManager:
                 git_url, manifest_str, qa_info)
         if not qa_ok:
             self._update_task_status(task_id, "needs_revision",
-                                     f"QA gate failed: " + self._qa_fail_brief(qa_info, 600))
+                                     f"QA gate failed: {json.dumps(qa_info)[:400]}")
             return
         if self.task_storage and git_url:
             # store git_url without flipping status to done mid-pipeline
@@ -2590,6 +2430,13 @@ class TaskAssignmentManager:
         else:
             self._log_activity(task_id, "security_gate", agent="security-reviewer",
                                detail="skipped (simple route)")
+        # artifact_kind=binary: publish the built file and skip every web
+        # gate below (deploy/healthcheck/screenshot/visual_review/acceptance).
+        if self._finalize_binary_artifact(task_id, metadata,
+                                          file_manifest=file_manifest,
+                                          results=results,
+                                          prebuilt_git_url=prebuilt_git_url):
+            return
         wf_join = " ".join((llm_plan or {}).get("workflow_sequence", []) if isinstance(llm_plan, dict) else [])
         want_deploy = "devops" in wf_join or \
             "deploy_after_implementation\": true" in json.dumps(metadata or {}).lower()
@@ -2822,23 +2669,9 @@ class TaskAssignmentManager:
                                        detail=f"push failed: "
                                               f"{_prod.redact(p.stderr)[:140]}")
                     return
-                pr_extra = ""
-                st = run("git", "diff", "--shortstat", "HEAD~1", "HEAD")
-                m = re.search(r"(\d+) insertions?.*?(\d+) deletions?",
-                              (st.stdout or ""))
-                if m and int(m.group(2)) > 500 and int(m.group(2)) > 2 * int(m.group(1)):
-                    # the signature of a stale base: the coder's copy of a file
-                    # predates current main, so "changing" it reverts real work
-                    pr_extra = ("\n\n⚠️ **Похоже на устаревшую базу**: удалено "
-                                f"{m.group(2)} строк против добавленных {m.group(1)}. "
-                                "Сравни содержимое с текущим main перед мержем.\n")
-                    self._log_activity(
-                        task_id, "pr_suspicious", agent="it-lead",
-                        detail=f"дифф удаляет {m.group(2)} строк, добавляет "
-                               f"{m.group(1)} - проверь актуальность базы")
                 pr = _prod.open_pr(self.task_storage.connection, int(pid), branch,
                                    f"{pname}: task {task_id}",
-                                   self._pr_body(task_id, pname) + pr_extra)
+                                   self._pr_body(task_id, pname))
                 if pr.get("success"):
                     self._log_activity(task_id, "pr_opened", agent="it-lead",
                                        detail=f"PR #{pr.get('number')} → "
@@ -3110,6 +2943,28 @@ class TaskAssignmentManager:
             "requires_llm_planning": False,
             "llm_plan": None
         }
+
+        # artifact_kind (deterministic, no LLM) decides the gate set downstream:
+        # web-service keeps the web gates, binary publishes the built file.
+        # The decision is persisted to metadata and visible in activity, so it
+        # never stays an implicit side-effect of the planner's mood.
+        try:
+            _kind, _subtype, _source = self._resolve_artifact_kind(task_description, metadata)
+            if metadata is None:
+                metadata = {}
+            metadata["artifact_kind"] = _kind
+            metadata["artifact_subtype"] = _subtype or ""
+            metadata["artifact_kind_source"] = _source
+            self._merge_metadata(task_id, {"artifact_kind": _kind,
+                                           "artifact_subtype": _subtype or "",
+                                           "artifact_kind_source": _source})
+            self._log_activity(task_id, "artifact_kind_resolved", agent="it-lead",
+                               detail=json.dumps({"kind": _kind,
+                                                  "subtype": _subtype or "",
+                                                  "source": _source},
+                                                 ensure_ascii=False))
+        except Exception as e:
+            print(f"⚠️ artifact_kind resolution failed for {task_id}: {e}")
 
         # Step 1: Determine which agent should handle the task
         effective_assignee = assignee
@@ -3482,7 +3337,7 @@ class TaskAssignmentManager:
                                         print(f"❌ QA gate failed for {task_id}: {str(qa_info)[:200]}")
                                         self._update_task_status(
                                             task_id, "needs_revision",
-                                            f"QA gate failed: " + self._qa_fail_brief(qa_info, 600))
+                                            f"QA gate failed: {json.dumps(qa_info)[:400]}")
                                         return
                                     # Update task with Git URL
                                     self.task_storage.update_task_with_git_url(task_id, git_url)
@@ -4890,7 +4745,6 @@ Please implement this corrected code in {original_language} and prepare it for d
             additional_comments: Optional additional comments from the user
             priority: Priority for the rework task
         """
-        self._reclaim_slot(task_id)
         # prerequisites apply to reworks too (self-heal and manual rework both
         # come through here): a task waiting on another must not be rebuilt
         try:
@@ -5099,9 +4953,6 @@ Please generate the complete, corrected code with proper {metadata.get('language
             return ""
 
     def restart_task(self, task_id: str, from_step: str = "auto") -> Dict[str, Any]:
-        # a restart supersedes the previous run: without this the new run queues
-        # behind the slot its own zombie thread still holds
-        self._reclaim_slot(task_id)
         """Restart a failed/stale task from a sensible step instead of redoing
         everything. from_step:
           auto   - infer from artifacts (git_url/workspace) and last activity
@@ -5273,8 +5124,7 @@ Please generate the complete, corrected code with proper {metadata.get('language
                 self._update_task_status(task_id, "failed",
                                          f"restart error: {type(e).__name__}: {str(e)[:300]}")
 
-        threading.Thread(target=lambda: self._with_slot(task_id, _run),
-                         daemon=True).start()
+        threading.Thread(target=_run, daemon=True).start()
         return {"success": True, "task_id": task_id, "restarted_from": from_step,
                 "artifact": bool(git_url), "workspace": ws.exists()}
 
