@@ -133,6 +133,23 @@ def test_reclaimed_zombie_does_not_free_an_extra_slot():
         ta._PIPELINE_SEM.release()
 
 
+def test_same_thread_may_reenter_its_own_slot():
+    """A restart thread holds the slot and calls the plan flow, which asks again.
+    Without re-entrancy it waits for a permit it owns - deadlock at limit 1."""
+    _set_slots(1)
+    m = _Mgr()
+    log = []
+    with m._task_slot("t"):
+        with m._task_slot("t"):          # nested, same task, same thread
+            log.append("inner")
+        log.append("outer")
+    assert log == ["inner", "outer"]
+    # and the permit came back exactly once
+    assert ta._PIPELINE_SEM.acquire(blocking=False)
+    ta._PIPELINE_SEM.release()
+    _set_slots(1)
+
+
 def test_slot_is_released_even_when_the_body_raises():
     _set_slots(1)
     m = _Mgr()

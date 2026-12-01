@@ -2205,7 +2205,20 @@ class TaskAssignmentManager:
         slots = getattr(self, "_slots", None)
         if slots is None:
             slots = self._slots = {}
+        tls = getattr(self, "_slot_tls", None)
+        if tls is None:
+            tls = self._slot_tls = threading.local()
+        held = getattr(tls, "held", None)
+        if held is None:
+            held = tls.held = set()
+        if task_id in held:
+            # RE-ENTRANT: a restart thread already holds this task's slot and
+            # calls into the plan flow, which asks again. With a limit of 1 that
+            # is a self-deadlock - the thread waits for a permit it owns.
+            yield {"task_id": task_id, "released": True, "reentrant": True}
+            return
         handle = {"task_id": task_id, "released": False, "t0": time.time()}
+        held.add(task_id)
         if not _PIPELINE_SEM.acquire(blocking=False):
             self._update_task_status(
                 task_id, "queued",
@@ -2233,6 +2246,7 @@ class TaskAssignmentManager:
         try:
             yield handle
         finally:
+            held.discard(task_id)
             if slots.get(task_id) is handle:
                 slots.pop(task_id, None)
             if not handle.get("released"):
