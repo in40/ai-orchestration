@@ -99,10 +99,12 @@ def test_resolve_artifact_kind_flag_wins():
 
 def test_resolve_artifact_kind_keywords_and_default():
     m = _mgr()
+    # keywords are a suggestion only: mentioning 'apk' in prose must NOT flip
+    # a task to binary (two platform tasks died at finalization this way)
     assert m._resolve_artifact_kind("Собери apk для андроида", {}) == \
-        ("binary", "android-apk", "keywords")
+        ("web-service", "android-apk", "suggested")
     assert m._resolve_artifact_kind("нужна консольная утилита", {}) == \
-        ("binary", "cli", "keywords")
+        ("web-service", "cli", "suggested")
     assert m._resolve_artifact_kind("сделай лендинг", {}) == \
         ("web-service", None, "default")
 

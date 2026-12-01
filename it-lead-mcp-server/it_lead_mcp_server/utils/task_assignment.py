@@ -1223,14 +1223,20 @@ class TaskAssignmentManager:
     )
 
     def _resolve_artifact_kind(self, task_description, metadata):
-        """-> (kind, subtype, source) with source in flag|keywords|default."""
+        """-> (kind, subtype, source) with source in flag|keywords|default.
+
+        Keywords are a SUGGESTION only, never a switch: platform tasks that
+        merely mention 'apk' in prose (the zip-publishing task, the toolchain
+        task) were misclassified as binary and died at finalization demanding
+        an APK in the tree. A task goes binary only when the requestor set the
+        explicit flag; otherwise we log what was guessed and stay web-service."""
         kind = self._md_value(metadata, "artifact_kind")
         if kind in ("binary", "web-service"):
             return kind, (self._md_value(metadata, "artifact_subtype") or None), "flag"
         text = (task_description or "").lower()
         for subtype, keys in self.ARTIFACT_KEYWORDS:
             if any(k in text for k in keys):
-                return "binary", subtype, "keywords"
+                return "web-service", subtype, "suggested"
         return "web-service", None, "default"
 
     def _publish_binary_artifact(self, task_id, metadata=None, search_dirs=None):
