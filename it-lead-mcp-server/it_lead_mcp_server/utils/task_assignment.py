@@ -1285,7 +1285,7 @@ class TaskAssignmentManager:
     def _md_value(metadata, name):
         """String-valued flag (same nesting tolerance as _md_flag)."""
         import re as _re
-        m = _re.search(r'"%s":\s*"([a-z_]+)"' % name,
+        m = _re.search(r'"%s":\s*"([a-z_-]+)"' % name,
                        json.dumps(metadata or {}).lower())
         return m.group(1) if m else ""
 
