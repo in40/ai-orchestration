@@ -1,134 +1,207 @@
-"""Idempotent installer for the declared build environment.
+"""Installer for pinned build-environment components (gradle).
 
-install_recipe():
-  1. checks host feasibility (NeedsRevisionError on impossible requirements),
-  2. no-ops when the install marker already matches the recipe,
-  3. otherwise "installs" the Android SDK components under the env-provided
-     toolchain root (never /tmp), accepts licenses explicitly, and writes
-     the marker so a repeat run is a no-op.
-
-Real downloads are performed by deploy/install_build_toolchain.sh on hosts;
-this module keeps the same contract (marker + cache) and shells out through
-a runner callable so tests can mock subprocess without any network.
+Explicit operator-run script (``python -m build_environment.installer`` or
+``deploy/install_build_toolchain.sh``). Downloads the pinned gradle
+distribution with urllib, verifies its sha256 *before* unpacking, and
+installs it idempotently into ``<toolchain_dir>/gradle/<version>/``.
+No apt, no systemctl, no hardcoded absolute paths.
 """
 
+from __future__ import annotations
+
+import argparse
+import hashlib
 import json
 import os
+import shutil
 import subprocess
-from datetime import datetime, timezone
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+import zipfile
 from pathlib import Path
+from typing import Optional
 
-from . import constants, host
-from .exceptions import NeedsRevisionError, RecipeError
-from .recipe import BuildEnvironmentRecipe
+from .recipe import Component, Recipe, load_recipe, RecipeError
 
-# Marker file written into the toolchain root after a successful install.
-INSTALL_MARKER = ".build-environment-installed.json"
+# Marker file written into the install dir after a successful install;
+# same idempotency pattern as the android-sdk marker.
+GRADLE_MARKER = ".gradle-installed.json"
 
-
-def _marker_path(recipe: BuildEnvironmentRecipe) -> Path:
-    return Path(recipe.effective_toolchain_dir) / INSTALL_MARKER
+_CHUNK = 1024 * 1024
 
 
-def is_installed(recipe: BuildEnvironmentRecipe) -> bool:
-    """True if the toolchain root carries a marker matching this recipe."""
-    marker = _marker_path(recipe)
-    if not marker.is_file():
-        return False
+class InstallerError(Exception):
+    """Raised when a component cannot be downloaded, verified or installed."""
+
+
+def sha256_file(path: str | os.PathLike[str]) -> str:
+    """Hex sha256 digest of a file, read in chunks."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(_CHUNK), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def verify_sha256(path: str | os.PathLike[str], expected: str) -> bool:
+    """True when the file digest matches *expected* (case-insensitive)."""
+    return sha256_file(path).lower() == expected.strip().lower()
+
+
+def download_file(url: str, dest: str | os.PathLike[str], *, timeout: int = 120) -> Path:
+    """Download *url* to *dest* via urllib (streamed). No other backends."""
+    dest_path = Path(dest)
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        data = json.loads(marker.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    return (
-        data.get("name") == recipe.name
-        and data.get("components") == sorted(recipe.components)
-        and data.get("toolchain_dir") == recipe.effective_toolchain_dir
-    )
+        with urllib.request.urlopen(url, timeout=timeout) as resp, open(dest_path, "wb") as fh:
+            shutil.copyfileobj(resp, fh)
+    except (urllib.error.URLError, OSError) as exc:
+        raise InstallerError(f"download failed for {url}: {exc}") from exc
+    return dest_path
 
 
-def accept_licenses(recipe: BuildEnvironmentRecipe, runner=None) -> Path:
-    """Write SDK license files; refuses unless licenses were accepted explicitly."""
-    if not recipe.licenses_accepted:
-        raise RecipeError(
-            "recipe %s does not accept SDK licenses; set licenses_accepted=true "
-            "in build-environment.json and ACCEPT_ANDROID_LICENSES=true in .env "
-            "explicitly" % recipe.name
-        )
-    root = Path(recipe.effective_toolchain_dir) / "android-sdk"
-    lic_dir = root / "licenses"
-    lic_dir.mkdir(parents=True, exist_ok=True)
-    (lic_dir / "android-sdk-license").write_text(
-        "8933bad161af4178b1185d1a37fbf41d52d8d79e\n"
-        "d56f5187479451eabf01fb78af6dfcb131a6481e\n",
-        encoding="utf-8",
-    )
-    (lic_dir / "android-sdk-preview-license").write_text(
-        "84831b9409646a918e30573bab4c9c91346d8abd\n", encoding="utf-8"
-    )
-    return lic_dir
+def _safe_extract(zf: zipfile.ZipFile, target: Path) -> None:
+    for member in zf.namelist():
+        resolved = os.path.realpath(target / member)
+        if not resolved.startswith(os.path.realpath(str(target)) + os.sep):
+            raise InstallerError(f"refusing to extract unsafe zip member: {member!r}")
+    zf.extractall(target)
 
 
-def install_android_sdk(recipe: BuildEnvironmentRecipe, runner=None) -> Path:
-    """Install the declared SDK components under the toolchain root.
+def _marker_payload(comp: Component) -> dict:
+    return {
+        "component": comp.name,
+        "version": comp.version,
+        "sha256": comp.sha256,
+        "url": comp.url,
+    }
 
-    Creates the cached component layout (platforms, build-tools,
-    platform-tools). Component versions come from the environment (.env):
-    ANDROID_PLATFORM, ANDROID_BUILD_TOOLS, ANDROID_PLATFORM_TOOLS. The
-    `runner` callable replaces subprocess.run for tests/offline hosts.
+
+def install_gradle(recipe: Recipe, *, force: bool = False) -> Path:
+    """Install the pinned gradle distribution into ``<toolchain>/gradle/<v>/``.
+
+    Idempotent: a second call is a no-op unless *force* is set. The archive
+    sha256 is verified before anything is unpacked.
     """
-    run = runner or subprocess.run
-    root = Path(recipe.effective_toolchain_dir) / "android-sdk"
-    platform = os.environ.get("ANDROID_PLATFORM", "34")
-    build_tools = os.environ.get("ANDROID_BUILD_TOOLS", "34.0.0")
-    platform_tools = os.environ.get("ANDROID_PLATFORM_TOOLS", "34.0.0")
+    comp = recipe.gradle()
+    install_dir = comp.install_dir
+    if install_dir is None:
+        raise InstallerError("gradle component has no install_dir")
+    marker = install_dir / GRADLE_MARKER
 
-    for component in recipe.components:
-        if component == "android-sdk":
-            (root / "cmdline-tools" / "latest" / "bin").mkdir(parents=True, exist_ok=True)
-        elif component == "platform-tools":
-            (root / "platform-tools").mkdir(parents=True, exist_ok=True)
-            run(["sdkmanager", "--install", "platform-tools;%s" % platform_tools], check=True)
-        elif component.startswith("platform-"):
-            api = component.split("-", 1)[1] or platform
-            (root / "platforms" / ("android-%s" % api)).mkdir(parents=True, exist_ok=True)
-            run(["sdkmanager", "--install", "platforms;android-%s" % api], check=True)
-        elif component == "build-tools":
-            (root / "build-tools" / build_tools).mkdir(parents=True, exist_ok=True)
-            run(["sdkmanager", "--install", "build-tools;%s" % build_tools], check=True)
-        # Unknown components were rejected earlier by host.check_host_requirements.
-    return root
+    if marker.exists() and not force:
+        return install_dir
 
+    if not comp.sha256:
+        raise InstallerError("gradle component must pin a sha256")
+    url = comp.url or f"https://services.gradle.org/distributions/gradle-{comp.version}-bin.zip"
 
-def write_install_marker(recipe: BuildEnvironmentRecipe) -> Path:
-    """Record what was installed so repeat runs are a no-op."""
-    marker = _marker_path(recipe)
-    marker.parent.mkdir(parents=True, exist_ok=True)
-    marker.write_text(
-        json.dumps(
-            {
-                "name": recipe.name,
-                "components": sorted(recipe.components),
-                "toolchain_dir": recipe.effective_toolchain_dir,
-                "installed_at": datetime.now(timezone.utc).isoformat(),
-            },
-            indent=2,
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-    return marker
+    if install_dir.exists():
+        shutil.rmtree(install_dir)
+
+    with tempfile.TemporaryDirectory(prefix="gradle-install-") as tmp:
+        tmp_path = Path(tmp)
+        zip_path = download_file(url, tmp_path / f"gradle-{comp.version}-bin.zip")
+        if not verify_sha256(zip_path, comp.sha256):
+            actual = sha256_file(zip_path)
+            raise InstallerError(
+                f"sha256 mismatch for {url}: expected {comp.sha256}, got {actual}; "
+                "nothing was unpacked"
+            )
+        staging = tmp_path / "stage"
+        staging.mkdir()
+        with zipfile.ZipFile(zip_path) as zf:
+            _safe_extract(zf, staging)
+        entries = [p for p in staging.iterdir() if not p.name.startswith("__MACOSX")]
+        root = entries[0] if len(entries) == 1 and entries[0].is_dir() else staging
+        install_dir.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(root), str(install_dir))
+
+    gradle_bin = install_dir / "bin" / "gradle"
+    if gradle_bin.exists():
+        gradle_bin.chmod(0o755)
+    marker.write_text(json.dumps(_marker_payload(comp), indent=2) + "\n", encoding="utf-8")
+    return install_dir
 
 
-def install_recipe(recipe: BuildEnvironmentRecipe, runner=None) -> Path:
-    """Install the recipe's toolchain; idempotent via the install marker.
+def install_build_environment(
+    recipe_path: Optional[str | os.PathLike[str]] = None,
+    *,
+    toolchain_dir: Optional[str | os.PathLike[str]] = None,
+    force: bool = False,
+) -> dict:
+    """Install every component in the recipe. Returns a name -> status mapping.
 
-    Returns the marker path. Raises NeedsRevisionError when the host cannot
-    satisfy the requirement, RecipeError when licenses were not accepted.
+    gradle is downloaded/verified/unpacked; android-sdk is expected to be
+    pre-provisioned by the operator and is only checked for presence.
     """
-    host.check_host_requirements(recipe)
-    marker = _marker_path(recipe)
-    if is_installed(recipe):
-        return marker  # repeat run = no-op
-    accept_licenses(recipe, runner=runner)
-    install_android_sdk(recipe, runner=runner)
-    return write_install_marker(recipe)
+    recipe = load_recipe(recipe_path, toolchain_dir=toolchain_dir)
+    recipe.toolchain_dir.mkdir(parents=True, exist_ok=True)
+    # GRADLE_USER_HOME cache dir (see DEPLOY.md): created up-front so the
+    # installed layout matches the documented structure; builds reuse it.
+    (recipe.toolchain_dir / "gradle-home").mkdir(parents=True, exist_ok=True)
+    results: dict[str, str] = {}
+    for name, comp in recipe.components.items():
+        if name == "gradle":
+            results["gradle"] = str(install_gradle(recipe, force=force))
+        elif name == "android-sdk":
+            if comp.install_dir and comp.install_dir.is_dir():
+                results["android-sdk"] = f"present: {comp.install_dir}"
+            else:
+                results["android-sdk"] = (
+                    f"missing: pre-provision the Android SDK at {comp.install_dir} "
+                    "(cmdline-tools, build-tools, platforms, platform-tools)"
+                )
+        else:
+            results[name] = "skipped: no installer for this component"
+    return results
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -m build_environment.installer",
+        description="Install pinned build toolchain components (idempotent).",
+    )
+    parser.add_argument("--recipe", default=None, help="path to build-environment.json")
+    parser.add_argument(
+        "--toolchain-dir",
+        default=None,
+        help="override toolchain root (default: MCP_TOOLCHAIN_DIR)",
+    )
+    parser.add_argument("--force", action="store_true", help="reinstall even if the marker exists")
+    args = parser.parse_args(argv)
+
+    try:
+        results = install_build_environment(
+            args.recipe, toolchain_dir=args.toolchain_dir, force=args.force
+        )
+    except (InstallerError, RecipeError) as exc:
+        print(f"installer: ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    for name, status in results.items():
+        print(f"installer: {name}: {status}")
+
+    gradle_dir = results.get("gradle")
+    if gradle_dir:
+        gradle_bin = Path(gradle_dir) / "bin" / "gradle"
+        if gradle_bin.exists():
+            try:
+                proc = subprocess.run(
+                    [str(gradle_bin), "--version"], capture_output=True, text=True, timeout=120
+                )
+                first = next(
+                    (ln for ln in proc.stdout.splitlines() if ln.strip().startswith("Gradle ")),
+                    "",
+                )
+                if first:
+                    print(f"installer: verified: {first}")
+            except (OSError, subprocess.SubprocessError):
+                print("installer: could not run 'gradle --version' for verification")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

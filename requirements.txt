@@ -1,0 +1,4 @@
+# dependencies (stdlib only)
+# The build_environment package uses only the Python standard library.
+# Test-only tooling (already present in the environment):
+pytest>=8
