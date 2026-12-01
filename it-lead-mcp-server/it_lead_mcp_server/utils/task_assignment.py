@@ -626,28 +626,33 @@ class TaskAssignmentManager:
             pid = self._pid_from(metadata or {})
             if not pid or not self.task_storage:
                 return set()
-            with self.task_storage.connection.cursor() as cur:
-                cur.execute("SELECT mirror_url FROM products WHERE id=%s", (int(pid),))
-                row = cur.fetchone()
-            self.task_storage.connection.commit()
-            mirror = ((row[0] if row else "") or "").strip()
+            from . import products as _prod
+            u = _prod.urls(self.task_storage.connection, pid)
+            mirror = ((u or {}).get("base_url") or "").strip()
             if not mirror:
                 return set()
-            work = os.path.join(tempfile.gettempdir(), f"sec-base-{pid}")
-            if os.path.isdir(os.path.join(work, ".git")):
-                _sp.run(["git", "-C", work, "pull", "-q"], capture_output=True,
-                        timeout=300)
-            else:
-                r = _sp.run(["git", "clone", "--filter=blob:none", "--quiet",
-                             mirror, work], capture_output=True, text=True,
-                            timeout=600)
+            if not mirror:
+                return set()
+            # cloned fresh every time on purpose: a cached clone goes stale the
+            # moment the base is force-pushed or re-pointed (that stale cache
+            # once made the security gate scope against a truncated 25-file
+            # tree). The clone is ~1s.
+            import shutil as _sh
+            tmp = tempfile.mkdtemp(prefix="base-files-")
+            work = os.path.join(tmp, "b")
+            try:
+                r = _sp.run(["git", "clone", "-q", "--filter=blob:none",
+                             _prod.auth_push_url(mirror) or mirror, work],
+                            capture_output=True, text=True, timeout=600)
                 if r.returncode != 0:
                     print(f"⚠️ base clone failed ({mirror}): {r.stderr[:150]}",
                           flush=True)
                     return set()
-            r = _sp.run(["git", "-C", work, "ls-tree", "-r", "--name-only", "HEAD"],
-                        capture_output=True, text=True, timeout=120)
-            return {ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()}
+                r = _sp.run(["git", "-C", work, "ls-tree", "-r", "--name-only",
+                             "HEAD"], capture_output=True, text=True, timeout=120)
+                return {ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()}
+            finally:
+                _sh.rmtree(tmp, ignore_errors=True)
         except Exception as e:
             print(f"⚠️ product base lookup failed: {e}", flush=True)
             return set()
