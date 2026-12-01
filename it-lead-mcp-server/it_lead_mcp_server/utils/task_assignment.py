@@ -364,6 +364,41 @@ class TaskAssignmentManager:
         except OSError:
             pass
 
+    @staticmethod
+    def _qa_fail_brief(info, limit=1200):
+        """A gate verdict that fits the activity feed WITHOUT hiding the reason.
+
+        Truncating the JSON from the front cut off 'stdout'/'stderr' and left
+        'FAIL: {...}' with nothing readable - a failure you cannot act on is the
+        same sin as a silent pass."""
+        info = info if isinstance(info, dict) else {}
+        smoke = info.get("smoke_run") or {}
+        bits = []
+        if info.get("skipped"):
+            bits.append(f"skipped: {info['skipped']}")
+        va = info.get("validate_artifact") or {}
+        if va.get("errors"):
+            bits.append("validate: " + "; ".join(str(e) for e in va["errors"][:3]))
+        if isinstance(smoke, dict):
+            if smoke.get("stage"):
+                bits.append(f"stage={smoke.get('stage')}")
+
+            def _clip(v):
+                # pytest puts the failing assertion near the top and the summary
+                # at the bottom: keeping only one end hides the other
+                s = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+                s = str(s)
+                return s if len(s) <= 600 else s[:280] + " … " + s[-280:]
+            for k in ("exit", "errors", "stderr", "stdout", "output"):
+                v = smoke.get(k)
+                if v:
+                    bits.append(f"{k}: {_clip(v)}")
+            c = smoke.get("contract") or {}
+            if c.get("run"):
+                bits.append(f"run={c['run'][:120]}")
+        txt = " | ".join(str(b) for b in bits)
+        return (txt[:limit]) if txt else json.dumps(info, ensure_ascii=False)[:limit]
+
     def _run_qa_gate(self, task_id: str, git_url: str, async_task_id: str,
                      answers_text: str = ""):
         """Run QA validate_artifact + smoke_run on a coder artifact.
@@ -2480,7 +2515,8 @@ class TaskAssignmentManager:
         if isinstance(qa_info, dict) and qa_info.get("skipped"):
             _qa_detail = f"SKIPPED (не проверено, а пропущено): {qa_info['skipped']}"[:200]
         else:
-            _qa_detail = "PASS" if qa_ok else f"FAIL: {json.dumps(qa_info)[:200]}"
+            _qa_detail = ("PASS" if qa_ok
+                          else "FAIL: " + self._qa_fail_brief(qa_info))
         self._log_activity(task_id, "qa_gate", agent="qa-engineer", detail=_qa_detail)
         if not qa_ok:
             qa_ok, qa_info = self._repair_and_recheck(
@@ -2488,7 +2524,7 @@ class TaskAssignmentManager:
                 git_url, manifest_str, qa_info)
         if not qa_ok:
             self._update_task_status(task_id, "needs_revision",
-                                     f"QA gate failed: {json.dumps(qa_info)[:400]}")
+                                     f"QA gate failed: " + self._qa_fail_brief(qa_info, 600))
             return
         if self.task_storage and git_url:
             # store git_url without flipping status to done mid-pipeline
@@ -3432,7 +3468,7 @@ class TaskAssignmentManager:
                                         print(f"❌ QA gate failed for {task_id}: {str(qa_info)[:200]}")
                                         self._update_task_status(
                                             task_id, "needs_revision",
-                                            f"QA gate failed: {json.dumps(qa_info)[:400]}")
+                                            f"QA gate failed: " + self._qa_fail_brief(qa_info, 600))
                                         return
                                     # Update task with Git URL
                                     self.task_storage.update_task_with_git_url(task_id, git_url)

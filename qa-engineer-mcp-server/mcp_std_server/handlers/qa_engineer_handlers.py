@@ -798,8 +798,13 @@ When unsure, verdict=pass and put the doubt into issues.
                             "errors": [f"run тронул системные пути и получил отказ: "
                                        f"{refused}"]}
                 if p.returncode != 0:
-                    return {"passed": p.returncode == 0, "kind": "cli", "stage": "run",
-                            "stderr": p.stderr[-1500:]}
+                    # pytest and most CLIs write failures to STDOUT: reporting
+                    # only stderr left the gate saying "failed" with nothing to
+                    # read (observed: stage=run, stderr="")
+                    return {"passed": False, "kind": "cli", "stage": "run",
+                            "exit": p.returncode,
+                            "stderr": (p.stderr or "")[-800:],
+                            "stdout": (p.stdout or "")[-2000:]}
                 if "pytest" in (run or "").lower() or "unittest" in (run or "").lower():
                     # The contract already ran the task's tests. A second,
                     # whole-tree collection would import every legacy script in
