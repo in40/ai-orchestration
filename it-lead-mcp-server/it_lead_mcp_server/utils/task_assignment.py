@@ -2805,6 +2805,20 @@ class TaskAssignmentManager:
                 except Exception as e:
                     print(f"⚠️ spec archive into PR failed: {e}", flush=True)
                 branch = f"task/{task_id}"
+                # Rebase onto the current tip before offering the PR: the build
+                # started minutes (sometimes hours) ago and the platform moves.
+                # Without this a stale artifact silently reverts newer work -
+                # seen with PR #21, whose tree predated the slot fixes.
+                run("git", "fetch", "-q", "origin")
+                rb = run("git", "rebase", "origin/main")
+                if rb.returncode != 0:
+                    run("git", "rebase", "--abort")
+                    self._log_activity(
+                        task_id, "pr_rebase_conflict", agent="it-lead",
+                        detail="ветка не перебазируется на текущий main - "
+                               "артефакт старше, чем код в репозитории. PR будет "
+                               "показывать устаревшие версии файлов, мержить "
+                               "напрямую нельзя")
                 run("git", "checkout", "-q", "-B", branch)
                 run("git", "add", "-A")
                 cm = run("git", "-c", "user.name=it-lead", "-c",
