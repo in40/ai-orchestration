@@ -1277,6 +1277,9 @@ async def fetch_tasks_from_it_lead():
                                 # the board shows this under the title: it is the
                                 # triage signal ("what stopped it / what it waits on")
                                 "status_reason": task.get("status_reason") or "",
+                                # variant A: an accepted task lands as a PR, so the
+                                # board must show where to review it
+                                "pr_url": metadata.get("pr_url"),
                                 "git_url": metadata.get("git_url"),
                                 "deployment_url": metadata.get("deployment_url"),
                                 "storage_type": metadata.get("storage_type"),

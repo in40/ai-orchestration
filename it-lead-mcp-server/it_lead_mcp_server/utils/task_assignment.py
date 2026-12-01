@@ -2520,19 +2520,46 @@ class TaskAssignmentManager:
                     self._log_activity(task_id, "product_sync", agent="it-lead",
                                        detail=f"skipped (clone: {cl.stderr[:100]})")
                     return
-                for item in os.listdir(work):
-                    # openspec/ is mirror-owned: living specs, archives and the
-                    # approved change folder must survive a product sync.
-                    if item in (".git", "openspec"):
+                # ADDITIVE copy. The old code wiped the repo and pasted the
+                # artifact tree over it: when a task's tree was partial (a
+                # library task that only wrote 4 files), the product lost
+                # everything else - observed: the platform mirror shrank from
+                # 744 files to 25. Files the task did not touch are not the
+                # task's to delete.
+                before = {}
+                for root, _, fs in os.walk(work):
+                    if "/.git" in root:
                         continue
-                    p = os.path.join(work, item)
-                    _sh.rmtree(p) if os.path.isdir(p) else os.remove(p)
+                    for fn in fs:
+                        before[os.path.relpath(os.path.join(root, fn), work)] = True
+                added, changed = 0, 0
                 for item in os.listdir(src):
                     if item in (".git", "docs", "MANIFEST.md", "AGENTS.md", "openspec"):
                         continue
                     s = os.path.join(src, item)
                     d = os.path.join(work, item)
-                    _sh.copytree(s, d) if os.path.isdir(s) else _sh.copy(s, d)
+                    if os.path.isdir(s):
+                        for root, _, fs in os.walk(s):
+                            rel_root = os.path.relpath(root, s)
+                            for fn in fs:
+                                src_f = os.path.join(root, fn)
+                                dst_f = os.path.join(d, rel_root, fn) if rel_root != "." \
+                                    else os.path.join(d, fn)
+                                os.makedirs(os.path.dirname(dst_f), exist_ok=True)
+                                rel = os.path.relpath(dst_f, work)
+                                _sh.copy(src_f, dst_f)
+                                if rel in before:
+                                    changed += 1
+                                else:
+                                    added += 1
+                    else:
+                        _sh.copy(s, d)
+                        rel = os.path.relpath(d, work)
+                        changed += 1 if rel in before else 0
+                        added += 0 if rel in before else 1
+                self._log_activity(task_id, "product_sync", agent="it-lead",
+                                   detail=f"файлов: новых {added}, изменено {changed} "
+                                          f"(удаляются только те, что явно удалены в диффе)")
                 run = lambda *a: _sp.run(list(a), cwd=work, capture_output=True,
                                          text=True, timeout=300)
                 # fold the spec delta into the SAME branch: living specs and code

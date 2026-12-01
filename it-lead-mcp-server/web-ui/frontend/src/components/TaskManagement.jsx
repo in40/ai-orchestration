@@ -1374,6 +1374,11 @@ const TaskManagement = () => {
               ['Зависит от', (cp.depends_on || []).join(', ') || '—'],
               ['Acceptance', cp.acceptance || '—'],
             ];
+            // variant A: accepted work lands as a PR - give the reviewer the link
+            if (detailTask?.pr_url) {
+              rows.push(['Pull request', <Link href={detailTask.pr_url} target="_blank"
+                rel="noreferrer">{detailTask.pr_url.replace('https://github.com/', '')}</Link>]);
+            }
             return (
               <Box sx={{ mt: 2 }}>
                 <Typography variant="subtitle2" gutterBottom>Параметры создания</Typography>
