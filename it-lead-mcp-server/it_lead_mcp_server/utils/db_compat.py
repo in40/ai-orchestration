@@ -221,6 +221,13 @@ def connect(host="localhost", port=5432, database="mcp_registry",
             import psycopg2
             conn = psycopg2.connect(host=host, port=port,
                                 database=database, user=user, password=password)
+            # autocommit: every storage method commits after its statements,
+            # but the ones that DON'T (broad excepts that only print) used to
+            # leave the transaction failed - and then every later query on that
+            # thread died with InFailedSqlTransaction, hiding the real error
+            # (seen: spec-writer thread reporting 'task not found' for a task
+            # that existed). One bad statement must not poison the connection.
+            conn.autocommit = True
             return conn, "postgres"
         except Exception as e:
             if verbose:
