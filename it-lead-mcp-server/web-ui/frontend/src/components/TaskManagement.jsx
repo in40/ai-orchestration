@@ -41,6 +41,7 @@ import axios from 'axios';
 // Import enhanced AddTaskForm component
 import AddTaskForm from './enhanced/AddTaskForm';
 import PageHeader from './PageHeader';
+import ArtifactBlock from './ArtifactBlock';
 
 // Native attachments shipped with the task (photos): thumbnails + download.
 const TaskAttachments = ({ taskId }) => {
@@ -1085,6 +1086,8 @@ const TaskManagement = () => {
                   </Paper>
                 );
               })()}
+
+              <ArtifactBlock artifact={selectedTaskHistory.artifact} copyText={copyText} />
 
               {selectedTaskHistory.screenshots?.length > 0 && (
                 <Box sx={{ mb: 2 }}>

@@ -1200,6 +1200,81 @@ class TaskAssignmentManager:
         finally:
             shutil.rmtree(work, ignore_errors=True)
 
+    # artifact_kind: deterministic resolution (no LLM) - openspec
+    # pipeline-artifact-kinds. Explicit form flag (context.artifact_kind ->
+    # metadata) wins over description keywords; default stays web-service.
+    ARTIFACT_KEYWORDS = (
+        ("android-apk", ("apk", "андроид", "android")),
+        ("cli", ("cli", "консольная утилита", "command-line", "command line")),
+        ("container-only", ("container-only", "только образ")),
+    )
+
+    def _resolve_artifact_kind(self, task_description, metadata):
+        """-> (kind, subtype, source) with source in flag|keywords|default."""
+        kind = self._md_value(metadata, "artifact_kind")
+        if kind in ("binary", "web-service"):
+            return kind, (self._md_value(metadata, "artifact_subtype") or None), "flag"
+        text = (task_description or "").lower()
+        for subtype, keys in self.ARTIFACT_KEYWORDS:
+            if any(k in text for k in keys):
+                return "binary", subtype, "keywords"
+        return "web-service", None, "default"
+
+    def _publish_binary_artifact(self, task_id, metadata=None, search_dirs=None):
+        """Copy the built binary into ARTIFACTS_DIR/<task>/ and return the
+        metadata patch (artifact_url/sha256/size/filename), or None when the
+        build tree holds no deliverable. Root from env, never hardcoded."""
+        from .artifact_publish import find_binary_file, publish_artifact_file
+        if search_dirs is None:
+            search_dirs = [str(Path(tempfile.gettempdir()) / "oc-builds" / task_id)]
+            try:
+                from .task_lifecycle import RESULTS_LOCAL
+                search_dirs.append(os.path.join(RESULTS_LOCAL, "results", task_id))
+            except Exception:
+                pass
+        subtype = self._md_value(metadata, "artifact_subtype") or None
+        src = find_binary_file(search_dirs, subtype)
+        if src is None:
+            return None
+        try:
+            return publish_artifact_file(task_id, src)
+        except Exception as e:
+            self._log_activity(task_id, "artifact_publish_failed", agent="it-lead",
+                               detail=str(e)[:200])
+            return None
+
+    def _finalize_binary_artifact(self, task_id, metadata, file_manifest=None,
+                                  results=None, prebuilt_git_url=None):
+        """artifact_kind=binary: the deliverable is the built FILE, not a
+        running web app - deploy/healthcheck/screenshot/visual_review/client
+        acceptance do not apply and are never called. Publishes the file and
+        logs artifact_published in place of deploy_done. Returns True when
+        this branch finalized the task (caller must return)."""
+        kind = self._md_value(metadata, "artifact_kind") or "web-service"
+        if kind == "web-service":
+            return False
+        self._log_activity(task_id, "web_gates_skipped", agent="it-lead",
+                           detail=f"artifact_kind={kind}")
+        pub = self._publish_binary_artifact(task_id, metadata)
+        if not pub:
+            self._update_task_status(
+                task_id, "needs_revision",
+                f"binary artifact not found in the build tree (kind={kind}): "
+                "nothing was published")
+            return True
+        self._merge_metadata(task_id, pub)
+        self._log_activity(task_id, "artifact_published", agent="it-lead",
+                           detail=f"{pub['artifact_filename']} → {pub['artifact_url']}")
+        if self._finalize_selffix(task_id):
+            return True
+        self._sync_product_mirror(task_id, metadata)
+        self._generate_docs(task_id)
+        self._update_task_status(
+            task_id, "done",
+            f"Binary artifact published: {pub['artifact_filename']} "
+            f"({pub['artifact_size']} B, sha256 {pub['artifact_sha256'][:16]}…)")
+        return True
+
     @staticmethod
     def _md_flag(metadata, name):
         """Flag lookup that tolerates nesting (context lands under
@@ -2647,6 +2722,13 @@ class TaskAssignmentManager:
         else:
             self._log_activity(task_id, "security_gate", agent="security-reviewer",
                                detail="skipped (simple route)")
+        # artifact_kind=binary: publish the built file and skip every web
+        # gate below (deploy/healthcheck/screenshot/visual_review/acceptance).
+        if self._finalize_binary_artifact(task_id, metadata,
+                                          file_manifest=file_manifest,
+                                          results=results,
+                                          prebuilt_git_url=prebuilt_git_url):
+            return
         wf_join = " ".join((llm_plan or {}).get("workflow_sequence", []) if isinstance(llm_plan, dict) else [])
         want_deploy = "devops" in wf_join or \
             "deploy_after_implementation\": true" in json.dumps(metadata or {}).lower()
@@ -3181,6 +3263,28 @@ class TaskAssignmentManager:
             "requires_llm_planning": False,
             "llm_plan": None
         }
+
+        # artifact_kind (deterministic, no LLM) decides the gate set downstream:
+        # web-service keeps the web gates, binary publishes the built file.
+        # The decision is persisted to metadata and visible in activity, so it
+        # never stays an implicit side-effect of the planner's mood.
+        try:
+            _kind, _subtype, _source = self._resolve_artifact_kind(task_description, metadata)
+            if metadata is None:
+                metadata = {}
+            metadata["artifact_kind"] = _kind
+            metadata["artifact_subtype"] = _subtype or ""
+            metadata["artifact_kind_source"] = _source
+            self._merge_metadata(task_id, {"artifact_kind": _kind,
+                                           "artifact_subtype": _subtype or "",
+                                           "artifact_kind_source": _source})
+            self._log_activity(task_id, "artifact_kind_resolved", agent="it-lead",
+                               detail=json.dumps({"kind": _kind,
+                                                  "subtype": _subtype or "",
+                                                  "source": _source},
+                                                 ensure_ascii=False))
+        except Exception as e:
+            print(f"⚠️ artifact_kind resolution failed for {task_id}: {e}")
 
         # Step 1: Determine which agent should handle the task
         effective_assignee = assignee

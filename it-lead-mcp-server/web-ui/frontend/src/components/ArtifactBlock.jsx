@@ -1,0 +1,79 @@
+import React, { useState } from 'react';
+import {
+  Box,
+  Button,
+  Chip,
+  IconButton,
+  Paper,
+  Tooltip,
+  Typography
+} from '@mui/material';
+import { Download as DownloadIcon, ContentCopy as CopyIcon } from '@mui/icons-material';
+
+// "17,5 МБ (18 374 653 Б)" - human size + exact bytes, ru-RU locale,
+// so an APK can be eyeballed against the store/gradle output
+export const fmtArtifactSize = (n) => {
+  if (typeof n !== 'number' || !isFinite(n) || n < 0) return '';
+  const units = ['Б', 'КБ', 'МБ', 'ГБ', 'ТБ'];
+  let v = n, u = 0;
+  while (v >= 1024 && u < units.length - 1) { v /= 1024; u += 1; }
+  const main = u === 0
+    ? String(v)
+    : v.toLocaleString('ru-RU', { maximumFractionDigits: 1 });
+  return `${main} ${units[u]} (${n.toLocaleString('ru-RU')} Б)`;
+};
+
+// «Артефакт» block of the task history dialog (artifact_kind=binary):
+// one-tap download of the built file + sha256/size to verify integrity.
+// When the task was deleted the file is gone (available=false): the button
+// disables but hash+size stay for comparison - per the approved mockup.
+const ArtifactBlock = ({ artifact, copyText }) => {
+  const [copied, setCopied] = useState(false);
+  if (!artifact) return null;
+  const a = artifact;
+  const onCopy = () => {
+    copyText(a.sha256, 'SHA-256');
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1500);
+  };
+  return (
+    <Box sx={{ mb: 2 }}>
+      <Typography variant="subtitle1" gutterBottom sx={{ mt: 3 }}>Артефакт</Typography>
+      <Paper variant="outlined" sx={{ p: 2, bgcolor: '#fafafa', borderColor: 'divider' }}>
+        <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 2, flexWrap: 'wrap' }}>
+          <Button variant="contained" href={a.available ? a.url : undefined} download
+                  disabled={!a.available} startIcon={<DownloadIcon />}>
+            Download {a.filename}
+          </Button>
+          <Typography variant="body2" color="textSecondary">{fmtArtifactSize(a.size)}</Typography>
+        </Box>
+        {a.available === false && (
+          <Typography variant="caption" color="error" sx={{ display: 'block', mt: 1 }}>
+            Файл недоступен: артефакты задачи удалены
+          </Typography>
+        )}
+        {a.sha256 && (
+          <Box sx={{ mt: 1.5 }}>
+            <Typography variant="caption" color="textSecondary" display="block" sx={{ mb: 0.25 }}>SHA-256</Typography>
+            <Box sx={{ display: 'flex', alignItems: 'flex-start' }}>
+              <Typography sx={{ fontFamily: 'monospace', fontSize: 12, wordBreak: 'break-all', lineHeight: 1.6 }}>
+                {a.sha256}
+              </Typography>
+              <Tooltip title={copied ? 'Скопировано' : 'Скопировать'} open={copied || undefined} placement="top">
+                <IconButton size="small" onClick={onCopy} aria-label="Скопировать"
+                            sx={{ ml: 1, color: 'primary.main', flex: 'none' }}>
+                  <CopyIcon fontSize="small" />
+                </IconButton>
+              </Tooltip>
+            </Box>
+          </Box>
+        )}
+        <Box sx={{ mt: 1.5 }}>
+          <Chip label={a.kind || 'binary'} size="small" variant="outlined" />
+        </Box>
+      </Paper>
+    </Box>
+  );
+};
+
+export default ArtifactBlock;

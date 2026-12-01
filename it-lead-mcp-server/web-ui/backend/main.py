@@ -68,6 +68,10 @@ _planner: Optional[DynamicPlanner] = None
 IT_LEAD_HOST = settings.IT_LEAD_HOST
 IT_LEAD_PORT = settings.IT_LEAD_PORT
 SHOTS_DIR = os.environ.get("SHOTS_DIR", "/var/www/shots")
+# Published binary artifacts (artifact_kind=binary): the built file is copied
+# here by the IT-Lead pipeline and served read-only at /artifacts/<task>/<file>
+# - same pattern as /shots. Root comes from .env (ARTIFACTS_DIR), not hardcoded.
+ARTIFACTS_DIR = os.environ.get("ARTIFACTS_DIR", "/var/www/artifacts")
 # Native task attachments (photos etc.): stored on the orchestrator host;
 # the coder runs on this same host and receives them as input/ in the
 # build workspace - no external hosting, no HTTP round-trips.
@@ -110,6 +114,10 @@ app = FastAPI(title="MCP Agent Web UI Backend", version="1.0.0", lifespan=lifesp
 # mount never fails on a fresh host.
 os.makedirs(SHOTS_DIR, exist_ok=True)
 app.mount("/shots", StaticFiles(directory=SHOTS_DIR), name="shots")
+# Binary artifacts for download (APK etc.): created at startup so the mount
+# never fails on a fresh host; per-task dirs are purged with the task.
+os.makedirs(ARTIFACTS_DIR, exist_ok=True)
+app.mount("/artifacts", StaticFiles(directory=ARTIFACTS_DIR), name="artifacts")
 
 class AgentInfo(BaseModel):
     name: str
@@ -540,7 +548,11 @@ async def handle_task_assignment_via_it_lead(task_data: dict):
                     "depends_on": [str(x).strip() for x in
                                    (context.get("depends_on") or [])
                                    if str(x).strip()],
-                    "product_id": context.get("product_id")
+                    "product_id": context.get("product_id"),
+                    # artifact_kind=binary: the deliverable is a built file
+                    # (APK/CLI/image), not a web app - gates branch on it
+                    "artifact_kind": context.get("artifact_kind") or None,
+                    "artifact_subtype": context.get("artifact_subtype") or None,
                 }
                 logger.info(f"Built metadata with deploy_after_implementation={base_arguments['metadata'].get('deploy_after_implementation')}")
 
@@ -981,6 +993,16 @@ async def delete_task_endpoint(task_id: str, body: dict = None):
         shutil.rmtree(_task_files_dir(task_id), ignore_errors=True)
     except Exception:
         pass
+    # published binary artifacts too (ARTIFACTS_DIR/<task>, like task-files);
+    # IT-Lead's delete_task purges the same dir - double rmtree is a no-op
+    try:
+        import shutil
+        _adir = os.path.realpath(ARTIFACTS_DIR)
+        _tgt = os.path.realpath(os.path.join(_adir, task_id))
+        if _tgt.startswith(_adir + os.sep) and _tgt != _adir:
+            shutil.rmtree(_tgt, ignore_errors=True)
+    except Exception:
+        pass
     return res
 
 
@@ -1185,6 +1207,16 @@ async def delete_task_endpoint(task_data: dict):
             if response.status_code == 200:
                 result = response.json()
                 logger.info(f"Task deleted: {result}")
+                # published binary artifacts live on this host: purge the
+                # task's ARTIFACTS_DIR slice with it (like task-files above)
+                try:
+                    import shutil
+                    _adir = os.path.realpath(ARTIFACTS_DIR)
+                    _tgt = os.path.realpath(os.path.join(_adir, str(task_id)))
+                    if _tgt.startswith(_adir + os.sep) and _tgt != _adir:
+                        shutil.rmtree(_tgt, ignore_errors=True)
+                except Exception:
+                    pass
                 return {"message": f"Task {task_id} has been deleted", "success": True}
             else:
                 logger.error(f"Failed to delete task: {response.status_code}")
@@ -1764,6 +1796,20 @@ async def resolve_task_permission(task_id: str, payload: dict):
         raise HTTPException(status_code=502, detail=f"IT Lead unreachable: {e}")
 
 
+def _artifact_info(task_id: str, a):
+    """Artifact block for the task dialog: metadata as published by the
+    pipeline + live availability of the file on disk. When the task was
+    deleted the dir is gone -> available=False, the frontend disables the
+    download but keeps hash+size for integrity comparison."""
+    if not isinstance(a, dict) or not a.get("url"):
+        return None
+    info = dict(a)
+    name = os.path.basename(str(a.get("filename") or ""))
+    fp = os.path.join(ARTIFACTS_DIR, task_id, name) if name else ""
+    info["available"] = bool(fp and os.path.isfile(fp))
+    return info
+
+
 @app.get("/api/tasks/{task_id}/history")
 async def get_task_history(task_id: str):
     """Get task history from IT Lead server"""
@@ -1807,7 +1853,8 @@ async def get_task_history(task_id: str):
                         "status_history": history_result.get("status_history", []),
                         "activity": history_result.get("activity", []),
                         "pending_permission": history_result.get("pending_permission"),
-                        "screenshots": history_result.get("screenshots")
+                        "screenshots": history_result.get("screenshots"),
+                        "artifact": _artifact_info(task_id, history_result.get("artifact"))
                     }
                     return formatted_history
                 else:
