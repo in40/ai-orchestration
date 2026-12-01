@@ -79,6 +79,36 @@ const TaskAttachments = ({ taskId }) => {
   );
 };
 
+class TableBoundary extends React.Component {
+  // One bad row must not blank the whole dashboard: without this, a render error
+  // anywhere in the table unmounts the app and the user sees a white page with
+  // no clue what broke.
+  constructor(props) {
+    super(props);
+    this.state = { err: null };
+  }
+  static getDerivedStateFromError(e) {
+    return { err: String((e && e.message) || e) };
+  }
+  componentDidCatch(e) {
+    console.error('tasks table failed to render', e);
+  }
+  render() {
+    if (this.state.err) {
+      return (
+        <Box sx={{ p: 2 }}>
+          <Typography color="error.main">Таблица задач не отрисовалась: {this.state.err}</Typography>
+          <Typography variant="caption" color="text.secondary">
+            Обнови страницу (Ctrl+F5). Если повторяется — этот текст ищет
+            разработчик в консоли браузера и в логе frontend-сервиса.
+          </Typography>
+        </Box>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 const TaskManagement = () => {
   const [tasks, setTasks] = useState([]);
   const [showArchived, setShowArchived] = useState(false);
@@ -374,11 +404,15 @@ const TaskManagement = () => {
     : view === 'active'
       ? (isActive(t) || t.status === 'blocked')
       : isAlarm(t);
+  const visibleTasks = tasks.filter(t => showArchived || !isArchived(t));
   const counts = {
-    attention: tasks.filter(isAlarm).length,
-    active: tasks.filter(t => isActive(t) || t.status === 'blocked').length,
-    all: tasks.length,
+    // counted over what the board can actually show: counting archived rows here
+    // produced "Требуют внимания (1)" above an empty table
+    attention: visibleTasks.filter(isAlarm).length,
+    active: visibleTasks.filter(t => isActive(t) || t.status === 'blocked').length,
+    all: visibleTasks.length,
   };
+  const hiddenByArchive = tasks.length - visibleTasks.length;
 
   const doArchive = async (task) => {
     const tid = tidOf(task);
@@ -590,6 +624,7 @@ const TaskManagement = () => {
                 />
               ))}
             </Box>
+            <TableBoundary>
             <TableContainer component={Paper}>
               <Table sx={{ minWidth: 650 }} aria-label="tasks table">
                 <TableHead>
@@ -604,7 +639,19 @@ const TaskManagement = () => {
                   </TableRow>
                 </TableHead>
                 <TableBody>
-                  {tasks.filter(t => (showArchived || !isArchived(t)) && inView(t))
+                  {/* an empty table with a highlighted chip looks like a bug:
+                      say why it is empty */}
+                  {visibleTasks.filter(inView).length === 0 && (
+                    <TableRow>
+                      <TableCell colSpan={7} sx={{ color: 'text.secondary', py: 3 }}>
+                        {VIEW_LABELS[view]} — пусто.
+                        {hiddenByArchive > 0
+                          ? ` В архиве скрыто задач: ${hiddenByArchive} (сними галочку «архив»).`
+                          : ' Смени фильтр сверху.'}
+                      </TableCell>
+                    </TableRow>
+                  )}
+                  {visibleTasks.filter(inView)
                     .sort((a, b) => rank(a) - rank(b)
                       || String(b.updated_at || '').localeCompare(String(a.updated_at || '')))
                     .map((task) => (
@@ -793,6 +840,7 @@ const TaskManagement = () => {
                 </TableBody>
               </Table>
             </TableContainer>
+            </TableBoundary>
           </CardContent>
         </Card>
       </Grid>
