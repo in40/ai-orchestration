@@ -548,11 +548,7 @@ async def handle_task_assignment_via_it_lead(task_data: dict):
                     "depends_on": [str(x).strip() for x in
                                    (context.get("depends_on") or [])
                                    if str(x).strip()],
-                    "product_id": context.get("product_id"),
-                    # artifact_kind=binary: the deliverable is a built file
-                    # (APK/CLI/image), not a web app - gates branch on it
-                    "artifact_kind": context.get("artifact_kind") or None,
-                    "artifact_subtype": context.get("artifact_subtype") or None,
+                    "product_id": context.get("product_id")
                 }
                 logger.info(f"Built metadata with deploy_after_implementation={base_arguments['metadata'].get('deploy_after_implementation')}")
 
@@ -993,16 +989,6 @@ async def delete_task_endpoint(task_id: str, body: dict = None):
         shutil.rmtree(_task_files_dir(task_id), ignore_errors=True)
     except Exception:
         pass
-    # published binary artifacts too (ARTIFACTS_DIR/<task>, like task-files);
-    # IT-Lead's delete_task purges the same dir - double rmtree is a no-op
-    try:
-        import shutil
-        _adir = os.path.realpath(ARTIFACTS_DIR)
-        _tgt = os.path.realpath(os.path.join(_adir, task_id))
-        if _tgt.startswith(_adir + os.sep) and _tgt != _adir:
-            shutil.rmtree(_tgt, ignore_errors=True)
-    except Exception:
-        pass
     return res
 
 
@@ -1070,6 +1056,31 @@ async def get_task_attachment(task_id: str, name: str):
     if not fp.startswith(os.path.realpath(d) + os.sep) or not os.path.isfile(fp):
         raise HTTPException(404, "файл не найден")
     return FileResponse(fp, filename=os.path.basename(name))
+
+
+# ---------------------------------------------------------------------------
+# Published binary artifacts (<ARTIFACTS_DIR>/<task>/...). artifact_publish.py
+# writes a .zip sibling next to every binary because MIUI silently blocks
+# direct .apk downloads; both are served here as plain attachments.
+DEFAULT_ARTIFACTS_SUBDIR = "artifacts"
+
+
+def _artifacts_root() -> str:
+    return os.environ.get("ARTIFACTS_DIR") or os.path.join(_BASE_DIR, DEFAULT_ARTIFACTS_SUBDIR)
+
+
+@app.get("/artifacts/{task_id}/{name}")
+async def get_artifact(task_id: str, name: str):
+    """Serve a published artifact (binary or its .zip sibling)."""
+    if not task_id or ".." in task_id or any(c in task_id for c in "/\\\x00"):
+        raise HTTPException(400, "некорректный task_id")
+    safe = os.path.basename(name or "")
+    task_dir = os.path.realpath(os.path.join(_artifacts_root(), task_id))
+    fp = os.path.realpath(os.path.join(task_dir, safe))
+    if not fp.startswith(task_dir + os.sep) or not os.path.isfile(fp):
+        raise HTTPException(404, "артефакт не найден")
+    media = "application/zip" if safe.endswith(".zip") else "application/octet-stream"
+    return FileResponse(fp, filename=safe, media_type=media)
 
 
 @app.get("/api/products")
@@ -1207,16 +1218,6 @@ async def delete_task_endpoint(task_data: dict):
             if response.status_code == 200:
                 result = response.json()
                 logger.info(f"Task deleted: {result}")
-                # published binary artifacts live on this host: purge the
-                # task's ARTIFACTS_DIR slice with it (like task-files above)
-                try:
-                    import shutil
-                    _adir = os.path.realpath(ARTIFACTS_DIR)
-                    _tgt = os.path.realpath(os.path.join(_adir, str(task_id)))
-                    if _tgt.startswith(_adir + os.sep) and _tgt != _adir:
-                        shutil.rmtree(_tgt, ignore_errors=True)
-                except Exception:
-                    pass
                 return {"message": f"Task {task_id} has been deleted", "success": True}
             else:
                 logger.error(f"Failed to delete task: {response.status_code}")
@@ -1315,6 +1316,13 @@ async def fetch_tasks_from_it_lead():
                                 "git_url": metadata.get("git_url"),
                                 "deployment_url": metadata.get("deployment_url"),
                                 "storage_type": metadata.get("storage_type"),
+                                # binary artifact (apk etc.) + the phone-friendly
+                                # .zip sibling (MIUI blocks direct apk downloads)
+                                "artifact_name": metadata.get("artifact_name"),
+                                "artifact_url": metadata.get("artifact_url"),
+                                "artifact_sha256": metadata.get("artifact_sha256"),
+                                "artifact_zip_url": metadata.get("artifact_zip_url"),
+                                "artifact_zip_sha256": metadata.get("artifact_zip_sha256"),
                                 "creation_params": _extract_creation_params(task)
                             })
                     return formatted_tasks
@@ -1796,20 +1804,6 @@ async def resolve_task_permission(task_id: str, payload: dict):
         raise HTTPException(status_code=502, detail=f"IT Lead unreachable: {e}")
 
 
-def _artifact_info(task_id: str, a):
-    """Artifact block for the task dialog: metadata as published by the
-    pipeline + live availability of the file on disk. When the task was
-    deleted the dir is gone -> available=False, the frontend disables the
-    download but keeps hash+size for integrity comparison."""
-    if not isinstance(a, dict) or not a.get("url"):
-        return None
-    info = dict(a)
-    name = os.path.basename(str(a.get("filename") or ""))
-    fp = os.path.join(ARTIFACTS_DIR, task_id, name) if name else ""
-    info["available"] = bool(fp and os.path.isfile(fp))
-    return info
-
-
 @app.get("/api/tasks/{task_id}/history")
 async def get_task_history(task_id: str):
     """Get task history from IT Lead server"""
@@ -1853,8 +1847,7 @@ async def get_task_history(task_id: str):
                         "status_history": history_result.get("status_history", []),
                         "activity": history_result.get("activity", []),
                         "pending_permission": history_result.get("pending_permission"),
-                        "screenshots": history_result.get("screenshots"),
-                        "artifact": _artifact_info(task_id, history_result.get("artifact"))
+                        "screenshots": history_result.get("screenshots")
                     }
                     return formatted_history
                 else:

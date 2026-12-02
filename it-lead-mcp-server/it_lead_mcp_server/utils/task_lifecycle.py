@@ -19,8 +19,6 @@ import subprocess
 
 RESULTS_LOCAL = "/tmp/mcp-vibe-coding-git/repo"
 SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
-
-
 def _disk_purge():
     """Ephemeral per-task dirs removed with the task. Env roots are read at
     call time (from .env), never frozen at import: SHOTS_DIR/{task} held the

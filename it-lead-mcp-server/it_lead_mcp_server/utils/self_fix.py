@@ -15,7 +15,6 @@ import json
 import os
 import shutil
 import subprocess
-import sys
 import threading
 import time
 
@@ -204,27 +203,6 @@ def _stat(files, task_id):
         f.split(f"results/{task_id}/")[-1] for f in files[:10]))[:500]
 
 
-def _gate_python():
-    """Interpreter the strict gate runs with. On the deployed platform that is
-    the venv which runs the platform code itself; a checkout without a venv
-    (CI, tests, fresh clone) falls back to the running interpreter instead of
-    crashing the gate with FileNotFoundError."""
-    venv = os.path.join(REPO, "it-lead-mcp-server", "venv", "bin", "python")
-    if os.path.exists(venv):
-        return venv
-    return sys.executable or "python3"
-
-
-def _gate_run(args, cwd):
-    """subprocess.run for the gate; a missing interpreter/module is a gate
-    failure with a readable detail, not an exception out of finalize()."""
-    try:
-        return subprocess.run(args, capture_output=True, text=True,
-                              timeout=600, cwd=cwd)
-    except OSError as e:
-        return subprocess.CompletedProcess(args, 127, "", f"не удалось запустить {args[0]}: {e}")
-
-
 def _verify_strict(area, tid, files):
     """Platform-area gate: the change must compile AND must ship a passing
     pytest test that covers it. Returns (ok, detail)."""
@@ -232,17 +210,24 @@ def _verify_strict(area, tid, files):
     rels = [f.split(f"results/{tid}/", 1)[-1] for f in files]
     py_changed = [r for r in rels if r.endswith(".py")]
     tests = [r for r in rels if os.path.basename(r).startswith("test_")]
-    py = _gate_python()
+    py = os.path.join(REPO, "it-lead-mcp-server", "venv", "bin", "python")
+    if not os.path.exists(py):
+        py = "python3"
+    if tests:
+        # the venv that runs the platform code is the one that must run its tests
+        py = os.path.join(REPO, "it-lead-mcp-server", "venv", "bin", "python")
     if py_changed:
-        r = _gate_run([py, "-m", "compileall", "-q"] +
-                      [os.path.join(fixed, p) for p in py_changed], fixed)
+        r = subprocess.run([py, "-m", "compileall", "-q"] +
+                           [os.path.join(fixed, p) for p in py_changed],
+                           capture_output=True, text=True, timeout=300, cwd=fixed)
         if r.returncode != 0:
             return False, "compileall: " + ((r.stdout or "") + (r.stderr or ""))[-600:]
     if not tests:
         return False, ("дифф не содержит теста (нужен test_*.py рядом с "
                        "изменяемым кодом) — платформенная правка без теста не "
                        "принимается")
-    r = _gate_run([py, "-m", "pytest", "-q", "-p", "no:cacheprovider"] + tests, fixed)
+    r = subprocess.run([py, "-m", "pytest", "-q", "-p", "no:cacheprovider"] + tests,
+                       capture_output=True, text=True, timeout=600, cwd=fixed)
     tail = ((r.stdout or "") + (r.stderr or ""))[-900:]
     if r.returncode != 0:
         return False, f"pytest ({len(tests)} файл(ов)) не прошёл:\n{tail}"

@@ -2,7 +2,6 @@
 Streamable HTTP Transport for MCP Server
 Modern Streamable HTTP transport implementation using a single /mcp endpoint
 """
-import os
 import asyncio
 import json
 from typing import Callable, Dict, Any
@@ -52,14 +51,9 @@ class StreamableHttpTransport:
                 
                 # Return the response
                 if response:
-                    # unbounded per-message debug log: it grew to ~1 GB on
-                    # tmpfs (RAM!) and nearly starved the builds. Off unless
-                    # MCP_DEBUG_LOG names a path.
-                    _dbg = os.environ.get("MCP_DEBUG_LOG")
-                    if _dbg:
-                        with open(_dbg, "a") as f:
-                            f.write(f"DEBUG: response is not None\n")
-                            f.write(f"DEBUG: response.to_json() = {response.to_json()}\n")
+                    with open("/tmp/mcp_debug.log", "a") as f:
+                        f.write(f"DEBUG: response is not None\n")
+                        f.write(f"DEBUG: response.to_json() = {response.to_json()}\n")
                     return JSONResponse(content=json.loads(response.to_json()))
                 else:
                     return JSONResponse(content={"jsonrpc": "2.0", "result": {}})

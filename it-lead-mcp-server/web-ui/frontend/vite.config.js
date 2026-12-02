@@ -25,6 +25,9 @@ export default defineConfig({
         target: 'http://localhost:8000',
         changeOrigin: true,
       },
+      // published task artifacts (apk + its .zip sibling) are served by the
+      // backend from ARTIFACTS_DIR; without this proxy the download links 404
+      // on the vite origin
       '/artifacts': {
         target: 'http://localhost:8000',
         changeOrigin: true,

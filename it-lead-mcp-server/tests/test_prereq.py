@@ -40,19 +40,10 @@ class _Conn:
     def commit(self):
         pass
 
-    def close(self):
-        # the recovery code closes the connection it opened
-        pass
-
 
 class _Storage:
     def __init__(self, statuses):
         self.connection = _Conn(statuses)
-
-    def new_connection(self):
-        # the production code takes a fresh connection per call (thread safety);
-        # the fake just hands out another cursor over the same rows
-        return self.connection
 
 
 def _mgr(statuses):
