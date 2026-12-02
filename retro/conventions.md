@@ -17,3 +17,5 @@ For self-fix/M6 tasks, edit only files explicitly listed in the task, make minim
 При self-fix M6 меняй только явно выданные файлы, минимально адресно; не добавляй зависимости и не правь package.json без крайней необходимости; если требуется изменение вне файлов — остановись и запроси уточнение. selffix-1795201829, selffix-1795201812, selffix-1795214025 (retro #11)
 
 Перед сдачей задачи всегда создавай и коммить требуемый артефакт result.py/result.js/result.html согласно типу задачи и локально запускай validate_artifact/smoke_run; не отправляй в QA без файла результата. task-1795676409000 (retro #13)
+
+При добавлении image/multimodal payload: сериализуй текст в UTF-8, не передавай бинарные данные в LLM, экранируй не-ASCII и проверяй UnicodeEncodeError до отправки; храни фото отдельно. task-1796030203664 (retro #15)
