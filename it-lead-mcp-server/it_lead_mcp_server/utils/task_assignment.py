@@ -28,6 +28,21 @@ try:
 except ValueError:
     PIPELINE_SLOTS = 2
 _PIPELINE_SEM = threading.BoundedSemaphore(PIPELINE_SLOTS)
+
+# Stall watchdog: minutes of total silence (no agent steps AND no workspace
+# file edits) after which a build is declared dead and auto-restarted. Read
+# at call time from the environment (.env), so ops can tune it without a code
+# change; 10 minutes is the default.
+STALL_KILL_MINUTES_DEFAULT = 10
+
+
+def _stall_kill_minutes():
+    try:
+        return max(1, int(os.environ.get("STALL_KILL_MINUTES",
+                                         STALL_KILL_MINUTES_DEFAULT)
+                          or STALL_KILL_MINUTES_DEFAULT))
+    except ValueError:
+        return STALL_KILL_MINUTES_DEFAULT
 from typing import Dict, List, Any, Optional
 from .task_routing_engine import TaskRoutingEngine, RoutingDecision
 from .llm_task_planner import LLMTaskPlanner
@@ -216,39 +231,153 @@ class TaskAssignmentManager:
         threading.Thread(target=self._stall_watch, daemon=True).start()
 
     def _stall_watch(self):
-        """A thread can also die silently by hanging (no exception at all):
-        alert when a task stays in_progress with no activity for too long."""
+        """A thread can also die silently by hanging (no exception at all).
+        Silence is measured on TWO liveness signals, not just agent steps: in
+        CLI fallback the SSE stream sees no steps while a live coder keeps
+        editing files in the build workspace. A task quiet on both signals
+        for STALL_KILL_MINUTES is exactly what an operator used to fix by
+        hand (abort_build + needs_revision + restart from_step=build) - the
+        pipeline now does it itself, max 2 auto-kills per task, then parks
+        the task honestly and raises watchdog_gave_up. Tasks waiting on a
+        human are never touched."""
         import time as _t
         while True:
             _t.sleep(300)
             try:
                 if not self.task_storage:
                     continue
+                kill_min = _stall_kill_minutes()
                 cur = self.task_storage.connection.cursor()
                 cur.execute(
-                    "SELECT task_id, EXTRACT(EPOCH FROM (now()-last_beat))::int FROM ("
+                    "SELECT task_id, status, EXTRACT(EPOCH FROM (now()-last_beat))::int FROM ("
                     "  SELECT task_id, GREATEST(updated_at, COALESCE(("
                     "    SELECT to_timestamp(max((a->>'ts')::double precision)) "
                     "    FROM jsonb_array_elements(COALESCE(activity,'[]'::jsonb)) a"
                     "    WHERE (a->>'ts') ~ '^[0-9]'), to_timestamp(0))) AS last_beat, status"
                     "  FROM task_registry) x "
                     "WHERE status IN ('in_progress','rework_in_progress') "
-                    "AND last_beat < now() - interval '20 minutes' LIMIT 20")
+                    "AND last_beat < now() - (%s * interval '1 minute') LIMIT 20",
+                    (kill_min,))
                 rows = cur.fetchall()
                 self.task_storage.connection.commit()
                 cur.close()
-                for tid, idle in rows:
-                    _, md = self._md_of(tid)
-                    last = float(md.get("stall_alerted_at") or 0)
-                    if _t.time() - last < 1800:
-                        continue
-                    self._merge_metadata(tid, {"stall_alerted_at": _t.time()})
-                    self._log_activity(tid, "pipeline_stalled", agent="it-lead",
-                                       detail=f"нет активности {idle//60} мин — "
-                                              "поток, вероятно, завис (проверь "
-                                              "journalctl -u mcp-it-lead)")
+                for tid, status, idle in rows:
+                    try:
+                        self._stall_act(tid, status, float(idle or 0))
+                    except Exception:
+                        pass
             except Exception:
                 pass
+
+    def _stall_kill_decision(self, status, md, now, last_step_ts, ws_newest_ts,
+                             kill_min=None):
+        """Watchdog verdict for one task - pure, no DB/network (unit-testable).
+
+        Liveness signals: agent steps (`last_step_ts`, from the activity log)
+        and workspace file mtimes (`ws_newest_ts`, from the build workspace
+        dir; None when the workspace does not exist yet, then steps alone
+        decide). A build is 'silent' only when BOTH signals are quiet for
+        >= kill_min minutes. Tasks waiting on a human (awaiting_input,
+        pending clarifications - which includes spec/mockup approval asks -
+        or a pending permission request) are never touched. Returns
+        ('kill'|'give_up', silence_minutes) or None. The third signal from
+        the spec (live TCP connection of impl-eng to the LLM provider) is
+        deliberately not needed: the first two are sufficient.
+        """
+        if status not in ("in_progress", "rework_in_progress"):
+            return None
+        md = md if isinstance(md, dict) else {}
+        if md.get("pending_permission"):
+            return None
+        cl = md.get("clarifications")
+        if isinstance(cl, list) and any(
+                isinstance(c, dict) and c.get("status") == "pending" for c in cl):
+            return None
+        if kill_min is None:
+            kill_min = _stall_kill_minutes()
+        idles = [max(0.0, now - float(last_step_ts or now))]
+        if ws_newest_ts:
+            idles.append(max(0.0, now - float(ws_newest_ts)))
+        silence_min = int(min(idles) // 60)
+        if silence_min < kill_min:
+            return None
+        try:
+            kills = int(md.get("watchdog_kills") or 0)
+        except (TypeError, ValueError):
+            kills = 0
+        if kills >= 2:
+            return ("give_up", silence_min)
+        return ("kill", silence_min)
+
+    def _stall_act(self, task_id, status, idle_s):
+        """Apply the watchdog verdict to one stalled candidate (DB side)."""
+        import time as _t
+        now = _t.time()
+        task, md = self._md_of(task_id)
+        # the sweep's status may be stale: the task could have finished or gone
+        # awaiting_input in the meantime - trust the fresh row
+        status = (task or {}).get("status") or status
+        # liveness signal 2: newest mtime in the task's build workspace - the
+        # same per-task dir the build thread uses (derived via
+        # _workspace_progress from the build config, not hardcoded here).
+        ws_newest = None
+        try:
+            prog = self._workspace_progress(task_id, 0)
+            if prog and prog.get("newest"):
+                ws_newest = prog["newest"]
+        except Exception:
+            pass
+        verdict = self._stall_kill_decision(status, md, now,
+                                            now - idle_s, ws_newest)
+        if not verdict:
+            return
+        action, silence_min = verdict
+        reason = f"watchdog: сборка зависла (тишина {silence_min} мин)"
+        self._merge_metadata(task_id, {"stall_alerted_at": now})
+        self._log_activity(task_id, "pipeline_stalled", agent="it-lead",
+                           detail=f"ни шагов, ни правок в воркспейсе {silence_min} мин — "
+                                  + ("авто-килл и перезапуск сборки" if action == "kill"
+                                     else "лимит авто-киллов исчерпан"))
+        if action == "give_up":
+            self._update_task_status(task_id, "needs_revision", reason)
+            self._log_activity(task_id, "watchdog_gave_up", agent="it-lead",
+                               detail="сделано 2 авто-килла, перезапуск не помог — "
+                                      "нужен оператор")
+            return
+        self._merge_metadata(task_id, {"watchdog_kills":
+                                       int(md.get("watchdog_kills") or 0) + 1})
+        self._abort_build_session(task_id)
+        self._update_task_status(task_id, "needs_revision", reason)
+        self._log_activity(task_id, "watchdog_kill", agent="it-lead",
+                           detail=f"abort_build + restart from_step=build "
+                                  f"(авто-килл {int(md.get('watchdog_kills') or 0) + 1}/2)")
+        try:
+            res = self.restart_task(task_id, from_step="build")
+            if not (isinstance(res, dict) and res.get("success")):
+                self._log_activity(
+                    task_id, "watchdog_restart_failed", agent="it-lead",
+                    detail=str((res or {}).get("error") or res)[:200])
+        except Exception as e:
+            self._log_activity(task_id, "watchdog_restart_failed",
+                               agent="it-lead", detail=str(e)[:200])
+
+    def _abort_build_session(self, task_id):
+        """Ask implementation-engineer to kill the coder's build session
+        (same JSON-RPC call cancel_task uses; best-effort)."""
+        try:
+            ep = self.routing_engine.get_agent_endpoint("implementation-engineer")
+            ep = ep.replace("0.0.0.0", "127.0.0.1")
+            r = requests.post(ep, json={
+                "jsonrpc": "2.0", "id": f"watchdog-{task_id}", "method": "tools/call",
+                "params": {"name": "abort_build", "arguments": {"task_id": task_id}}},
+                timeout=30)
+            body = r.json().get("result", {})
+            if isinstance(body, dict) and isinstance(body.get("result"), dict):
+                body = body["result"]
+            return bool(isinstance(body, dict) and body.get("success"))
+        except Exception as e:
+            print(f"watchdog {task_id}: abort_build not confirmed ({e})", flush=True)
+            return False
 
     def _auto_recovery_loop(self, interval: int = 120):
         import time as _t
@@ -930,8 +1059,11 @@ class TaskAssignmentManager:
         finally:
             shutil.rmtree(work, ignore_errors=True)
 
-    def _deploy_multifile(self, task_id, git_url):
-        """Call DevOps deploy_web_application for a fan-out tree. Returns result dict."""
+    def _deploy_multifile(self, task_id, git_url, env_file=None):
+        """Call DevOps deploy_web_application for a fan-out tree. Returns result dict.
+        env_file: host path to a docker --env-file with the product's declarative
+        runtime env (see product_deploy.product_env). Tasks without a product
+        pass None and deploy exactly as before."""
         try:
             services = self.mcp_registry_client.list_services(use_cache=False)
         except Exception as e:
@@ -961,18 +1093,107 @@ class TaskAssignmentManager:
         except Exception as e:
             print(f"⚠️ run contract lookup failed: {e}")
         try:
+            args = {"task_id": task_id, "git_url": git_url,
+                    "container_port": 5000,
+                    "run_contract": contract}
+            if env_file:
+                args["env_file"] = env_file
             r = requests.post(ep, json={
                 "jsonrpc": "2.0", "id": f"deploy-{task_id}", "method": "tools/call",
                 "params": {"name": "deploy_web_application",
-                           "arguments": {"task_id": task_id, "git_url": git_url,
-                                         "container_port": 5000,
-                                         "run_contract": contract}}}, timeout=600)
+                           "arguments": args}}, timeout=600)
             out = r.json().get("result", {})
             if isinstance(out, dict) and isinstance(out.get("result"), dict):
                 out = out["result"]
             return out if isinstance(out, dict) else {}
         except Exception as e:
             return {"error": str(e)}
+
+    def _product_id_of(self, dep_tid, metadata):
+        """product_id of the deploy, from the passed metadata or the task row."""
+        try:
+            pid = self._pid_from(metadata or {})
+            if pid:
+                return pid
+            if self.task_storage:
+                return self._pid_from(self._md_of(dep_tid)[1])
+        except Exception:
+            pass
+        return None
+
+    def _product_name(self, pid):
+        if not pid or not self.task_storage:
+            return None
+        try:
+            from . import products as _prod
+            u = _prod.urls(self.task_storage.connection, pid)
+            return (u or {}).get("name")
+        except Exception:
+            return None
+
+    def _product_env_file(self, dep_tid, metadata):
+        """Declarative runtime env for the task's product: PRODUCT_<NAME>_ENV_*
+        lines from the host .env, materialized as a docker --env-file so the
+        vars survive an image swap (bp-diary postmortem: OCR died silently
+        when the new image lacked the baked-in LLM_PROVIDER_MODEL_AND_KEY_SOURCE).
+        None for tasks without a product or without declared vars."""
+        try:
+            name = self._product_name(self._product_id_of(dep_tid, metadata))
+            if not name:
+                return None
+            from . import product_deploy as pd
+            env = pd.product_env(name)
+            if not env:
+                return None
+            path = pd.write_env_file(name, env)
+            self._log_activity(dep_tid, "deploy_env", agent="it-lead",
+                               detail=f"{len(env)} product var(s) from host .env")
+            return path
+        except Exception as e:
+            print(f"⚠️ product env skipped: {str(e)[:150]}")
+            return None
+
+    def _promote_product_alias(self, dep_tid, dep, metadata):
+        """After a healthy deploy of a PRODUCT task: switch the stable alias
+        /<name>/ to the new container (config generated, nginx -s reload),
+        301 the task URL to it, and only then stop the previous prod container
+        of the SAME product (deploy_retired in activity). Returns the stable
+        URL. None for preview deploys (no product_id) and on any nginx/env
+        problem - those keep the task URL, behavior unchanged."""
+        try:
+            pid = self._product_id_of(dep_tid, metadata)
+            if not pid:
+                return None
+            port = (dep or {}).get("host_port")
+            container = (dep or {}).get("container_id")
+            if not port:
+                return None
+            name = self._product_name(pid)
+            if not name:
+                return None
+            from . import product_deploy as pd
+            prev = pd.previous_deployment(self.task_storage.connection, pid)
+            url = pd.apply_alias(name, dep_tid, port)
+            if not url:
+                return None
+            pd.remember_deployment(self.task_storage.connection, pid, container,
+                                   port, dep_tid, pd.alias_for(name))
+            old = (prev or {}).get("container")
+            if old and old != container:
+                if pd.is_test_container(old):
+                    self._log_activity(dep_tid, "deploy_retired", agent="it-lead",
+                                       detail=f"left test container {old} untouched")
+                elif pd.retire_container(old):
+                    self._log_activity(dep_tid, "deploy_retired", agent="it-lead",
+                                       detail=f"stopped previous prod container {old} "
+                                              f"(task {(prev or {}).get('task_id')})")
+                else:
+                    self._log_activity(dep_tid, "deploy_retired", agent="it-lead",
+                                       detail=f"could not stop {old}")
+            return url
+        except Exception as e:
+            print(f"⚠️ product alias promotion skipped: {str(e)[:150]}")
+            return None
 
     def _serve_auth(self):
         url = (os.environ.get("OPENCODE_SERVE_URL") or "").rstrip("/")
@@ -1537,6 +1758,13 @@ class TaskAssignmentManager:
                                              "clarification timeout during build")
                     self._log_activity(task_id, "clarification_timeout", agent="it-lead")
                     return None, "awaiting_input", "clarification timeout during build"
+                if self._is_terminal(task_id):
+                    # operator cancelled mid-build: do not wake the coder session
+                    self._log_activity(task_id, "clarification_resume_skipped",
+                                       agent="it-lead",
+                                       detail=f"задача в терминальном статусе "
+                                              f"'{self._task_status(task_id)}'; сборку не возобновляем")
+                    return None, "awaiting_input", "task terminal; build not resumed"
                 self._log_activity(task_id, "clarification_resumed", agent="it-lead",
                                    detail="coder session resumed with requestor answers")
                 self._update_task_status(task_id, "in_progress",
@@ -1598,6 +1826,32 @@ class TaskAssignmentManager:
                       "DATA_DIR", "PROJECTS_SSH", "PROJECTS_DIR", "QA_SMOKE_USER")
     SECRET_MARKERS = ("PASSWORD", "TOKEN", "SECRET", "KEY", "PAT")
 
+    # Terminal statuses: the pipeline is over for such a task. No clarification
+    # may be written into one and no resume path may wake its planner
+    # (live bug: an old form re-submitted to a cancelled task re-planned it
+    # and re-raised fresh pending questions in the bell).
+    TERMINAL_STATUSES = ("cancelled", "failed", "done")
+
+    # Fields the planner keeps asking although the TASK CONTEXT already answers
+    # them: product_id set -> the code lives in the product mirror; attachments
+    # present -> the picture is already there (bp-diary-web case).
+    ARTIFACT_PATH_FIELDS = ("EXISTING_ARTIFACT_PATH", "ARTIFACT_PATH", "CODE_PATH",
+                            "EXISTING_CODE_PATH", "SOURCE_CODE_PATH", "REPO_PATH",
+                            "REPOSITORY_PATH", "PROJECT_PATH", "ARTIFACT_LOCATION")
+    REFERENCE_IMAGE_FIELDS = ("REFERENCE_IMAGE", "REFERENCE_PHOTO", "REFERENCE_PICTURE",
+                              "MOCKUP_IMAGE", "SCREENSHOT", "IMAGE_ATTACHMENT",
+                              "ATTACHED_IMAGE", "ATTACHED_PHOTO")
+    ARTIFACT_PATH_HINTS = ("путь к существующ", "путь к артефакт", "путь к коду",
+                           "путь к репозит", "где лежит код", "расположение кода",
+                           "artifact path", "path to the existing", "path to the code",
+                           "path to the repo", "existing artifact")
+    REFERENCE_IMAGE_HINTS = ("приложите картинк", "приложите изображен", "приложите фото",
+                             "приложите скриншот", "прикрепите картинк",
+                             "прикрепите изображен", "прикрепите фото",
+                             "скиньте картинк", "скиньте фото",
+                             "attach image", "attach an image", "attach a picture",
+                             "attach a photo", "attach screenshot", "reference image")
+
     def _autoanswer(self, field):
         """(text, is_secret) if this host can answer `field` itself, else None.
 
@@ -1642,15 +1896,115 @@ class TaskAssignmentManager:
             return None
         return None
 
+    def _task_status(self, task_id):
+        try:
+            task = self.task_storage.get_task(task_id) if self.task_storage else None
+            return str((task or {}).get("status") or "")
+        except Exception:
+            return ""
+
+    def _is_terminal(self, task_id):
+        return self._task_status(task_id) in self.TERMINAL_STATUSES
+
+    def _product_card(self, metadata):
+        """{name, mirror_url} of the product the task builds on, or None.
+        Best-effort: no product_id, no DB or a query error all mean None."""
+        try:
+            pid = self._pid_from(metadata or {})
+            if not pid or not self.task_storage:
+                return None
+            with self.task_storage.connection.cursor() as cur:
+                cur.execute(
+                    "SELECT name, COALESCE(NULLIF(mirror_url, ''), NULLIF(work_url, ''), "
+                    "NULLIF(github_url, ''), NULLIF(upstream_url, '')) "
+                    "FROM products WHERE id = %s", (int(pid),))
+                row = cur.fetchone()
+            self.task_storage.connection.commit()
+            if not row:
+                return None
+            return {"name": str(row[0] or ""), "mirror_url": str(row[1] or "")}
+        except Exception:
+            return None
+
+    def _attachment_names(self, task_id):
+        """File names attached to the task (the web-ui keeps uploads in
+        data/task-files/<task_id>/); [] when there are none."""
+        try:
+            d = os.path.join(_BASE_DIR, "data", "task-files", str(task_id))
+            if os.path.isdir(d):
+                return sorted(f for f in os.listdir(d)
+                              if os.path.isfile(os.path.join(d, f)))
+        except Exception:
+            pass
+        return []
+
+    @classmethod
+    def _context_autoanswer(cls, field, question="", has_product=False,
+                            has_attachments=False):
+        """(text, is_secret) when the task context already answers the question
+        - the human must not be paged for what the task itself carries.
+        Pure function: no DB, no env, so it is unit-testable as-is."""
+        f = (field or "").strip().upper().replace(" ", "_")
+        q = (question or "").lower()
+        if has_product and (f in cls.ARTIFACT_PATH_FIELDS
+                            or any(h in q for h in cls.ARTIFACT_PATH_HINTS)):
+            return ("код в зеркале продукта (см. карточку продукта в промпте: "
+                    "mirror_url); путь к существующему артефакту указывать не нужно "
+                    "— осматривай зеркало сам (git ls-remote/описание из metadata "
+                    "достаточно)", False)
+        if has_attachments and (f in cls.REFERENCE_IMAGE_FIELDS
+                                or any(h in q for h in cls.REFERENCE_IMAGE_HINTS)):
+            return ("изображение приложено к задаче (лежит в task-files, "
+                    "кодеру передаётся как input/) — просить вложение не нужно", False)
+        return None
+
+    @staticmethod
+    def _planner_context_block(product=None, attachments=None, sample_passport=None):
+        """Authoritative facts injected into the planner prompt so it stops
+        asking what the task already answers: the product card (the existing
+        code lives in the mirror) and the attachment list. '' when nothing."""
+        lines = []
+        if product and (product.get("name") or product.get("mirror_url")):
+            lines.append("## PRODUCT CARD (existing code — authoritative)")
+            lines.append(f"- name: {product.get('name') or '?'}")
+            if product.get("mirror_url"):
+                lines.append(f"- mirror_url: {product['mirror_url']}")
+            lines.append("- существующий код — в этом репозитории; вопросы про путь к "
+                         "существующему артефакту запрещены, осматривай зеркало сам "
+                         "(git ls-remote/описание из metadata достаточно, клонировать "
+                         "планировщику не обязательно).")
+            lines.append("- если задача сформулирована как доработка продукта, "
+                         "технология и формат существующего артефакта (OUTPUT_FORMAT "
+                         "и т.п.) наследуются из продукта; спрашивать только при "
+                         "реальном конфликте.")
+        if attachments:
+            lines.append("## ATTACHMENTS (already provided with the task)")
+            lines.append("- files: " + ", ".join(list(attachments)[:20]))
+            if sample_passport:
+                lines.append("- sample_passport: " + str(sample_passport)[:600])
+            lines.append("- вопросы вида «приложите картинку/файл» запрещены: "
+                         "вложения есть, кодер получит их как input/.")
+        return "\n".join(lines)
+
     def _create_clarifications(self, task_id, items, asked_by):
         """Normalize need_info items into metadata.clarifications. Fields that
         are already pending or answered are skipped: never re-ask the requestor
-        the same question."""
+        the same question. A terminal task (cancelled/failed/done) accepts no
+        clarifications at all - an old form must not resurrect its planner."""
+        if self._is_terminal(task_id):
+            self._log_activity(
+                task_id, "clarification_rejected", agent="it-lead",
+                detail=f"задача в терминальном статусе "
+                       f"'{self._task_status(task_id)}'; уточнения не принимаются")
+            self._last_auto = []
+            return []
         _, md = self._md_of(task_id)
         cl = md.get("clarifications") or []
         known = {c.get("field") for c in cl}
         added = []
         self._last_auto = []
+        has_product = bool(self._pid_from(md))
+        has_attachments = bool(self._attachment_names(task_id))
         for i, it in enumerate(items[:5]):
             if not isinstance(it, dict):
                 continue
@@ -1659,7 +2013,14 @@ class TaskAssignmentManager:
                 continue
             # the host answers what the host knows; only the rest reaches the
             # requestor's bell
-            auto = self._autoanswer(field) or self._prior_answer(task_id, field)
+            question = str(it.get("question") or field)
+            auto, src = self._autoanswer(field), "host_env"
+            if not auto:
+                auto, src = self._prior_answer(task_id, field), "prior_answer"
+            if not auto:
+                auto = self._context_autoanswer(field, question,
+                                                has_product, has_attachments)
+                src = "task_context"
             if auto:
                 text, is_secret = auto if isinstance(auto, tuple) else (auto, False)
                 entry = {"id": f"clr-{int(time.time())}-{i}", "field": field,
@@ -1667,7 +2028,7 @@ class TaskAssignmentManager:
                          "why": str(it.get("why") or "")[:300],
                          "asked_by": asked_by, "status": "answered",
                          "asked_at": time.time(), "answer": text[:4000],
-                         "is_secret": is_secret, "answered_by": "host_env",
+                         "is_secret": is_secret, "answered_by": src,
                          "answered_at": time.time()}
                 cl.append(entry)
                 known.add(field)
@@ -1729,6 +2090,13 @@ class TaskAssignmentManager:
             self._update_task_status(task_id, "needs_revision",
                                      "clarification timeout: no answer from the requestor")
             self._log_activity(task_id, "clarification_timeout", agent="it-lead")
+            return
+        if self._is_terminal(task_id):
+            # cancelled/failed while we waited: its questions are extinguished,
+            # and re-planning a finished task is exactly the 10:40 live bug
+            self._log_activity(task_id, "clarification_resume_skipped", agent="it-lead",
+                               detail=f"задача в терминальном статусе "
+                                      f"'{self._task_status(task_id)}'; возобновление отменено")
             return
         task, md = self._md_of(task_id)
         ctx = md.get("clarification_context") or {}
@@ -2754,7 +3122,8 @@ class TaskAssignmentManager:
         if want_deploy and git_url:
             dep_tid = deploy_task_id or task_id
             self._log_activity(task_id, "deploy", agent="devops-release-engineer", detail="started")
-            dep = self._deploy_multifile(dep_tid, git_url)
+            env_file = self._product_env_file(dep_tid, metadata)
+            dep = self._deploy_multifile(dep_tid, git_url, env_file=env_file)
             url = dep.get("deployment_url")
             self._log_activity(task_id, "deploy_done", agent="devops-release-engineer",
                                detail=url or f"error: {str(dep.get('error'))[:200]}")
@@ -2765,7 +3134,7 @@ class TaskAssignmentManager:
                     task_id, task_description, file_manifest, coder_endpoint,
                     git_url, manifest_str, fake_qa)
                 if fixed:
-                    dep = self._deploy_multifile(dep_tid, git_url)
+                    dep = self._deploy_multifile(dep_tid, git_url, env_file=env_file)
                     url = dep.get("deployment_url")
             if url:
                 healthy, why = self._deployment_healthy(url)
@@ -2775,6 +3144,14 @@ class TaskAssignmentManager:
                     self._update_task_status(task_id, "needs_revision",
                                              f"deployed container unhealthy at {url}: {why}")
                     return
+                # healthy: a product task gets its stable alias URL now, and the
+                # previous prod container of THIS product is stopped (postmortem
+                # fixes 1+3). Preview deploys (no product_id) keep the task URL.
+                stable = self._promote_product_alias(dep_tid, dep, metadata)
+                if stable:
+                    self._log_activity(task_id, "deploy_alias", agent="it-lead", detail=stable)
+                    self._merge_metadata(task_id, {"deployment_url": stable})
+                    url = stable
                 shot = self._capture_screenshot(task_id, url)
                 if shot:
                     self._merge_metadata(task_id, {"screenshots": [
@@ -3335,6 +3712,19 @@ class TaskAssignmentManager:
                   f"(rule hint: {routing_decision.matched_rule_id}, "
                   f"reason: {routing_decision.llm_reason})")
 
+            # bp-diary-web case: the planner asked "укажите путь к артефакту" and
+            # "приложите картинку" although the task carried product_id (mirror
+            # with the code) and an attachment. Feed it those facts up front.
+            planner_context = ""
+            try:
+                _pp = (metadata or {}).get("sample_passport") or \
+                    self._md_of(task_id)[1].get("sample_passport") or ""
+                planner_context = self._planner_context_block(
+                    product=self._product_card(metadata),
+                    attachments=self._attachment_names(task_id),
+                    sample_passport=_pp)
+            except Exception as e:
+                print(f"⚠️ planner context block failed for {task_id}: {e}", flush=True)
             try:
                 llm_plan = self.llm_planner.plan_task_assignment(
                     task_description,
@@ -3345,7 +3735,8 @@ class TaskAssignmentManager:
                         "confidence": routing_decision.confidence,
                         "matched_rules": routing_decision.metadata.get("matched_rules", []),
                         "conflicting_assignees": routing_decision.metadata.get("conflicting_assignees", [])
-                    }
+                    },
+                    extra_context=planner_context
                 )
                 print(f"✅ LLM planner returned, llm_plan type: {type(llm_plan)}")
             except Exception as e:
@@ -5248,6 +5639,26 @@ Please generate the complete, corrected code with proper {metadata.get('language
                                  force=True)
         self._log_activity(task_id, "cancelled", agent="it-lead",
                            detail=f"operator cancel (was {status})")
+        # Extinguish pending questions with the task: the bell must not show
+        # forms of a cancelled task - a human clicking one used to wake the
+        # planner and re-raise fresh clarifications on a dead task.
+        try:
+            _, md = self._md_of(task_id)
+            cl = md.get("clarifications") or []
+            n = 0
+            for c in cl:
+                if c.get("status") == "pending":
+                    c["status"] = "cancelled"
+                    c["answer"] = "задача отменена"
+                    c["answered_at"] = time.time()
+                    n += 1
+            if n:
+                self._merge_metadata(task_id, {"clarifications": cl})
+                self._log_activity(task_id, "clarifications_cancelled", agent="it-lead",
+                                   detail=f"погашено pending-уточнений: {n}")
+        except Exception as e:
+            print(f"⚠️ cancel_task {task_id}: clarifications not extinguished: {e}",
+                  flush=True)
         aborted = False
         try:
             ep = self.routing_engine.get_agent_endpoint("implementation-engineer")
@@ -5509,11 +5920,18 @@ Please generate the complete, corrected code with proper {metadata.get('language
                                                  metadata=metadata,
                                                  prebuilt_git_url=git_url)
                 elif from_step == "deploy":
-                    res = self._deploy_multifile(task_id, git_url)
+                    res = self._deploy_multifile(task_id, git_url,
+                                                 env_file=self._product_env_file(task_id, metadata))
                     if isinstance(res, dict) and res.get("error"):
                         self._update_task_status(task_id, "failed",
                                                  f"restart(deploy) failed: {str(res['error'])[:300]}")
                     else:
+                        # devops already gated the container (running, no restart
+                        # loops) before returning: a product task reclaims its
+                        # stable alias and retires the container this replaced.
+                        stable = self._promote_product_alias(task_id, res, metadata)
+                        if stable:
+                            self._merge_metadata(task_id, {"deployment_url": stable})
                         self._log_activity(task_id, "deploy_restarted_done",
                                            agent="devops-engineer", detail=str(res)[:200])
                         self._update_task_status(task_id, "done", "redeployed on restart")

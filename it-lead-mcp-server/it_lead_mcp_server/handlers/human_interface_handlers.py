@@ -692,6 +692,14 @@ class HumanInterfaceHandlers:
         task = self.task_storage.get_task(task_id)
         if not task:
             return {"success": False, "error": f"Task not found: {task_id}"}
+        status = str(task.get("status") or "")
+        if status in ("cancelled", "failed", "done"):
+            # terminal task: an old form re-submitted here must not wake the
+            # planner (live bug: a cancelled task got fresh pending questions
+            # and re-entered the bell). The web-ui maps terminal -> HTTP 409.
+            return {"success": False, "terminal": True,
+                    "error": f"задача в терминальном статусе '{status}': "
+                             "уточнения не принимаются"}
         md = task.get("metadata", {}) or {}
         if isinstance(md, str):
             try:

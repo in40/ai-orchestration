@@ -1,0 +1,286 @@
+"""Product deploy edge: stable alias URL, declarative runtime env, retirement
+of the previous container.
+
+Postmortem (bp-diary): task deploys were published at :3080/task-<id>/, so
+every redeploy changed the product's URL (bookmarks and phones broke); a new
+image silently lost runtime env that had been baked into the old container
+(OCR died with 'LLM не настроена'); and old product containers kept running
+side by side with copies of personal data.
+
+Fixes, per the repo's existing conventions:
+1) stable per-product alias /<alias>/ on the :3080 edge (deploy/nginx-edge.conf
+   includes /etc/nginx/mcp-deployments/*.conf). The alias follows the product
+   NAME and proxies to the port of the product's CURRENT prod container; the
+   retired task URL stays alive as a 301 to the alias.
+2) product runtime env is declarative in the host .env (PRODUCT_<NAME>_ENV_*),
+   the same gitignored config source products.py already reads (PAT_FILE).
+   Every deploy materializes it into a docker --env-file (mode 0600). Secrets
+   are never committed and never baked into images.
+3) after the new deploy passes its healthcheck, the previous prod container of
+   the SAME product is stopped (deploy_retired in activity). test-* containers
+   are never touched.
+
+Tasks without a product_id (one-off previews) keep the old behavior entirely:
+task URL, no alias, no retirement. Paths/URLs come from .env/config only.
+"""
+import os
+import re
+import subprocess
+from pathlib import Path
+
+DEFAULT_EDGE_PORT = "3080"
+DEFAULT_NGINX_BIN = "/usr/sbin/nginx"
+DEFAULT_EDGE_CONF_DIR = "/etc/nginx/mcp-deployments"
+DEFAULT_PRODUCT_ENV_DIR = "/var/lib/mcp-deploy/product-env"
+
+
+def edge_port():
+    return (os.environ.get("DEPLOY_EDGE_PORT") or DEFAULT_EDGE_PORT).strip()
+
+
+def deployment_host():
+    return (os.environ.get("DEPLOYMENT_HOST") or "127.0.0.1").strip()
+
+
+def edge_conf_dir():
+    return (os.environ.get("MCP_EDGE_CONF_DIR") or DEFAULT_EDGE_CONF_DIR).strip()
+
+
+def slug(text):
+    """nginx-safe path segment: lowercase [a-z0-9_.-], same normalization the
+    devops edge uses for task ids."""
+    s = re.sub(r"[^a-z0-9_.-]", "-", str(text or "").strip().lower())
+    return s.strip("-.")
+
+
+def alias_for(product_name):
+    """Stable product alias: product 'bp-diary' -> /bp-diary/."""
+    return slug(product_name)
+
+
+def env_prefix(product_name):
+    """Product 'bp-diary' -> PRODUCT_BP_DIARY_ENV_ (host .env convention)."""
+    core = re.sub(r"[^A-Z0-9]", "_", str(product_name or "").strip().upper())
+    return f"PRODUCT_{core}_ENV_" if core else ""
+
+
+def host_env_path():
+    """Host .env - the repo's declarative config source (same convention as
+    products.PAT_FILE: BASE_DIR/.env, overridable via PRODUCT_ENV_SOURCE)."""
+    p = (os.environ.get("PRODUCT_ENV_SOURCE") or "").strip()
+    if p:
+        return p
+    base = os.environ.get("BASE_DIR") or str(Path(__file__).resolve().parents[3])
+    return os.path.join(base, ".env")
+
+
+def parse_env_file(path):
+    """Minimal dotenv parse: KEY=VALUE lines, comments and blanks skipped,
+    surrounding quotes stripped."""
+    out = {}
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k, v = k.strip(), v.strip().strip('"').strip("'")
+                if k:
+                    out[k] = v
+    except OSError:
+        pass
+    return out
+
+
+def product_env(product_name, source=None):
+    """Declarative runtime env of a product: PRODUCT_<NAME>_ENV_<VAR> lines
+    from the host .env, prefix stripped. {} when nothing is declared - the
+    deploy then runs without --env-file, exactly as before."""
+    prefix = env_prefix(product_name)
+    if not prefix:
+        return {}
+    raw = parse_env_file(source or host_env_path())
+    return {k[len(prefix):]: v for k, v in raw.items()
+            if k.startswith(prefix) and len(k) > len(prefix)}
+
+
+def write_env_file(product_name, env_map, dest_dir=None):
+    """Materialize the product env as a docker --env-file. Mode 0600: it may
+    carry secrets, it lives outside any repo, it is never committed."""
+    d = (dest_dir or os.environ.get("PRODUCT_ENV_DIR") or DEFAULT_PRODUCT_ENV_DIR).strip()
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, slug(product_name) + ".env")
+    body = "".join(f"{k}={v}\n" for k, v in sorted((env_map or {}).items()))
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(body)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    return path
+
+
+def render_alias_location(alias, host_port):
+    """nginx location for the stable product URL: /<alias>/ -> the CURRENT
+    prod container's loopback port (the :3080 edge is the only public door)."""
+    return (f"# product alias {alias}: stable URL -> current prod container :{host_port}\n"
+            f"location /{alias}/ {{\n"
+            f"    proxy_pass http://127.0.0.1:{host_port}/;\n"
+            "    proxy_set_header Host $host;\n"
+            "    proxy_read_timeout 300s;\n"
+            "}\n")
+
+
+def render_task_redirect(task_slug, alias):
+    """Retired task URL stays valid as a 301 to the stable alias, so phones
+    and bookmarks survive the next redeploy under a new task id."""
+    return (f"# task {task_slug}: retired -> 301 to product alias /{alias}/\n"
+            f"location /{task_slug}/ {{\n"
+            f"    return 301 /{alias}/;\n"
+            "}\n")
+
+
+def nginx_reload(nginx_bin=None):
+    """nginx -t first; reload only a config that validates. False on any
+    failure (caller keeps the previous routing)."""
+    nb = nginx_bin or os.environ.get("NGINX_BIN") or DEFAULT_NGINX_BIN
+    try:
+        t = subprocess.run([nb, "-t"], capture_output=True, timeout=20)
+        if t.returncode != 0:
+            return False
+        subprocess.run([nb, "-s", "reload"], capture_output=True, timeout=20)
+        return True
+    except Exception:
+        return False
+
+
+def _read(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def _write(path, text):
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+def _remove(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def apply_alias(product_name, task_id, host_port):
+    """Point /<alias>/ at the new container and 301 the task URL to it, each
+    step gated by nginx -t + reload. Returns the stable URL, or None when
+    nginx rejected the config (then nothing on disk changed and the caller
+    keeps the task URL)."""
+    alias = alias_for(product_name)
+    tslug = slug(task_id)
+    if not alias or not tslug or not host_port:
+        return None
+    d = edge_conf_dir()
+    try:
+        os.makedirs(d, exist_ok=True)
+    except OSError:
+        return None
+    alias_path = os.path.join(d, f"{alias}.conf")
+    task_path = os.path.join(d, f"{tslug}.conf")
+    old_alias, old_task = _read(alias_path), _read(task_path)
+    _write(alias_path, render_alias_location(alias, host_port))
+    if not nginx_reload():
+        _remove(alias_path)
+        if old_alias is not None:
+            _write(alias_path, old_alias)
+        return None
+    if tslug != alias:
+        _write(task_path, render_task_redirect(tslug, alias))
+        if not nginx_reload():
+            # revert both files: the new container stays reachable by task URL
+            if old_alias is None:
+                _remove(alias_path)
+            else:
+                _write(alias_path, old_alias)
+            if old_task is None:
+                _remove(task_path)
+            else:
+                _write(task_path, old_task)
+            nginx_reload()
+            return None
+    return f"http://{deployment_host()}:{edge_port()}/{alias}/"
+
+
+def is_test_container(name):
+    """test-* containers belong to test tasks and are never retired."""
+    n = str(name or "").strip().lower()
+    base = n[len("deploy-"):] if n.startswith("deploy-") else n
+    return base.startswith("test-") or base.startswith("test_")
+
+
+def retire_container(container_name):
+    """Stop (then remove) the retired prod container of the product. Refuses
+    empty and test-* names; other products' containers are never passed here
+    because the caller looks the name up from the product's own record."""
+    if not container_name or is_test_container(container_name):
+        return False
+    try:
+        st = subprocess.run(["docker", "stop", str(container_name)],
+                            capture_output=True, timeout=90)
+        subprocess.run(["docker", "rm", "-f", str(container_name)],
+                       capture_output=True, timeout=30)
+        return st.returncode == 0
+    except Exception:
+        return False
+
+
+# --- product deploy state ----------------------------------------------------
+# Which container currently serves a product: stored on the products row, same
+# ALTER TABLE ADD COLUMN IF NOT EXISTS convention as products._sql().
+
+def ensure_schema(conn):
+    cur = conn.cursor()
+    cur.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS deploy_container text")
+    cur.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS deploy_port integer")
+    cur.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS deploy_task_id text")
+    cur.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS deploy_alias text")
+    conn.commit()
+    cur.close()
+
+
+def previous_deployment(conn, product_id):
+    """{container, port, task_id} of the product's current prod container, or
+    None when the product has never been deployed (or state is unavailable)."""
+    try:
+        ensure_schema(conn)
+        cur = conn.cursor()
+        cur.execute("SELECT deploy_container, deploy_port, deploy_task_id "
+                    "FROM products WHERE id=%s", (int(product_id),))
+        row = cur.fetchone()
+        conn.commit()
+        cur.close()
+    except Exception:
+        return None
+    if not row or not row[0]:
+        return None
+    return {"container": row[0], "port": row[1], "task_id": row[2]}
+
+
+def remember_deployment(conn, product_id, container_name, host_port, task_id, alias):
+    """Record the container that now serves the product (before the previous
+    one is retired), so the next redeploy knows exactly what to stop."""
+    try:
+        ensure_schema(conn)
+        cur = conn.cursor()
+        cur.execute("UPDATE products SET deploy_container=%s, deploy_port=%s, "
+                    "deploy_task_id=%s, deploy_alias=%s WHERE id=%s",
+                    (str(container_name or ""), int(host_port or 0),
+                     str(task_id or ""), str(alias or ""), int(product_id)))
+        conn.commit()
+        cur.close()
+    except Exception:
+        pass
