@@ -4,14 +4,26 @@ workspace is clearly moving. No DB, no network, no threads.
 Run: it-lead-mcp-server/venv/bin/python -m pytest it-lead-mcp-server/tests -q
 """
 import os
-import shutil
 import tempfile
 import time
+
+import pytest
 
 from it_lead_mcp_server.utils.task_assignment import TaskAssignmentManager as T  # noqa: E402
 
 TID = "task-watchdog-test"
-ROOT = os.path.join(tempfile.gettempdir(), "oc-builds", TID)
+ROOT = None  # set per-test by the sandbox fixture below
+
+
+@pytest.fixture(autouse=True)
+def _ws_sandbox(tmp_path, monkeypatch):
+    """Sandbox the watchdog's workspace root <tempdir>/oc-builds/<task_id>:
+    the real tempdir/oc-builds belongs to the build tree and is not writable
+    by a non-root test runner (same pattern as test_artifact_publish)."""
+    global ROOT
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
+    ROOT = str(tmp_path / "oc-builds" / TID)
+    yield
 
 
 def _write(rel, text="x\n"):
@@ -20,14 +32,6 @@ def _write(rel, text="x\n"):
     with open(path, "w") as fh:
         fh.write(text)
     return path
-
-
-def setup_function():
-    shutil.rmtree(ROOT, ignore_errors=True)
-
-
-def teardown_function():
-    shutil.rmtree(ROOT, ignore_errors=True)
 
 
 def test_missing_workspace_reports_nothing():

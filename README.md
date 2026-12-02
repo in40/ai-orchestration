@@ -152,6 +152,49 @@ web-ui бэкендом (тот же образец, что и `/shots`):
 (публикация фикстуры — url+sha256+размер сходятся; отсутствие вызовов
 deploy-стадий для binary; очистка при удалении задачи).
 
+## Деплой продуктов: стабильный URL, декларативный env, уборка старого
+
+Постмортем «дневника давления» (:3080/task-<id>/ привязывал URL продукта к id
+задачи; перевыкатка на новом образе теряла runtime-переменные; старые прод-
+контейнеры копились живыми). Три исправления, код —
+`it_lead_mcp_server/utils/product_deploy.py` + deploy-стейдж в
+`utils/task_assignment.py` (`_product_env_file`, `_promote_product_alias`,
+`_deploy_multifile(env_file=...)`):
+
+1. **Стабильный алиас.** У продукта появляется URL по имени: `/bp-diary/`.
+   После healthcheck нового контейнера IT-Lead генерирует
+   `/etc/nginx/mcp-deployments/<alias>.conf` (шаблон —
+   `deploy/nginx/products.conf`) с `proxy_pass` на порт ТЕКУЩЕГО прод-
+   контейнера, `nginx -t && nginx -s reload`, старый task-URL остаётся
+   редиректом 301 на алиас, и только потом гасится старый контейнер.
+2. **Декларативный env.** Runtime-переменные продукта живут в `.env` хоста как
+   `PRODUCT_<NAME>_ENV_<VAR>` (секреты не коммитятся); каждый деплой
+   материализует их в `--env-file` (0600, каталог `PRODUCT_ENV_DIR`) и devops
+   стартует контейнер с `docker run --env-file`, а не с запечённым в образ env.
+3. **Уборка.** При успешном healthcheck того же продукта предыдущий его
+   контейнер останавливается (`docker stop` + `rm`), событие `deploy_retired`
+   в activity; контейнеры `test-*` не трогаются. Текущий контейнер продукта
+   хранится в колонках `products.deploy_*` (ALTER TABLE по конвенции products.py).
+
+Задачи **без** `product_id` (одноразовые превью) деплоятся как раньше: task-URL,
+без алиаса, env-file и уборки. Хост/порт только из `.env`: `DEPLOYMENT_HOST`,
+`DEPLOY_EDGE_PORT` (3080), `MCP_EDGE_CONF_DIR`, `PRODUCT_ENV_SOURCE`.
+
+Импорт devops-хендлера больше не падает под не-root пользователем (QA-раннер):
+файл логов `DEPLOYMENT_LOG_FILE` (по умолчанию `/tmp/devops_deployment.log`)
+создаётся толерантно — при отсутствии прав на запись лог идёт только в консоль.
+Набор тестов зелёный и под root, и под не-root раннером: watchdog-тесты больше
+не пишут в `/tmp/oc-builds/` (песочница через `tempfile.gettempdir` → `tmp_path`,
+та же конвенция, что в `test_artifact_publish.py`).
+
+Тесты: `python -m pytest it-lead-mcp-server/tests -q`
+(генератор nginx-локаций и переключение порта, rollback при `nginx -t` fail,
+`nginx -t` на реально сгенерированных локациях (тест пропускается, если nginx
+не установлен), выбор env-источника `PRODUCT_<NAME>_ENV_*`, `--env-file` в
+`docker run`, `/api/config`-заглушка получает переменную из `--env-file` после
+смены образа, retire только своего продукта, нет product_id → поведение не
+меняется).
+
 ## Visual assets
 
 Изображения не генерировались: заказчик запретил AI-арт. Иконки блока
