@@ -19,3 +19,5 @@ For self-fix/M6 tasks, edit only files explicitly listed in the task, make minim
 Перед сдачей задачи всегда создавай и коммить требуемый артефакт result.py/result.js/result.html согласно типу задачи и локально запускай validate_artifact/smoke_run; не отправляй в QA без файла результата. task-1795676409000 (retro #13)
 
 При добавлении image/multimodal payload: сериализуй текст в UTF-8, не передавай бинарные данные в LLM, экранируй не-ASCII и проверяй UnicodeEncodeError до отправки; храни фото отдельно. task-1796030203664 (retro #15)
+
+После рестарта сервиса и восстановления артефакта не меняй код, если сборка не падает; прогони верификатор/run-стадию и не отправляй в QA артефакт с validate_artifact valid=true, но без пройденного run. task-1796103352021, task-1796101430011, task-1796049504999, task-1796049447168, task-1796057992001 (retro #14)
