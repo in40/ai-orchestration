@@ -72,6 +72,51 @@ def test_publish_rejects_unsafe_ids_and_names(tmp_path):
         ap.publish_artifact_file("ok-task", tmp_path / ".hidden")
 
 
+# --------------------------------------------------------- phone-friendly zip
+# MIUI silently blocks direct .apk downloads, so every published file gets a
+# single-file .zip sibling; old tasks without one keep working unchanged.
+
+def test_publish_creates_zip_next_to_binary(tmp_path, monkeypatch):
+    root = tmp_path / "artifacts"
+    monkeypatch.setenv("ARTIFACTS_DIR", str(root))
+    src = tmp_path / "app-release.apk"
+    src.write_bytes(APK_BYTES)
+
+    patch = ap.publish_artifact_file("task-zip", src)
+
+    assert (root / "task-zip" / "app-release.apk").is_file()
+    assert (root / "task-zip" / "app-release.apk.zip").is_file()
+    assert patch["artifact_zip_url"] == "/artifacts/task-zip/app-release.apk.zip"
+
+
+def test_zip_content_is_byte_identical(tmp_path, monkeypatch):
+    import zipfile
+    root = tmp_path / "artifacts"
+    monkeypatch.setenv("ARTIFACTS_DIR", str(root))
+    src = tmp_path / "app-release.apk"
+    src.write_bytes(APK_BYTES)
+
+    ap.publish_artifact_file("task-zip", src)
+
+    with zipfile.ZipFile(root / "task-zip" / "app-release.apk.zip") as zf:
+        assert zf.namelist() == ["app-release.apk"]
+        assert zf.read("app-release.apk") == APK_BYTES
+
+
+def test_metadata_zip_sha256_matches_file(tmp_path, monkeypatch):
+    root = tmp_path / "artifacts"
+    monkeypatch.setenv("ARTIFACTS_DIR", str(root))
+    src = tmp_path / "app-release.apk"
+    src.write_bytes(APK_BYTES)
+
+    patch = ap.publish_artifact_file("task-zip", src)
+    zp = root / "task-zip" / "app-release.apk.zip"
+
+    assert patch["artifact_zip_sha256"] == hashlib.sha256(zp.read_bytes()).hexdigest()
+    # republishing the same bytes yields a byte-identical zip (stable metadata)
+    assert ap.publish_artifact_file("task-zip", src) == patch
+
+
 def test_find_binary_file_picks_largest_by_subtype(tmp_path):
     (tmp_path / "app").mkdir()
     (tmp_path / "app" / "small.apk").write_bytes(b"x" * 10)

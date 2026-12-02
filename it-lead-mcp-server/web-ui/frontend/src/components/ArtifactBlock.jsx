@@ -4,6 +4,7 @@ import {
   Button,
   Chip,
   IconButton,
+  Link,
   Paper,
   Tooltip,
   Typography
@@ -25,6 +26,10 @@ export const fmtArtifactSize = (n) => {
 
 // «Артефакт» block of the task history dialog (artifact_kind=binary):
 // one-tap download of the built file + sha256/size to verify integrity.
+// MIUI's stock browser silently blocks direct .apk downloads, so next to the
+// button there is a plain-zip link (zip_url) for phones that refuse the apk -
+// only rendered when the task has one (old tasks without a zip are unchanged,
+// and a deleted task hides it together with the disabled download).
 // When the task was deleted the file is gone (available=false): the button
 // disables but hash+size stay for comparison - per the approved mockup.
 const ArtifactBlock = ({ artifact, copyText }) => {
@@ -41,10 +46,18 @@ const ArtifactBlock = ({ artifact, copyText }) => {
       <Typography variant="subtitle1" gutterBottom sx={{ mt: 3 }}>Артефакт</Typography>
       <Paper variant="outlined" sx={{ p: 2, bgcolor: '#fafafa', borderColor: 'divider' }}>
         <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 2, flexWrap: 'wrap' }}>
-          <Button variant="contained" href={a.available ? a.url : undefined} download
-                  disabled={!a.available} startIcon={<DownloadIcon />}>
-            Download {a.filename}
-          </Button>
+          <Box sx={{ display: 'flex', alignItems: 'center', gap: 2, flexWrap: 'wrap' }}>
+            <Button variant="contained" href={a.available ? a.url : undefined} download
+                    disabled={!a.available} startIcon={<DownloadIcon />}>
+              Download {a.filename}
+            </Button>
+            {a.zip_url && a.available !== false && (
+              <Link href={a.zip_url} underline="hover"
+                    title={a.zip_sha256 ? `sha256: ${a.zip_sha256}` : undefined}>
+                скачать zip (для телефонов, блокирующих apk)
+              </Link>
+            )}
+          </Box>
           <Typography variant="body2" color="textSecondary">{fmtArtifactSize(a.size)}</Typography>
         </Box>
         {a.available === false && (
