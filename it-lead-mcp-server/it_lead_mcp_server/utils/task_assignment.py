@@ -28,6 +28,21 @@ try:
 except ValueError:
     PIPELINE_SLOTS = 2
 _PIPELINE_SEM = threading.BoundedSemaphore(PIPELINE_SLOTS)
+
+# Stall watchdog: minutes of total silence (no agent steps AND no workspace
+# file edits) after which a build is declared dead and auto-restarted. Read
+# at call time from the environment (.env), so ops can tune it without a code
+# change; 10 minutes is the default.
+STALL_KILL_MINUTES_DEFAULT = 10
+
+
+def _stall_kill_minutes():
+    try:
+        return max(1, int(os.environ.get("STALL_KILL_MINUTES",
+                                         STALL_KILL_MINUTES_DEFAULT)
+                          or STALL_KILL_MINUTES_DEFAULT))
+    except ValueError:
+        return STALL_KILL_MINUTES_DEFAULT
 from typing import Dict, List, Any, Optional
 from .task_routing_engine import TaskRoutingEngine, RoutingDecision
 from .llm_task_planner import LLMTaskPlanner
@@ -216,39 +231,153 @@ class TaskAssignmentManager:
         threading.Thread(target=self._stall_watch, daemon=True).start()
 
     def _stall_watch(self):
-        """A thread can also die silently by hanging (no exception at all):
-        alert when a task stays in_progress with no activity for too long."""
+        """A thread can also die silently by hanging (no exception at all).
+        Silence is measured on TWO liveness signals, not just agent steps: in
+        CLI fallback the SSE stream sees no steps while a live coder keeps
+        editing files in the build workspace. A task quiet on both signals
+        for STALL_KILL_MINUTES is exactly what an operator used to fix by
+        hand (abort_build + needs_revision + restart from_step=build) - the
+        pipeline now does it itself, max 2 auto-kills per task, then parks
+        the task honestly and raises watchdog_gave_up. Tasks waiting on a
+        human are never touched."""
         import time as _t
         while True:
             _t.sleep(300)
             try:
                 if not self.task_storage:
                     continue
+                kill_min = _stall_kill_minutes()
                 cur = self.task_storage.connection.cursor()
                 cur.execute(
-                    "SELECT task_id, EXTRACT(EPOCH FROM (now()-last_beat))::int FROM ("
+                    "SELECT task_id, status, EXTRACT(EPOCH FROM (now()-last_beat))::int FROM ("
                     "  SELECT task_id, GREATEST(updated_at, COALESCE(("
                     "    SELECT to_timestamp(max((a->>'ts')::double precision)) "
                     "    FROM jsonb_array_elements(COALESCE(activity,'[]'::jsonb)) a"
                     "    WHERE (a->>'ts') ~ '^[0-9]'), to_timestamp(0))) AS last_beat, status"
                     "  FROM task_registry) x "
                     "WHERE status IN ('in_progress','rework_in_progress') "
-                    "AND last_beat < now() - interval '20 minutes' LIMIT 20")
+                    "AND last_beat < now() - (%s * interval '1 minute') LIMIT 20",
+                    (kill_min,))
                 rows = cur.fetchall()
                 self.task_storage.connection.commit()
                 cur.close()
-                for tid, idle in rows:
-                    _, md = self._md_of(tid)
-                    last = float(md.get("stall_alerted_at") or 0)
-                    if _t.time() - last < 1800:
-                        continue
-                    self._merge_metadata(tid, {"stall_alerted_at": _t.time()})
-                    self._log_activity(tid, "pipeline_stalled", agent="it-lead",
-                                       detail=f"нет активности {idle//60} мин — "
-                                              "поток, вероятно, завис (проверь "
-                                              "journalctl -u mcp-it-lead)")
+                for tid, status, idle in rows:
+                    try:
+                        self._stall_act(tid, status, float(idle or 0))
+                    except Exception:
+                        pass
             except Exception:
                 pass
+
+    def _stall_kill_decision(self, status, md, now, last_step_ts, ws_newest_ts,
+                             kill_min=None):
+        """Watchdog verdict for one task - pure, no DB/network (unit-testable).
+
+        Liveness signals: agent steps (`last_step_ts`, from the activity log)
+        and workspace file mtimes (`ws_newest_ts`, from the build workspace
+        dir; None when the workspace does not exist yet, then steps alone
+        decide). A build is 'silent' only when BOTH signals are quiet for
+        >= kill_min minutes. Tasks waiting on a human (awaiting_input,
+        pending clarifications - which includes spec/mockup approval asks -
+        or a pending permission request) are never touched. Returns
+        ('kill'|'give_up', silence_minutes) or None. The third signal from
+        the spec (live TCP connection of impl-eng to the LLM provider) is
+        deliberately not needed: the first two are sufficient.
+        """
+        if status not in ("in_progress", "rework_in_progress"):
+            return None
+        md = md if isinstance(md, dict) else {}
+        if md.get("pending_permission"):
+            return None
+        cl = md.get("clarifications")
+        if isinstance(cl, list) and any(
+                isinstance(c, dict) and c.get("status") == "pending" for c in cl):
+            return None
+        if kill_min is None:
+            kill_min = _stall_kill_minutes()
+        idles = [max(0.0, now - float(last_step_ts or now))]
+        if ws_newest_ts:
+            idles.append(max(0.0, now - float(ws_newest_ts)))
+        silence_min = int(min(idles) // 60)
+        if silence_min < kill_min:
+            return None
+        try:
+            kills = int(md.get("watchdog_kills") or 0)
+        except (TypeError, ValueError):
+            kills = 0
+        if kills >= 2:
+            return ("give_up", silence_min)
+        return ("kill", silence_min)
+
+    def _stall_act(self, task_id, status, idle_s):
+        """Apply the watchdog verdict to one stalled candidate (DB side)."""
+        import time as _t
+        now = _t.time()
+        task, md = self._md_of(task_id)
+        # the sweep's status may be stale: the task could have finished or gone
+        # awaiting_input in the meantime - trust the fresh row
+        status = (task or {}).get("status") or status
+        # liveness signal 2: newest mtime in the task's build workspace - the
+        # same per-task dir the build thread uses (derived via
+        # _workspace_progress from the build config, not hardcoded here).
+        ws_newest = None
+        try:
+            prog = self._workspace_progress(task_id, 0)
+            if prog and prog.get("newest"):
+                ws_newest = prog["newest"]
+        except Exception:
+            pass
+        verdict = self._stall_kill_decision(status, md, now,
+                                            now - idle_s, ws_newest)
+        if not verdict:
+            return
+        action, silence_min = verdict
+        reason = f"watchdog: сборка зависла (тишина {silence_min} мин)"
+        self._merge_metadata(task_id, {"stall_alerted_at": now})
+        self._log_activity(task_id, "pipeline_stalled", agent="it-lead",
+                           detail=f"ни шагов, ни правок в воркспейсе {silence_min} мин — "
+                                  + ("авто-килл и перезапуск сборки" if action == "kill"
+                                     else "лимит авто-киллов исчерпан"))
+        if action == "give_up":
+            self._update_task_status(task_id, "needs_revision", reason)
+            self._log_activity(task_id, "watchdog_gave_up", agent="it-lead",
+                               detail="сделано 2 авто-килла, перезапуск не помог — "
+                                      "нужен оператор")
+            return
+        self._merge_metadata(task_id, {"watchdog_kills":
+                                       int(md.get("watchdog_kills") or 0) + 1})
+        self._abort_build_session(task_id)
+        self._update_task_status(task_id, "needs_revision", reason)
+        self._log_activity(task_id, "watchdog_kill", agent="it-lead",
+                           detail=f"abort_build + restart from_step=build "
+                                  f"(авто-килл {int(md.get('watchdog_kills') or 0) + 1}/2)")
+        try:
+            res = self.restart_task(task_id, from_step="build")
+            if not (isinstance(res, dict) and res.get("success")):
+                self._log_activity(
+                    task_id, "watchdog_restart_failed", agent="it-lead",
+                    detail=str((res or {}).get("error") or res)[:200])
+        except Exception as e:
+            self._log_activity(task_id, "watchdog_restart_failed",
+                               agent="it-lead", detail=str(e)[:200])
+
+    def _abort_build_session(self, task_id):
+        """Ask implementation-engineer to kill the coder's build session
+        (same JSON-RPC call cancel_task uses; best-effort)."""
+        try:
+            ep = self.routing_engine.get_agent_endpoint("implementation-engineer")
+            ep = ep.replace("0.0.0.0", "127.0.0.1")
+            r = requests.post(ep, json={
+                "jsonrpc": "2.0", "id": f"watchdog-{task_id}", "method": "tools/call",
+                "params": {"name": "abort_build", "arguments": {"task_id": task_id}}},
+                timeout=30)
+            body = r.json().get("result", {})
+            if isinstance(body, dict) and isinstance(body.get("result"), dict):
+                body = body["result"]
+            return bool(isinstance(body, dict) and body.get("success"))
+        except Exception as e:
+            print(f"watchdog {task_id}: abort_build not confirmed ({e})", flush=True)
+            return False
 
     def _auto_recovery_loop(self, interval: int = 120):
         import time as _t
