@@ -18,13 +18,17 @@ class LLMTaskPlanner:
         self.mcp_registry_client = mcp_registry_client  # NEW: Dynamic discovery via MCP protocol
     
     def plan_task_assignment(self, task_description: str, 
-                            routing_context: Dict[str, Any]) -> Dict[str, Any]:
+                            routing_context: Dict[str, Any],
+                            extra_context: Optional[str] = "") -> Dict[str, Any]:
         """
         Use LLM to plan task assignment when rule-based routing fails
         
         Args:
             task_description: The task description text
             routing_context: Context from rule evaluation (matched rules, failures, etc.)
+            extra_context: Authoritative task facts (product card, attachments)
+                appended to the prompt so the planner does not ask what the
+                task already answers
         
         Returns:
             Planning result with agent assignment and reasoning
@@ -95,6 +99,11 @@ those fields."""
                            + _pn.read_text()[:4000])
         except Exception:
             pass
+
+        if extra_context:
+            # product card / attachments assembled by the caller: the planner
+            # must plan against what the task already carries, not ask again
+            prompt += "\n\n" + extra_context
         
         # Call LLM
         try:

@@ -1166,7 +1166,10 @@ async def answer_clarification_endpoint(task_id: str, body: ClarificationAnswer)
         "task_id": task_id, "answers": body.answers, "answered_by": body.answered_by,
         "env_fields": body.env_fields, "secret_fields": body.secret_fields})
     if isinstance(result, dict) and not result.get("success", True):
-        raise HTTPException(status_code=400, detail=str(result.get("error", "rejected")))
+        # terminal task (cancelled/failed/done) -> conflict, not a bad request:
+        # an old form must be rejected loudly, never resurrect the planner
+        code = 409 if result.get("terminal") else 400
+        raise HTTPException(status_code=code, detail=str(result.get("error", "rejected")))
     return result
 
 @app.post("/api/tasks/update")

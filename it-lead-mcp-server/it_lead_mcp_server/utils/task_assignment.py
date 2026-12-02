@@ -1537,6 +1537,13 @@ class TaskAssignmentManager:
                                              "clarification timeout during build")
                     self._log_activity(task_id, "clarification_timeout", agent="it-lead")
                     return None, "awaiting_input", "clarification timeout during build"
+                if self._is_terminal(task_id):
+                    # operator cancelled mid-build: do not wake the coder session
+                    self._log_activity(task_id, "clarification_resume_skipped",
+                                       agent="it-lead",
+                                       detail=f"задача в терминальном статусе "
+                                              f"'{self._task_status(task_id)}'; сборку не возобновляем")
+                    return None, "awaiting_input", "task terminal; build not resumed"
                 self._log_activity(task_id, "clarification_resumed", agent="it-lead",
                                    detail="coder session resumed with requestor answers")
                 self._update_task_status(task_id, "in_progress",
@@ -1598,6 +1605,32 @@ class TaskAssignmentManager:
                       "DATA_DIR", "PROJECTS_SSH", "PROJECTS_DIR", "QA_SMOKE_USER")
     SECRET_MARKERS = ("PASSWORD", "TOKEN", "SECRET", "KEY", "PAT")
 
+    # Terminal statuses: the pipeline is over for such a task. No clarification
+    # may be written into one and no resume path may wake its planner
+    # (live bug: an old form re-submitted to a cancelled task re-planned it
+    # and re-raised fresh pending questions in the bell).
+    TERMINAL_STATUSES = ("cancelled", "failed", "done")
+
+    # Fields the planner keeps asking although the TASK CONTEXT already answers
+    # them: product_id set -> the code lives in the product mirror; attachments
+    # present -> the picture is already there (bp-diary-web case).
+    ARTIFACT_PATH_FIELDS = ("EXISTING_ARTIFACT_PATH", "ARTIFACT_PATH", "CODE_PATH",
+                            "EXISTING_CODE_PATH", "SOURCE_CODE_PATH", "REPO_PATH",
+                            "REPOSITORY_PATH", "PROJECT_PATH", "ARTIFACT_LOCATION")
+    REFERENCE_IMAGE_FIELDS = ("REFERENCE_IMAGE", "REFERENCE_PHOTO", "REFERENCE_PICTURE",
+                              "MOCKUP_IMAGE", "SCREENSHOT", "IMAGE_ATTACHMENT",
+                              "ATTACHED_IMAGE", "ATTACHED_PHOTO")
+    ARTIFACT_PATH_HINTS = ("путь к существующ", "путь к артефакт", "путь к коду",
+                           "путь к репозит", "где лежит код", "расположение кода",
+                           "artifact path", "path to the existing", "path to the code",
+                           "path to the repo", "existing artifact")
+    REFERENCE_IMAGE_HINTS = ("приложите картинк", "приложите изображен", "приложите фото",
+                             "приложите скриншот", "прикрепите картинк",
+                             "прикрепите изображен", "прикрепите фото",
+                             "скиньте картинк", "скиньте фото",
+                             "attach image", "attach an image", "attach a picture",
+                             "attach a photo", "attach screenshot", "reference image")
+
     def _autoanswer(self, field):
         """(text, is_secret) if this host can answer `field` itself, else None.
 
@@ -1642,15 +1675,115 @@ class TaskAssignmentManager:
             return None
         return None
 
+    def _task_status(self, task_id):
+        try:
+            task = self.task_storage.get_task(task_id) if self.task_storage else None
+            return str((task or {}).get("status") or "")
+        except Exception:
+            return ""
+
+    def _is_terminal(self, task_id):
+        return self._task_status(task_id) in self.TERMINAL_STATUSES
+
+    def _product_card(self, metadata):
+        """{name, mirror_url} of the product the task builds on, or None.
+        Best-effort: no product_id, no DB or a query error all mean None."""
+        try:
+            pid = self._pid_from(metadata or {})
+            if not pid or not self.task_storage:
+                return None
+            with self.task_storage.connection.cursor() as cur:
+                cur.execute(
+                    "SELECT name, COALESCE(NULLIF(mirror_url, ''), NULLIF(work_url, ''), "
+                    "NULLIF(github_url, ''), NULLIF(upstream_url, '')) "
+                    "FROM products WHERE id = %s", (int(pid),))
+                row = cur.fetchone()
+            self.task_storage.connection.commit()
+            if not row:
+                return None
+            return {"name": str(row[0] or ""), "mirror_url": str(row[1] or "")}
+        except Exception:
+            return None
+
+    def _attachment_names(self, task_id):
+        """File names attached to the task (the web-ui keeps uploads in
+        data/task-files/<task_id>/); [] when there are none."""
+        try:
+            d = os.path.join(_BASE_DIR, "data", "task-files", str(task_id))
+            if os.path.isdir(d):
+                return sorted(f for f in os.listdir(d)
+                              if os.path.isfile(os.path.join(d, f)))
+        except Exception:
+            pass
+        return []
+
+    @classmethod
+    def _context_autoanswer(cls, field, question="", has_product=False,
+                            has_attachments=False):
+        """(text, is_secret) when the task context already answers the question
+        - the human must not be paged for what the task itself carries.
+        Pure function: no DB, no env, so it is unit-testable as-is."""
+        f = (field or "").strip().upper().replace(" ", "_")
+        q = (question or "").lower()
+        if has_product and (f in cls.ARTIFACT_PATH_FIELDS
+                            or any(h in q for h in cls.ARTIFACT_PATH_HINTS)):
+            return ("код в зеркале продукта (см. карточку продукта в промпте: "
+                    "mirror_url); путь к существующему артефакту указывать не нужно "
+                    "— осматривай зеркало сам (git ls-remote/описание из metadata "
+                    "достаточно)", False)
+        if has_attachments and (f in cls.REFERENCE_IMAGE_FIELDS
+                                or any(h in q for h in cls.REFERENCE_IMAGE_HINTS)):
+            return ("изображение приложено к задаче (лежит в task-files, "
+                    "кодеру передаётся как input/) — просить вложение не нужно", False)
+        return None
+
+    @staticmethod
+    def _planner_context_block(product=None, attachments=None, sample_passport=None):
+        """Authoritative facts injected into the planner prompt so it stops
+        asking what the task already answers: the product card (the existing
+        code lives in the mirror) and the attachment list. '' when nothing."""
+        lines = []
+        if product and (product.get("name") or product.get("mirror_url")):
+            lines.append("## PRODUCT CARD (existing code — authoritative)")
+            lines.append(f"- name: {product.get('name') or '?'}")
+            if product.get("mirror_url"):
+                lines.append(f"- mirror_url: {product['mirror_url']}")
+            lines.append("- существующий код — в этом репозитории; вопросы про путь к "
+                         "существующему артефакту запрещены, осматривай зеркало сам "
+                         "(git ls-remote/описание из metadata достаточно, клонировать "
+                         "планировщику не обязательно).")
+            lines.append("- если задача сформулирована как доработка продукта, "
+                         "технология и формат существующего артефакта (OUTPUT_FORMAT "
+                         "и т.п.) наследуются из продукта; спрашивать только при "
+                         "реальном конфликте.")
+        if attachments:
+            lines.append("## ATTACHMENTS (already provided with the task)")
+            lines.append("- files: " + ", ".join(list(attachments)[:20]))
+            if sample_passport:
+                lines.append("- sample_passport: " + str(sample_passport)[:600])
+            lines.append("- вопросы вида «приложите картинку/файл» запрещены: "
+                         "вложения есть, кодер получит их как input/.")
+        return "\n".join(lines)
+
     def _create_clarifications(self, task_id, items, asked_by):
         """Normalize need_info items into metadata.clarifications. Fields that
         are already pending or answered are skipped: never re-ask the requestor
-        the same question."""
+        the same question. A terminal task (cancelled/failed/done) accepts no
+        clarifications at all - an old form must not resurrect its planner."""
+        if self._is_terminal(task_id):
+            self._log_activity(
+                task_id, "clarification_rejected", agent="it-lead",
+                detail=f"задача в терминальном статусе "
+                       f"'{self._task_status(task_id)}'; уточнения не принимаются")
+            self._last_auto = []
+            return []
         _, md = self._md_of(task_id)
         cl = md.get("clarifications") or []
         known = {c.get("field") for c in cl}
         added = []
         self._last_auto = []
+        has_product = bool(self._pid_from(md))
+        has_attachments = bool(self._attachment_names(task_id))
         for i, it in enumerate(items[:5]):
             if not isinstance(it, dict):
                 continue
@@ -1659,7 +1792,14 @@ class TaskAssignmentManager:
                 continue
             # the host answers what the host knows; only the rest reaches the
             # requestor's bell
-            auto = self._autoanswer(field) or self._prior_answer(task_id, field)
+            question = str(it.get("question") or field)
+            auto, src = self._autoanswer(field), "host_env"
+            if not auto:
+                auto, src = self._prior_answer(task_id, field), "prior_answer"
+            if not auto:
+                auto = self._context_autoanswer(field, question,
+                                                has_product, has_attachments)
+                src = "task_context"
             if auto:
                 text, is_secret = auto if isinstance(auto, tuple) else (auto, False)
                 entry = {"id": f"clr-{int(time.time())}-{i}", "field": field,
@@ -1667,7 +1807,7 @@ class TaskAssignmentManager:
                          "why": str(it.get("why") or "")[:300],
                          "asked_by": asked_by, "status": "answered",
                          "asked_at": time.time(), "answer": text[:4000],
-                         "is_secret": is_secret, "answered_by": "host_env",
+                         "is_secret": is_secret, "answered_by": src,
                          "answered_at": time.time()}
                 cl.append(entry)
                 known.add(field)
@@ -1729,6 +1869,13 @@ class TaskAssignmentManager:
             self._update_task_status(task_id, "needs_revision",
                                      "clarification timeout: no answer from the requestor")
             self._log_activity(task_id, "clarification_timeout", agent="it-lead")
+            return
+        if self._is_terminal(task_id):
+            # cancelled/failed while we waited: its questions are extinguished,
+            # and re-planning a finished task is exactly the 10:40 live bug
+            self._log_activity(task_id, "clarification_resume_skipped", agent="it-lead",
+                               detail=f"задача в терминальном статусе "
+                                      f"'{self._task_status(task_id)}'; возобновление отменено")
             return
         task, md = self._md_of(task_id)
         ctx = md.get("clarification_context") or {}
@@ -3335,6 +3482,19 @@ class TaskAssignmentManager:
                   f"(rule hint: {routing_decision.matched_rule_id}, "
                   f"reason: {routing_decision.llm_reason})")
 
+            # bp-diary-web case: the planner asked "укажите путь к артефакту" and
+            # "приложите картинку" although the task carried product_id (mirror
+            # with the code) and an attachment. Feed it those facts up front.
+            planner_context = ""
+            try:
+                _pp = (metadata or {}).get("sample_passport") or \
+                    self._md_of(task_id)[1].get("sample_passport") or ""
+                planner_context = self._planner_context_block(
+                    product=self._product_card(metadata),
+                    attachments=self._attachment_names(task_id),
+                    sample_passport=_pp)
+            except Exception as e:
+                print(f"⚠️ planner context block failed for {task_id}: {e}", flush=True)
             try:
                 llm_plan = self.llm_planner.plan_task_assignment(
                     task_description,
@@ -3345,7 +3505,8 @@ class TaskAssignmentManager:
                         "confidence": routing_decision.confidence,
                         "matched_rules": routing_decision.metadata.get("matched_rules", []),
                         "conflicting_assignees": routing_decision.metadata.get("conflicting_assignees", [])
-                    }
+                    },
+                    extra_context=planner_context
                 )
                 print(f"✅ LLM planner returned, llm_plan type: {type(llm_plan)}")
             except Exception as e:
@@ -5248,6 +5409,26 @@ Please generate the complete, corrected code with proper {metadata.get('language
                                  force=True)
         self._log_activity(task_id, "cancelled", agent="it-lead",
                            detail=f"operator cancel (was {status})")
+        # Extinguish pending questions with the task: the bell must not show
+        # forms of a cancelled task - a human clicking one used to wake the
+        # planner and re-raise fresh clarifications on a dead task.
+        try:
+            _, md = self._md_of(task_id)
+            cl = md.get("clarifications") or []
+            n = 0
+            for c in cl:
+                if c.get("status") == "pending":
+                    c["status"] = "cancelled"
+                    c["answer"] = "задача отменена"
+                    c["answered_at"] = time.time()
+                    n += 1
+            if n:
+                self._merge_metadata(task_id, {"clarifications": cl})
+                self._log_activity(task_id, "clarifications_cancelled", agent="it-lead",
+                                   detail=f"погашено pending-уточнений: {n}")
+        except Exception as e:
+            print(f"⚠️ cancel_task {task_id}: clarifications not extinguished: {e}",
+                  flush=True)
         aborted = False
         try:
             ep = self.routing_engine.get_agent_endpoint("implementation-engineer")
