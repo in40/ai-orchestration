@@ -12,15 +12,20 @@ import logging
 from typing import Dict, Any, List, Optional
 from devops_release_engineer_mcp_server.utils.json_rpc import JsonRpcHandler, JsonRpcMessage
 
-# Configure deployment logging
-DEPLOYMENT_LOG_FILE = "/tmp/devops_deployment.log"
+# Configure deployment logging. The path comes from the environment (repo
+# convention: paths only from .env/config); importing this module must never
+# crash because of logging: a root-owned /tmp file made every non-root import
+# (QA test runner) die with PermissionError inside logging.FileHandler.
+DEPLOYMENT_LOG_FILE = os.environ.get("DEPLOYMENT_LOG_FILE") or "/tmp/devops_deployment.log"
+_deployment_handlers: List[logging.Handler] = [logging.StreamHandler()]
+try:
+    _deployment_handlers.insert(0, logging.FileHandler(DEPLOYMENT_LOG_FILE))
+except OSError:
+    pass  # log file not writable by this user: console-only logging
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(levelname)s - %(message)s',
-    handlers=[
-        logging.FileHandler(DEPLOYMENT_LOG_FILE),
-        logging.StreamHandler()
-    ]
+    handlers=_deployment_handlers
 )
 def _db_connect():
     """Registry DB connection via db_compat (postgres, or sqlite fallback).
@@ -202,7 +207,8 @@ class DevOpsReleaseEngineerHandlers:
                         "git_url": {"type": "string", "description": "Git URL to fetch result.py from"},
                         "result_path": {"type": "string", "description": "Path to result.py in git repo"},
                         "memory_limit": {"type": "string", "default": "256m", "description": "Memory limit for container"},
-                        "cpu_limit": {"type": "string", "default": "0.5", "description": "CPU limit for container"}
+                        "cpu_limit": {"type": "string", "default": "0.5", "description": "CPU limit for container"},
+                        "env_file": {"type": "string", "description": "Host path to a docker --env-file with the product's declarative runtime env (PRODUCT_<NAME>_ENV_* from the host .env); the container always starts from it instead of env baked into the image"}
                     },
                     "required": ["task_id", "git_url", "result_path"]
                 }
@@ -613,6 +619,13 @@ class DevOpsReleaseEngineerHandlers:
         result_path = arguments.get("result_path")
         memory_limit = arguments.get("memory_limit", "256m")
         cpu_limit = arguments.get("cpu_limit", "0.5")
+        # Declarative product runtime env (host .env -> docker --env-file):
+        # the image is never trusted to carry runtime vars (bp-diary postmortem:
+        # new preview image silently lacked LLM_PROVIDER_MODEL_AND_KEY_SOURCE).
+        env_file = (arguments.get("env_file") or "").strip() or None
+        if env_file and not os.path.isfile(env_file):
+            deployment_logger.warning(f"env_file {env_file} not found; deploying without it")
+            env_file = None
 
         deployment_logger.info(f"=== Deployment Started ===")
         deployment_logger.info(f"Task ID: {task_id}")
@@ -680,7 +693,8 @@ class DevOpsReleaseEngineerHandlers:
                                                deployment_logger, git_url, git_workdir,
                                                memory_limit, cpu_limit,
                                                run_contract=arguments.get("run_contract")
-                                               or self._contract_from_cache(task_id))
+                                               or self._contract_from_cache(task_id),
+                                               env_file=env_file)
 
             # Copy result file to deploy directory (could be .py, .json, or .html)
             # Try result.py first, then result.json, then result.html
@@ -1000,6 +1014,7 @@ CMD ["python", "result.py"]
                 "--memory", memory_limit,
                 "--cpus", cpu_limit,
                 "--restart", "unless-stopped",
+                *(["--env-file", env_file] if env_file else []),
                 image_name
             ], check=True, capture_output=True, timeout=30)
 
@@ -1101,7 +1116,7 @@ CMD ["/bin/sh", "-c", "{run}"]
 
     def _deploy_multi_file(self, task_id, result_root, deploy_dir, container_port,
                            deployment_logger, git_url, git_workdir, memory_limit, cpu_limit,
-                           run_contract=None):
+                           run_contract=None, env_file=None):
         """Deploy a multi-file artifact tree: static site if index.html, else python entry."""
         import subprocess
         import shutil
@@ -1204,6 +1219,7 @@ CMD ["python", "{os.path.basename(entry)}"]
             "--memory", memory_limit,
             "--cpus", cpu_limit,
             "--restart", "unless-stopped",
+            *(["--env-file", env_file] if env_file else []),
             image_name
         ], check=True, capture_output=True, timeout=30)
         time.sleep(6)

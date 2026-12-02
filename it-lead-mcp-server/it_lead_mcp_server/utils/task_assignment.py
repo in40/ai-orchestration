@@ -930,8 +930,11 @@ class TaskAssignmentManager:
         finally:
             shutil.rmtree(work, ignore_errors=True)
 
-    def _deploy_multifile(self, task_id, git_url):
-        """Call DevOps deploy_web_application for a fan-out tree. Returns result dict."""
+    def _deploy_multifile(self, task_id, git_url, env_file=None):
+        """Call DevOps deploy_web_application for a fan-out tree. Returns result dict.
+        env_file: host path to a docker --env-file with the product's declarative
+        runtime env (see product_deploy.product_env). Tasks without a product
+        pass None and deploy exactly as before."""
         try:
             services = self.mcp_registry_client.list_services(use_cache=False)
         except Exception as e:
@@ -961,18 +964,107 @@ class TaskAssignmentManager:
         except Exception as e:
             print(f"⚠️ run contract lookup failed: {e}")
         try:
+            args = {"task_id": task_id, "git_url": git_url,
+                    "container_port": 5000,
+                    "run_contract": contract}
+            if env_file:
+                args["env_file"] = env_file
             r = requests.post(ep, json={
                 "jsonrpc": "2.0", "id": f"deploy-{task_id}", "method": "tools/call",
                 "params": {"name": "deploy_web_application",
-                           "arguments": {"task_id": task_id, "git_url": git_url,
-                                         "container_port": 5000,
-                                         "run_contract": contract}}}, timeout=600)
+                           "arguments": args}}, timeout=600)
             out = r.json().get("result", {})
             if isinstance(out, dict) and isinstance(out.get("result"), dict):
                 out = out["result"]
             return out if isinstance(out, dict) else {}
         except Exception as e:
             return {"error": str(e)}
+
+    def _product_id_of(self, dep_tid, metadata):
+        """product_id of the deploy, from the passed metadata or the task row."""
+        try:
+            pid = self._pid_from(metadata or {})
+            if pid:
+                return pid
+            if self.task_storage:
+                return self._pid_from(self._md_of(dep_tid)[1])
+        except Exception:
+            pass
+        return None
+
+    def _product_name(self, pid):
+        if not pid or not self.task_storage:
+            return None
+        try:
+            from . import products as _prod
+            u = _prod.urls(self.task_storage.connection, pid)
+            return (u or {}).get("name")
+        except Exception:
+            return None
+
+    def _product_env_file(self, dep_tid, metadata):
+        """Declarative runtime env for the task's product: PRODUCT_<NAME>_ENV_*
+        lines from the host .env, materialized as a docker --env-file so the
+        vars survive an image swap (bp-diary postmortem: OCR died silently
+        when the new image lacked the baked-in LLM_PROVIDER_MODEL_AND_KEY_SOURCE).
+        None for tasks without a product or without declared vars."""
+        try:
+            name = self._product_name(self._product_id_of(dep_tid, metadata))
+            if not name:
+                return None
+            from . import product_deploy as pd
+            env = pd.product_env(name)
+            if not env:
+                return None
+            path = pd.write_env_file(name, env)
+            self._log_activity(dep_tid, "deploy_env", agent="it-lead",
+                               detail=f"{len(env)} product var(s) from host .env")
+            return path
+        except Exception as e:
+            print(f"⚠️ product env skipped: {str(e)[:150]}")
+            return None
+
+    def _promote_product_alias(self, dep_tid, dep, metadata):
+        """After a healthy deploy of a PRODUCT task: switch the stable alias
+        /<name>/ to the new container (config generated, nginx -s reload),
+        301 the task URL to it, and only then stop the previous prod container
+        of the SAME product (deploy_retired in activity). Returns the stable
+        URL. None for preview deploys (no product_id) and on any nginx/env
+        problem - those keep the task URL, behavior unchanged."""
+        try:
+            pid = self._product_id_of(dep_tid, metadata)
+            if not pid:
+                return None
+            port = (dep or {}).get("host_port")
+            container = (dep or {}).get("container_id")
+            if not port:
+                return None
+            name = self._product_name(pid)
+            if not name:
+                return None
+            from . import product_deploy as pd
+            prev = pd.previous_deployment(self.task_storage.connection, pid)
+            url = pd.apply_alias(name, dep_tid, port)
+            if not url:
+                return None
+            pd.remember_deployment(self.task_storage.connection, pid, container,
+                                   port, dep_tid, pd.alias_for(name))
+            old = (prev or {}).get("container")
+            if old and old != container:
+                if pd.is_test_container(old):
+                    self._log_activity(dep_tid, "deploy_retired", agent="it-lead",
+                                       detail=f"left test container {old} untouched")
+                elif pd.retire_container(old):
+                    self._log_activity(dep_tid, "deploy_retired", agent="it-lead",
+                                       detail=f"stopped previous prod container {old} "
+                                              f"(task {(prev or {}).get('task_id')})")
+                else:
+                    self._log_activity(dep_tid, "deploy_retired", agent="it-lead",
+                                       detail=f"could not stop {old}")
+            return url
+        except Exception as e:
+            print(f"⚠️ product alias promotion skipped: {str(e)[:150]}")
+            return None
 
     def _serve_auth(self):
         url = (os.environ.get("OPENCODE_SERVE_URL") or "").rstrip("/")
@@ -2754,7 +2846,8 @@ class TaskAssignmentManager:
         if want_deploy and git_url:
             dep_tid = deploy_task_id or task_id
             self._log_activity(task_id, "deploy", agent="devops-release-engineer", detail="started")
-            dep = self._deploy_multifile(dep_tid, git_url)
+            env_file = self._product_env_file(dep_tid, metadata)
+            dep = self._deploy_multifile(dep_tid, git_url, env_file=env_file)
             url = dep.get("deployment_url")
             self._log_activity(task_id, "deploy_done", agent="devops-release-engineer",
                                detail=url or f"error: {str(dep.get('error'))[:200]}")
@@ -2765,7 +2858,7 @@ class TaskAssignmentManager:
                     task_id, task_description, file_manifest, coder_endpoint,
                     git_url, manifest_str, fake_qa)
                 if fixed:
-                    dep = self._deploy_multifile(dep_tid, git_url)
+                    dep = self._deploy_multifile(dep_tid, git_url, env_file=env_file)
                     url = dep.get("deployment_url")
             if url:
                 healthy, why = self._deployment_healthy(url)
@@ -2775,6 +2868,14 @@ class TaskAssignmentManager:
                     self._update_task_status(task_id, "needs_revision",
                                              f"deployed container unhealthy at {url}: {why}")
                     return
+                # healthy: a product task gets its stable alias URL now, and the
+                # previous prod container of THIS product is stopped (postmortem
+                # fixes 1+3). Preview deploys (no product_id) keep the task URL.
+                stable = self._promote_product_alias(dep_tid, dep, metadata)
+                if stable:
+                    self._log_activity(task_id, "deploy_alias", agent="it-lead", detail=stable)
+                    self._merge_metadata(task_id, {"deployment_url": stable})
+                    url = stable
                 shot = self._capture_screenshot(task_id, url)
                 if shot:
                     self._merge_metadata(task_id, {"screenshots": [
@@ -5509,11 +5610,18 @@ Please generate the complete, corrected code with proper {metadata.get('language
                                                  metadata=metadata,
                                                  prebuilt_git_url=git_url)
                 elif from_step == "deploy":
-                    res = self._deploy_multifile(task_id, git_url)
+                    res = self._deploy_multifile(task_id, git_url,
+                                                 env_file=self._product_env_file(task_id, metadata))
                     if isinstance(res, dict) and res.get("error"):
                         self._update_task_status(task_id, "failed",
                                                  f"restart(deploy) failed: {str(res['error'])[:300]}")
                     else:
+                        # devops already gated the container (running, no restart
+                        # loops) before returning: a product task reclaims its
+                        # stable alias and retires the container this replaced.
+                        stable = self._promote_product_alias(task_id, res, metadata)
+                        if stable:
+                            self._merge_metadata(task_id, {"deployment_url": stable})
                         self._log_activity(task_id, "deploy_restarted_done",
                                            agent="devops-engineer", detail=str(res)[:200])
                         self._update_task_status(task_id, "done", "redeployed on restart")
