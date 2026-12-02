@@ -1383,7 +1383,9 @@ class ExtendedItLeadServerHandlers:
                         except Exception:
                             md = {}
                     # binary artifact (artifact_kind=binary): url + sha256 +
-                    # size, published by the pipeline into ARTIFACTS_DIR
+                    # size, published by the pipeline into ARTIFACTS_DIR;
+                    # the .zip sibling (zip_url) is for browsers that block
+                    # direct .apk downloads (MIUI) - absent on old tasks
                     _artifact = None
                     if isinstance(md, dict) and md.get("artifact_url"):
                         _artifact = {
@@ -1393,6 +1395,8 @@ class ExtendedItLeadServerHandlers:
                             "url": md.get("artifact_url"),
                             "sha256": md.get("artifact_sha256"),
                             "size": md.get("artifact_size"),
+                            "zip_url": md.get("artifact_zip_url"),
+                            "zip_sha256": md.get("artifact_zip_sha256"),
                         }
                     result = {
                         "task_id": task_id,
