@@ -1483,6 +1483,27 @@ class TaskAssignmentManager:
                                detail=str(e)[:200])
             return None
 
+    def _artifact_notification_patch(self, task_id, pub, metadata=None):
+        """Bell page for the requestor (notify_done, no answer required):
+        «APK готов: <file> (<size>)» + absolute zip link. Idempotent by
+        task_id+sha256 - a retry/re-publish of the same bytes returns {} and
+        never pages twice. Best effort: a notification failure must never
+        fail the finalization of an already-published artifact."""
+        try:
+            from .artifact_notify import build_artifact_notification
+            art = dict(pub or {})
+            if not art.get("artifact_subtype"):
+                art["artifact_subtype"] = self._md_value(metadata, "artifact_subtype") or None
+            _, md = self._md_of(task_id)
+            existing = md.get("notifications") or []
+            note = build_artifact_notification(task_id, art, existing=existing)
+            if note is None:
+                return {}
+            return {"notifications": list(existing) + [note]}
+        except Exception as e:
+            print(f"⚠️ artifact notification {task_id}: {e}")
+            return {}
+
     def _finalize_binary_artifact(self, task_id, metadata, file_manifest=None,
                                   results=None, prebuilt_git_url=None):
         """artifact_kind=binary: the deliverable is the built FILE, not a
@@ -1502,9 +1523,15 @@ class TaskAssignmentManager:
                 f"binary artifact not found in the build tree (kind={kind}): "
                 "nothing was published")
             return True
-        self._merge_metadata(task_id, pub)
+        # one metadata merge: pub + the notify_done bell page (idempotent,
+        # see _artifact_notification_patch) - a retry never pages twice
+        note_patch = self._artifact_notification_patch(task_id, pub, metadata)
+        self._merge_metadata(task_id, dict(pub, **note_patch))
         self._log_activity(task_id, "artifact_published", agent="it-lead",
                            detail=f"{pub['artifact_filename']} → {pub['artifact_url']}")
+        if note_patch:
+            self._log_activity(task_id, "artifact_notified", agent="it-lead",
+                               detail=note_patch["notifications"][-1]["text"])
         if self._finalize_selffix(task_id):
             return True
         self._sync_product_mirror(task_id, metadata)
