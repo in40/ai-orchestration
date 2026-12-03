@@ -300,7 +300,21 @@ def run_path_tokens(run):
 
 
 def _path_known(rel, root=None, files=None):
-    """Does `rel` exist in the artifact tree (on disk, or in the known set)?"""
+    """Does `rel` exist in the artifact tree (on disk, or in the known set)?
+
+    The disk check is only authoritative when `root` points at an EXISTING
+    directory (the local build workspace). Without a usable root the tree
+    lives in the QA sandbox and `files` - the task manifest - is only a
+    partial listing: a directory or repo file missing from it is NOT proof
+    of absence (bug #34: valid contracts like
+    'python -m pytest -q it-lead-mcp-server/tests' were rejected because
+    the manifest did not list that directory). So with no root the check
+    fails open for every path that carries a directory and only explicit
+    bare names (*.py without '/') are still checked against the manifest -
+    that is the defect this static filter was written for. The collect-only
+    probe in the sandbox is the authority; this early filter must never be
+    stricter than the probe. `files` is an ADDITION to `root`, never a
+    replacement for it."""
     rel = str(rel or "").lstrip("./").rstrip("/")
     if not rel:
         return True
@@ -310,15 +324,21 @@ def _path_known(rel, root=None, files=None):
         pref = rel + "/"
         if any(str(f).startswith(pref) for f in files):
             return True
+    root_ok = False
     if root:
         try:
-            if os.path.exists(os.path.join(root, rel)):
+            root_ok = os.path.isdir(root)
+            if root_ok and os.path.exists(os.path.join(root, rel)):
                 return True
         except OSError:
             return False
-    if files is None and not root:
+    if root_ok:
+        return False  # real tree: what is missing from it is really missing
+    if files is None:
         return True  # nothing to check against: fail open, the probe decides
-    return False
+    if "/" not in rel and rel.lower().endswith(".py"):
+        return False  # bare name absent from the manifest: the original defect
+    return True  # path with a directory: fail open, the sandbox probe decides
 
 
 def validate_contract_paths(contract, root=None, files=None):
@@ -1122,6 +1142,9 @@ class TaskAssignmentManager:
         contract planner so it stops asking for known config.
         file_manifest: the task's own files - the pre-run contract check uses
         them as the set of paths that are known to exist in the artifact.
+        root: explicit artifact tree for the static contract check; when not
+        given (or gone) the task's local build workspace is used if it exists,
+        otherwise the check fails open and the sandbox probe decides (bug #34).
         """
         try:
             services = self.mcp_registry_client.list_services(use_cache=False)
@@ -1181,7 +1204,20 @@ class TaskAssignmentManager:
         if isinstance(planned, dict) and planned and not planned.get("need_info"):
             known = {str(e.get("path")) for e in (file_manifest or [])
                      if isinstance(e, dict) and e.get("path")} or None
-            verdict = validate_run_contract(planned, root=root, files=known)
+            # the static path check is only honest against a real tree: prefer
+            # the task's local build workspace (it exists at gate time); with
+            # no local tree root stays None and the check fails open (bug #34).
+            # The collect-only trial itself belongs to smoke_run in the QA
+            # sandbox, where the artifact's deps are installed - probing with
+            # the host interpreter here would blame the contract for missing
+            # host packages, i.e. be stricter than the authoritative probe.
+            if not (root and os.path.isdir(root)):
+                try:
+                    root = self._artifact_tree_dir(task_id)
+                except Exception:
+                    root = None
+            verdict = validate_run_contract(planned, root=root, files=known,
+                                            probe=False)
             self._log_activity(
                 task_id, "contract_precheck", agent="it-lead",
                 detail=("годен" if verdict.get("valid")
