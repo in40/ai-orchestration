@@ -25,6 +25,7 @@ task URL, no alias, no retirement. Paths/URLs come from .env/config only.
 """
 import os
 import re
+import socket
 import subprocess
 from pathlib import Path
 
@@ -334,16 +335,39 @@ def container_host_port(container):
     return int(out) if out.isdigit() else None
 
 
+def port_is_listening(port, host="127.0.0.1"):
+    """True when something actually accepts TCP on host:port. A recorded
+    PortBindings entry is not enough: the incident was an alias pointing at a
+    port whose original container had stopped and a foreign one had taken."""
+    try:
+        p = int(port)
+    except (TypeError, ValueError):
+        return False
+    if p <= 0:
+        return False
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(1)
+        try:
+            return s.connect_ex((host, p)) == 0
+        finally:
+            s.close()
+    except Exception:
+        return False
+
+
 def list_deploy_containers():
-    """Every deploy-task-* container (running or not):
-    [{container, task_id, state}]. [] when docker is unavailable."""
-    out = _docker(["ps", "-a", "--filter", "name=deploy-task-",
+    """Every deploy-task-* / deploy-test-* container (running or not):
+    [{container, task_id, state}]. [] when docker is unavailable. test-* rows
+    are returned too so the backfill can reject them explicitly (they must
+    never be adopted into a product)."""
+    out = _docker(["ps", "-a", "--filter", "name=deploy-",
                    "--format", "{{.Names}}\t{{.State}}"])
     rows = []
     for line in (out or "").splitlines():
         name, _, state = line.partition("\t")
         name = name.strip()
-        if not name.startswith("deploy-task-"):
+        if not (name.startswith("deploy-task-") or name.startswith("deploy-test-")):
             continue
         rows.append({"container": name,
                      "task_id": name[len("deploy-"):],
@@ -369,69 +393,136 @@ def task_titles(conn, task_ids):
     return {r[0]: (r[1] or "") for r in rows}
 
 
-def adopt_existing_deployments(conn):
+def _live_ports_of_other_products(products, exclude_pid, state_of):
+    """{port: product_id} for every OTHER product whose recorded container is
+    currently running. Used to refuse pointing a product's alias at a port that
+    already serves a live container of a different product (req #3)."""
+    out = {}
+    for pid, name, container, port in products:
+        if pid == exclude_pid or not container or not port:
+            continue
+        if state_of(container) == "running":
+            try:
+                out[int(port)] = pid
+            except (TypeError, ValueError):
+                pass
+    return out
+
+
+def adopt_existing_deployments(conn, log_activity=None):
     """Backfill the runtime registry from live docker state.
 
-    For every container named deploy-task-<id>: find the task in task_registry,
-    take its product_id, and - when that product has no runtime recorded yet -
-    store container/port/URL on the products row (port from
-    HostConfig.PortBindings; URL = product_deploy.apply_alias when a port
-    exists). Products that already have a runtime are never overwritten, so
-    the scan is a no-op once every product is bound (docker is not even
-    called then). Idempotent; [] when docker/DB are unavailable.
+    For every RUNNING container named deploy-task-<id> (test-* containers are
+    never adopted): find its task in task_registry, take its product_id, and -
+    when that product has no VALID runtime yet - store container/port/URL on
+    the products row. Rules that fixed the PR #37 regression:
+
+    1) a candidate is accepted only if it is running (state from `docker ps`,
+       not an inspect of a stopped historical container) AND its published
+       port is actually listening; among several candidates the container of
+       the product's most recently created task wins (created_at), not the last
+       by name/id;
+    2) a product whose deploy_container still exists and runs is left untouched
+       - no rewrite, no alias regeneration;
+    3) before regenerating an alias, if the candidate port is already served by
+       a live container of ANOTHER product, that is a port conflict: an
+       alias_port_conflict activity event is logged and nothing is written.
+
+    Idempotent; [] when docker/DB are unavailable.
     Returns [{product_id, container, port, url}]."""
     adopted = []
     try:
         ensure_schema(conn)
         cur = conn.cursor()
-        cur.execute("SELECT id, name, deploy_container FROM products ORDER BY id")
+        cur.execute("SELECT id, name, deploy_container, deploy_port "
+                    "FROM products ORDER BY id")
         products = cur.fetchall()
         conn.commit()
     except Exception:
         return adopted
-    if not any(not p[2] for p in products):
+
+    _states = {}
+
+    def state_of(container):
+        if container not in _states:
+            _states[container] = container_state(container)
+        return _states[container]
+
+    # a product needs a runtime only when it has no container OR its container
+    # is no longer running (a valid running runtime is never touched - req #2)
+    need = []
+    for row in products:
+        pid, name, container, port = row[0], row[1], row[2], row[3]
+        if container and state_of(container) == "running":
+            continue
+        need.append((pid, name, container, port))
+    if not need:
         cur.close()
-        return adopted  # every product already bound: skip docker entirely
+        return adopted  # every product already bound to a live container
+
     try:
-        containers = list_deploy_containers()
+        containers = [c for c in list_deploy_containers()
+                      if c["state"] == "running"
+                      and not is_test_container(c["container"])]
     except Exception:
         containers = []
     by_task = {}
     for c in containers:
         by_task.setdefault(c["task_id"], c)  # first wins per task
     pid_by_task = {}
+    created_by_task = {}
     if by_task:
         try:
-            cur.execute("SELECT task_id, metadata->>'product_id' FROM task_registry "
-                        "WHERE task_id = ANY(%s)", (list(by_task.keys()),))
-            for tid, pidv in cur.fetchall():
+            cur.execute("SELECT task_id, metadata->>'product_id', created_at "
+                        "FROM task_registry WHERE task_id = ANY(%s)",
+                        (list(by_task.keys()),))
+            for tid, pidv, created in cur.fetchall():
                 try:
                     pid_by_task[tid] = int(pidv)
                 except (TypeError, ValueError):
-                    pass
+                    continue
+                created_by_task[tid] = created
             conn.commit()
         except Exception:
             pass
-    for pid, name, current in products:
-        if current:
+    for pid, name, container, port in need:
+        # candidates for this product, newest task first (created_at - req #1)
+        cands = [c for tid, c in by_task.items() if pid_by_task.get(tid) == pid]
+        if not cands:
             continue
-        match = next((c for tid, c in by_task.items()
-                      if pid_by_task.get(tid) == pid), None)
-        if not match:
+        cands.sort(key=lambda c: str(created_by_task.get(c["task_id"]) or ""),
+                   reverse=True)
+        match = cands[0]
+        cport = container_host_port(match["container"])
+        # req #1: running AND its published port really listens
+        if not cport or not port_is_listening(cport):
             continue
-        port = container_host_port(match["container"])
-        url = apply_alias(name, match["task_id"], port) if port else None
+        # req #3: never point this product's alias at another product's live port
+        others = _live_ports_of_other_products(products, pid, state_of)
+        if cport in others:
+            if log_activity:
+                try:
+                    log_activity(match["task_id"], "alias_port_conflict",
+                                 agent="it-lead",
+                                 detail=f"порт :{cport} уже слушается живым "
+                                        f"контейнером продукта id={others[cport]} "
+                                        f"({match['container']} не усыновлён), "
+                                        f"алиас не изменён")
+                except Exception:
+                    pass
+            continue
+        url = apply_alias(name, match["task_id"], cport)
         alias = alias_for(name) if url else ""
         try:
             cur.execute(
                 "UPDATE products SET deploy_container=%s, deploy_port=%s, "
                 "deploy_url=%s, deploy_task_id=%s, deploy_alias=%s WHERE id=%s",
-                (match["container"], port, url, match["task_id"], alias, pid))
+                (match["container"], cport, url, match["task_id"], alias, pid))
             conn.commit()
         except Exception:
             continue
         adopted.append({"product_id": pid, "container": match["container"],
-                        "port": port, "url": url})
+                        "port": cport, "url": url})
     cur.close()
     return adopted
 

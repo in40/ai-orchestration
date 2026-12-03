@@ -39,7 +39,10 @@ class FakeCursor:
         elif s.startswith("UPDATE products"):
             d.setdefault("updates", []).append(params)
             self._rows = []
-        elif s.startswith("SELECT id, name, deploy_container,"):
+        elif s.startswith("UPDATE task_registry"):
+            d.setdefault("activity", []).append(params)
+            self._rows = []
+        elif s.startswith("SELECT id, name, deploy_container") and "deploy_url" in s:
             self._rows = d.get("products_full", [])
         elif s.startswith("SELECT id, name, deploy_container"):
             self._rows = d.get("products", [])
@@ -115,23 +118,33 @@ def test_ensure_schema_adds_deploy_url_idempotently():
 
 # ------------------------------------------------------------------ backfill
 
+def _listening(monkeypatch, ok_ports):
+    """Only the listed host ports 'actually listen' (docker is mocked, so the
+    real socket probe is stubbed to the ports a test declares live)."""
+    ok = {str(p) for p in ok_ports}
+    monkeypatch.setattr(pd, "port_is_listening",
+                        lambda port, host="127.0.0.1": str(port) in ok)
+
+
 def _flux_scenario():
-    """flux2-image-studio (products.id=2) has no runtime row; its container
-    deploy-task-9 exists (from the task with product_id=2) and is exited."""
+    """flux2-image-studio (products.id=2) has no runtime row; bp-diary (id=1)
+    is bound to a running container and must be left alone."""
     return FakeConn({
-        "products": [(1, "bp-diary", "deploy-task-1"),
-                     (2, "flux2-image-studio", None)],
-        "task_products": [("task-9", "2"), ("task-1", "1")],
+        "products": [(1, "bp-diary", "deploy-task-1", 5001),
+                     (2, "flux2-image-studio", None, None)],
+        "task_products": [("task-9", "2", "2026-01-05"), ("task-1", "1", "2026-01-01")],
     })
 
 
-def test_adopt_binds_container_to_product(monkeypatch):
+def test_adopt_binds_running_container(monkeypatch):
+    """A running candidate whose published port listens is adopted."""
     conn = _flux_scenario()
     calls, run = fake_docker(
-        ps_lines=["deploy-task-9\texited", "deploy-task-1\trunning"],
-        states={"deploy-task-9": "exited", "deploy-task-1": "running"},
+        ps_lines=["deploy-task-9\trunning", "deploy-task-1\trunning"],
+        states={"deploy-task-9": "running", "deploy-task-1": "running"},
         ports={"deploy-task-9": "5005"})
     monkeypatch.setattr(pd.subprocess, "run", run)
+    _listening(monkeypatch, [5005])
     monkeypatch.setattr(pd, "apply_alias",
                         lambda name, tid, port: f"http://h:3080/{name}/")
 
@@ -145,28 +158,122 @@ def test_adopt_binds_container_to_product(monkeypatch):
                    "task-9", "flux2-image-studio", 2)
 
 
-def test_adopt_skips_products_that_already_have_runtime(monkeypatch):
-    conn = _flux_scenario()
-    conn.data["products"] = [(1, "bp-diary", "deploy-task-1"),
-                             (2, "flux2-image-studio", "deploy-task-9")]
-    calls, run = fake_docker(ps_lines=[])
+def test_adopt_rejects_exited_candidate(monkeypatch):
+    """req #1: an exited candidate is never adopted (the PR #37 regression)."""
+    conn = FakeConn({
+        "products": [(2, "flux2-image-studio", None, None)],
+        "task_products": [("task-9", "2", "2026-01-05")],
+    })
+    _, run = fake_docker(
+        ps_lines=["deploy-task-9\texited"],
+        states={"deploy-task-9": "exited"},
+        ports={"deploy-task-9": "5005"})
     monkeypatch.setattr(pd.subprocess, "run", run)
+    _listening(monkeypatch, [5005])
     assert pd.adopt_existing_deployments(conn) == []
-    # every product bound -> docker is not even called
-    assert not [c for c in calls if c[:2] == ["docker", "ps"]]
+    assert "updates" not in conn.data
 
 
-def test_adopt_no_port_means_no_alias_url(monkeypatch):
-    conn = _flux_scenario()
-    calls, run = fake_docker(ps_lines=["deploy-task-9\texited"],
-                             states={"deploy-task-9": "exited"}, ports={})
+def test_adopt_rejects_port_not_listening(monkeypatch):
+    """req #1: running is not enough - the PortBindings port must listen."""
+    conn = FakeConn({
+        "products": [(2, "flux2-image-studio", None, None)],
+        "task_products": [("task-9", "2", "2026-01-05")],
+    })
+    _, run = fake_docker(
+        ps_lines=["deploy-task-9\trunning"],
+        states={"deploy-task-9": "running"},
+        ports={"deploy-task-9": "5005"})
+    monkeypatch.setattr(pd.subprocess, "run", run)
+    _listening(monkeypatch, [])  # nothing listening on 5005
+    assert pd.adopt_existing_deployments(conn) == []
+    assert "updates" not in conn.data
+
+
+def test_adopt_picks_freshest_of_two_live(monkeypatch):
+    """req #1: among several live candidates pick the newest task (created_at),
+    not the last by name/id."""
+    conn = FakeConn({
+        "products": [(2, "flux2-image-studio", None, None)],
+        "task_products": [("task-old", "2", "2026-01-01"),
+                          ("task-new", "2", "2026-06-01")],
+    })
+    _, run = fake_docker(
+        ps_lines=["deploy-task-old\trunning", "deploy-task-new\trunning"],
+        states={"deploy-task-old": "running", "deploy-task-new": "running"},
+        ports={"deploy-task-old": "5010", "deploy-task-new": "5020"})
+    monkeypatch.setattr(pd.subprocess, "run", run)
+    _listening(monkeypatch, [5010, 5020])
+    monkeypatch.setattr(pd, "apply_alias",
+                        lambda name, tid, port: f"http://h:3080/{name}/")
+    adopted = pd.adopt_existing_deployments(conn)
+    assert adopted[0]["container"] == "deploy-task-new"
+    assert adopted[0]["port"] == 5020
+
+
+def test_adopt_valid_runtime_not_overwritten(monkeypatch):
+    """req #2: a product whose container exists and runs is untouched - no
+    rewrite, no alias regeneration, no candidate scan."""
+    conn = FakeConn({
+        "products": [(2, "flux2-image-studio", "deploy-task-9", 5005)],
+        "task_products": [("task-9", "2", "2026-01-05")],
+    })
+    calls, run = fake_docker(
+        ps_lines=["deploy-task-9\trunning"],
+        states={"deploy-task-9": "running"},
+        ports={"deploy-task-9": "5005"})
     monkeypatch.setattr(pd.subprocess, "run", run)
     alias_calls = []
     monkeypatch.setattr(pd, "apply_alias",
                         lambda *a: alias_calls.append(a) or "http://x/")
-    adopted = pd.adopt_existing_deployments(conn)
-    assert adopted[0]["port"] is None and adopted[0]["url"] is None
-    assert alias_calls == []  # apply_alias only when a port exists
+    assert pd.adopt_existing_deployments(conn) == []
+    assert "updates" not in conn.data
+    assert alias_calls == []
+    assert not [c for c in calls if c[:2] == ["docker", "ps"]]
+
+
+def test_adopt_port_conflict_logs_event_without_record(monkeypatch):
+    """req #3: candidate port already served by another product's live
+    container -> alias_port_conflict activity, no writes, no alias change."""
+    conn = FakeConn({
+        "products": [(10, "bp-diary-web", None, None),
+                     (7, "other-prod", "deploy-task-7", 5001)],
+        "task_products": [("task-10", "10", "2026-01-05"),
+                          ("task-7", "7", "2026-01-01")],
+    })
+    _, run = fake_docker(
+        ps_lines=["deploy-task-10\trunning", "deploy-task-7\trunning"],
+        states={"deploy-task-10": "running", "deploy-task-7": "running"},
+        ports={"deploy-task-10": "5001", "deploy-task-7": "5001"})
+    monkeypatch.setattr(pd.subprocess, "run", run)
+    _listening(monkeypatch, [5001])
+    events = []
+    monkeypatch.setattr(pd, "apply_alias",
+                        lambda *a: (_ for _ in ()).throw(AssertionError("alias touched")))
+
+    def log_act(tid, ev, agent=None, detail=None):
+        events.append((tid, ev, detail))
+
+    adopted = pd.adopt_existing_deployments(conn, log_activity=log_act)
+    assert adopted == []
+    assert "updates" not in conn.data
+    assert any(e[1] == "alias_port_conflict" for e in events)
+
+
+def test_adopt_skips_test_containers(monkeypatch):
+    """req #3: test-* containers are never backfilled into a product."""
+    conn = FakeConn({
+        "products": [(2, "flux2-image-studio", None, None)],
+        "task_products": [("test-flappy", "2", "2026-06-01")],
+    })
+    _, run = fake_docker(
+        ps_lines=["deploy-test-flappy\trunning"],
+        states={"deploy-test-flappy": "running"},
+        ports={"deploy-test-flappy": "5001"})
+    monkeypatch.setattr(pd.subprocess, "run", run)
+    _listening(monkeypatch, [5001])
+    assert pd.adopt_existing_deployments(conn) == []
+    assert "updates" not in conn.data
 
 
 def test_adopt_survives_docker_down(monkeypatch):
@@ -198,6 +305,17 @@ def test_get_product_runtime_states(monkeypatch):
     empty = FakeConn({"one_product": [(None, None, None)]})
     assert pd.get_product_runtime(empty, 3) == {"container": None, "status": "none",
                                                 "url": None, "port": None}
+
+
+def test_get_product_runtime_checks_docker_not_columns(monkeypatch):
+    """req #4: a deploy_container column that no longer exists in docker reports
+    status 'none' (not 'error'), because the real docker state is checked."""
+    conn = FakeConn({"one_product": [("deploy-gone", 5005, "http://h:3080/f/")]})
+    _, run = fake_docker(states={})  # docker has no such container
+    monkeypatch.setattr(pd.subprocess, "run", run)
+    rt = pd.get_product_runtime(conn, 2)
+    assert rt["status"] == "none"
+    assert "error" not in rt
 
 
 def test_control_product_runtime_start_stop(monkeypatch):

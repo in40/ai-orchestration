@@ -502,7 +502,8 @@ class HumanInterfaceHandlers:
             from ..utils import product_deploy
             try:
                 adopted = product_deploy.adopt_existing_deployments(
-                    self.task_storage.connection)
+                    self.task_storage.connection,
+                    log_activity=self.task_storage.log_activity)
                 return {"success": True, "adopted": adopted}
             except Exception as e:
                 return {"success": False, "error": str(e)[:300]}

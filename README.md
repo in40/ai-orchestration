@@ -220,14 +220,19 @@ deploy-стадий для binary; очистка при удалении зад
   deploy_task_id / deploy_alias` гарантируются идемпотентным ALTER при
   импорте/использовании `products` и `product_deploy`
   (`product_deploy.ensure_schema`).
-- `product_deploy.adopt_existing_deployments(conn)` — backfill: проходит
-  `docker ps -a --filter name=deploy-task-*`, по task_id находит задачу в
-  `task_registry`, берёт `metadata->product_id`, пишет контейнер/порт
-  (`HostConfig.PortBindings`)/URL (алиас `apply_alias`, если порт есть) в
-  продукт. Привязанные продукты не перезаписывает; когда привязано всё —
-  docker не дёргается вовсе. Запускается при старте web-ui-backend и перед
-  каждым `GET /api/deployments`. flux2-image-studio (products.id=2) после
-  backfill виден в «Продукты» с кнопкой start.
+- `product_deploy.adopt_existing_deployments(conn, log_activity=None)` —
+  backfill (исправлен регресс PR #37): принимает контейнер-кандидат только если
+  он **запущен** (state из `docker ps`, а не inspect остановленного) **и** его
+  порт из `HostConfig.PortBindings` реально слушает (`port_is_listening`);
+  среди нескольких живых кандидатов берёт контейнер самой свежей задачи
+  продукта по `created_at`, а не последний по имени/id. Продукт с **валидным**
+  `deploy_container` (существует и running) не трогает и алиас не перегенерирует.
+  Перед записью сверяет порт: если он уже слушается живым контейнером ДРУГОГО
+  продукта — это конфликт, пишется событие `alias_port_conflict` в activity
+  задачи-кандидата и никаких записей в `products`. `test-*` контейнеры в
+  продукты не бэкфиллятся. Запускается при старте web-ui-backend и перед каждым
+  `GET /api/deployments`. flux2-image-studio (products.id=2) после backfill
+  виден в «Продукты» с кнопкой start.
 - MCP-инструменты IT Lead: `adopt_existing_deployments`,
   `list_product_runtimes`, `get_product_runtime`, `control_product_runtime`,
   `get_task_titles`.
