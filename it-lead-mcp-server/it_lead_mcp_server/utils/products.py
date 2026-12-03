@@ -75,6 +75,14 @@ def _sql(conn):
     # from); mirror_url stays as the legacy .187 copy.
     cur.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS work_url text")
     conn.commit()
+    # product runtime registry (deploy_container/deploy_port/deploy_url/...):
+    # guaranteed here too, not only during a deploy run - existing products get
+    # the columns on the first touch of the products module (idempotent ALTER).
+    try:
+        from . import product_deploy
+        product_deploy.ensure_schema(conn)
+    except Exception:
+        pass
 
 
 def urls(conn, product_id):

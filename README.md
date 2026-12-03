@@ -211,6 +211,44 @@ deploy-стадий для binary; очистка при удалении зад
 смены образа, retire только своего продукта, нет product_id → поведение не
 меняется).
 
+## Реестр рантаймов продуктов (вкладка Deployments)
+
+Продукт — не «разовый деплой задачи»: его контейнер закреплён за продуктом и
+управляется с секции «Продукты», а не из «задачного мусора».
+
+- Колонки `products.deploy_container / deploy_port / deploy_url /
+  deploy_task_id / deploy_alias` гарантируются идемпотентным ALTER при
+  импорте/использовании `products` и `product_deploy`
+  (`product_deploy.ensure_schema`).
+- `product_deploy.adopt_existing_deployments(conn)` — backfill: проходит
+  `docker ps -a --filter name=deploy-task-*`, по task_id находит задачу в
+  `task_registry`, берёт `metadata->product_id`, пишет контейнер/порт
+  (`HostConfig.PortBindings`)/URL (алиас `apply_alias`, если порт есть) в
+  продукт. Привязанные продукты не перезаписывает; когда привязано всё —
+  docker не дёргается вовсе. Запускается при старте web-ui-backend и перед
+  каждым `GET /api/deployments`. flux2-image-studio (products.id=2) после
+  backfill виден в «Продукты» с кнопкой start.
+- MCP-инструменты IT Lead: `adopt_existing_deployments`,
+  `list_product_runtimes`, `get_product_runtime`, `control_product_runtime`,
+  `get_task_titles`.
+- Web-ui backend (прокси к IT Lead, docker вызывается только на его стороне):
+  - `GET /api/products/runtimes` — строки секции «Продукты» (после backfill);
+  - `GET /api/products/{id}/runtime` — `{container, status(running/exited/none), url, port}`;
+  - `POST /api/products/{id}/runtime/{start|stop|restart}` — docker
+    start/stop/restart контейнера продукта (таймаут 90s, ошибки — понятным
+    текстом, HTTP 502);
+  - `GET /api/deployments` — джойнит `title` из `task_registry` в каждую
+    строку.
+- Вкладка Deployments: секция «Продукты» (статус-чип, кликабельный стабильный
+  URL, start/stop/restart с подтверждением на stop) и «Задачные деплои»
+  (таблица как была) + «Остановить всё, кроме продуктов» — останавливает
+  запущенные `deploy-task-*`, не перечисленные в `products.deploy_container`;
+  `test-*` не трогает; в обеих секциях task_id — ссылка на карточку задачи
+  (`TaskDetails.jsx`) с тултипом-заголовком.
+- Тесты: `it-lead-mcp-server/tests/test_product_runtime.py` (backfill по
+  фиктивному `docker ps`, runtime-эндпоинты с моками, join title).
+  Прогон: `python -m pytest it-lead-mcp-server/tests -q`.
+
 ## Visual assets
 
 Изображения не генерировались: заказчик запретил AI-арт. Иконки блока
