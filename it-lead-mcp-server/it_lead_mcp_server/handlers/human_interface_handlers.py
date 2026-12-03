@@ -336,6 +336,26 @@ class HumanInterfaceHandlers:
                                 "properties": {"task_ids": {"type": "array",
                                                             "items": {"type": "string"}}},
                                 "required": ["task_ids"]}
+            },
+            {
+                "name": "answer_env_proposal",
+                "description": "Answer a pending env_proposal bell page: the "
+                               "pipeline detected PRODUCT_<NAME>_ENV_* variables "
+                               "the product reads but the host .env does not "
+                               "declare, resolved them from the platform "
+                               "context, and only asks for a DECISION. "
+                               "answer='применить всё' | 'применить, но VAR=другое' "
+                               "| 'отклонить'. On 'применить' the lines are "
+                               "written into the host .env (idempotent, "
+                               ".env.bak-<ts> backup) and env_applied is logged.",
+                "inputSchema": {"type": "object",
+                                "properties": {"task_id": {"type": "string"},
+                                               "id": {"type": "string",
+                                                      "description": "proposal id "
+                                                                     "(optional: the "
+                                                                     "pending one)"},
+                                               "answer": {"type": "string"}},
+                                "required": ["task_id", "answer"]}
             }
         ]
 
@@ -393,6 +413,8 @@ class HumanInterfaceHandlers:
             return self.task_assignment_manager.cancel_task(task_id)
         elif tool_name == "answer_clarification":
             return self._answer_clarification(arguments)
+        elif tool_name == "answer_env_proposal":
+            return self._answer_env_proposal(arguments)
         elif tool_name == "get_pending_clarifications":
             return self._get_pending_clarifications(arguments)
         elif tool_name == "clear_deployment_url":
@@ -848,6 +870,77 @@ class HumanInterfaceHandlers:
         pending = [c["field"] for c in cl if c.get("status") == "pending"]
         return {"success": True, "answered": updated, "still_pending": pending}
 
+    def _answer_env_proposal(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        """Decision on an env_proposal bell page (see utils/env_requirements.py).
+
+        'применить всё' / 'применить, но VAR=другое' writes the PRODUCT_<NAME>_ENV_*
+        lines into the host .env (idempotent, .env.bak-<ts> backup) and logs
+        env_applied; 'отклонить' only closes the page. Secrets never come
+        through the UI: an unresolved key is written by hand by the operator,
+        a platform-resolved one is re-read from the platform .env at apply time."""
+        task_id = arguments.get("task_id", "")
+        answer = str(arguments.get("answer") or "")
+        if not self.task_storage or not task_id:
+            return {"success": False, "error": "task_id required"}
+        task = self.task_storage.get_task(task_id) or {}
+        md = task.get("metadata") or {}
+        if isinstance(md, str):
+            try:
+                md = json.loads(md)
+            except Exception:
+                md = {}
+        notes = md.get("notifications") or []
+        want = arguments.get("id")
+        note = next((n for n in notes if isinstance(n, dict)
+                     and n.get("type") == "env_proposal"
+                     and (not want or n.get("id") == want)
+                     and str(n.get("status", "pending")) == "pending"), None)
+        if note is None:
+            return {"success": False,
+                    "error": f"нет ожидающего env-предложения для задачи {task_id}"}
+        product = str(note.get("product") or "")
+        if not product:
+            return {"success": False, "error": "в предложении нет имени продукта"}
+        from ..utils import env_requirements as er
+        report = er.apply_env_answer(product, answer, note)
+        decision = str(report.get("action") or "noop")
+        note["status"] = {"apply": "applied", "reject": "rejected"}.get(decision,
+                                                                       "pending")
+        note["answer"] = answer
+        note["answered_at"] = time.time()
+        note["answered_by"] = arguments.get("answered_by", "human_operator")
+        md["notifications"] = notes
+        try:
+            self.task_storage.update_task_status_only(
+                task_id=task_id, status=str(task.get("status") or "done"),
+                status_reason=f"env_proposal: {note['status']}", metadata=md)
+        except Exception as e:
+            return {"success": False, "error": f"не удалось сохранить ответ: {e}"}
+        added = len(report.get("added") or []) + len(report.get("updated") or [])
+        detail = (f"{product}: {added} переменная(й) записано в .env хоста"
+                  if decision == "apply" else
+                  f"{product}: предложение отклонено оператором"
+                  if decision == "reject" else
+                  f"{product}: ответ не распознан: '{answer[:60]}'")
+        event = "env_applied" if decision == "apply" else "env_proposal_declined"
+        try:
+            if self.task_assignment_manager:
+                self.task_assignment_manager._log_activity(
+                    task_id, event, agent=note.get("answered_by", "human_operator"),
+                    detail=detail)
+            elif self.task_storage:
+                self.task_storage.log_activity(task_id, event, "human_operator",
+                                               detail)
+        except Exception:
+            pass
+        return {"success": bool(report.get("success", True)), "action": decision,
+                "status": note["status"], "product": product,
+                "added": report.get("added") or [],
+                "updated": report.get("updated") or [],
+                "unchanged": report.get("unchanged") or [],
+                "backup": report.get("backup"),
+                "error": report.get("error")}
+
     def _get_pending_clarifications(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
         """Flatten pending questions across tasks for the UI bell, plus the
         notify_done pages (metadata.notifications): human-readable 'done'
@@ -869,6 +962,7 @@ class HumanInterfaceHandlers:
             return {"success": False, "error": str(e), "clarifications": [],
                     "notifications": []}
         notes = []
+        envs = []
         cutoff = time.time() - 7 * 24 * 3600  # bell shows recent pages, not history
         for tid, title, md in rows:
             if isinstance(md, str):
@@ -885,7 +979,22 @@ class HumanInterfaceHandlers:
                                 "image": c.get("image") or "",
                                 "asked_at": c.get("asked_at")})
             for n in (md or {}).get("notifications") or []:
-                if not isinstance(n, dict) or n.get("type") != "notify_done":
+                if not isinstance(n, dict):
+                    continue
+                if n.get("type") == "env_proposal":
+                    # a decision page hangs in the bell UNTIL it is answered:
+                    # no 7-day cutoff, and the deploy already runs without it
+                    if str(n.get("status", "pending")) != "pending":
+                        continue
+                    envs.append({"task_id": tid, "title": title,
+                                 "id": n.get("id"), "type": n.get("type"),
+                                 "product": n.get("product"),
+                                 "text": n.get("text"), "lines": n.get("lines") or [],
+                                 "values": n.get("values") or {},
+                                 "options": n.get("options") or [],
+                                 "created_at": n.get("created_at")})
+                    continue
+                if n.get("type") != "notify_done":
                     continue
                 if (n.get("created_at") or 0) < cutoff:
                     continue
@@ -896,7 +1005,9 @@ class HumanInterfaceHandlers:
                               "size": n.get("size"),
                               "created_at": n.get("created_at")})
         notes.sort(key=lambda n: n.get("created_at") or 0, reverse=True)
-        return {"success": True, "clarifications": out, "notifications": notes[:20]}
+        envs.sort(key=lambda n: n.get("created_at") or 0, reverse=True)
+        return {"success": True, "clarifications": out, "notifications": notes[:20],
+                "env_proposals": envs[:20]}
 
     def _get_pipeline_alerts(self) -> Dict[str, Any]:
         """Recent incident events from task activity logs (48h window)."""
