@@ -1846,7 +1846,7 @@ class TaskAssignmentManager:
             if not url:
                 return None
             pd.remember_deployment(self.task_storage.connection, pid, container,
-                                   port, dep_tid, pd.alias_for(name))
+                                   port, dep_tid, pd.alias_for(name), url)
             old = (prev or {}).get("container")
             if old and old != container:
                 if pd.is_test_container(old):

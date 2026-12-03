@@ -205,7 +205,8 @@ def _patch_product(monkeypatch, prev=None):
     monkeypatch.setattr(pd, "previous_deployment", lambda conn, pid: state["prev"])
     monkeypatch.setattr(pd, "apply_alias", fake_apply)
     monkeypatch.setattr(pd, "remember_deployment",
-                        lambda conn, pid, c, p, t, a: state.update(remembered=(c, p, t, a)))
+                        lambda conn, pid, c, p, t, a, u=None: state.update(
+                            remembered=(c, p, t, a), url=u))
     monkeypatch.setattr(pd, "retire_container",
                         lambda c: state["retired"].append(c) or True)
     return state
@@ -225,6 +226,7 @@ def test_promote_switches_alias_and_retires_previous(monkeypatch):
     assert state["alias"] == ("bp-diary", "task-2", 5002)
     assert state["retired"] == ["deploy-task-1"]
     assert state["remembered"] == ("deploy-task-2", 5002, "task-2", "bp-diary")
+    assert state["url"] == "http://h:3080/bp-diary/"  # gap #39: deploy_url persisted
     evs = [e for e in m._activity if e[0] == "deploy_retired"]
     assert evs and "deploy-task-1" in evs[0][1]
 
