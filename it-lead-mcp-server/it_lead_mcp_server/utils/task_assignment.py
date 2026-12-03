@@ -83,6 +83,47 @@ def _slot_wake(mgr):
         cond.notify_all()
 
 
+# Activity events proving the build actually started. One source of truth for
+# the slot-starve rule (_slot_work_started) and the stall watchdog: a task with
+# none of these after its last restart/assign is merely queued, not hung.
+BUILD_STARTED_EVENTS = {"build_project", "build_resumed", "rework_requested",
+                        "rework_in_progress", "rework_started"}
+# Events that (re)open a run: everything before the last one belongs to an
+# earlier attempt and says nothing about the current wait for a slot.
+BUILD_RESET_EVENTS = {"restarted", "assigned", "task_assigned", "assign"}
+
+
+def _build_not_started(md, last_step_ts, ws_newest_ts):
+    """True when the task's build has not begun - it is only queued for a slot
+    (or was just restarted and has not reached the build yet), so silence is
+    normal waiting, never a hang. Two tells, either is enough:
+
+    * no liveness signal at all: no agent step was passed AND the workspace
+      does not exist yet (ws_newest_ts is None) - nothing could have run;
+    * the activity log is available and holds no build/rework event after the
+      last restart/assign: the current run has not reached the build stage.
+      An empty log counts the same way - nothing happened.
+
+    When no activity log is passed at all the caller has no evidence either
+    way (pure-decision callers, e.g. unit tests): 'not started' is not
+    claimed and the classic two-signal rule decides."""
+    if not last_step_ts and ws_newest_ts is None:
+        return True
+    acts = md.get("activity") if isinstance(md, dict) else None
+    if not isinstance(acts, list):
+        return False
+    reset_at = -1
+    for i, a in enumerate(acts):
+        ev = a.get("event") if isinstance(a, dict) else str(a)
+        if ev in BUILD_RESET_EVENTS:
+            reset_at = i
+    for a in acts[reset_at + 1:]:
+        ev = a.get("event") if isinstance(a, dict) else str(a)
+        if ev in BUILD_STARTED_EVENTS:
+            return False
+    return True
+
+
 def _slot_work_started(mgr, task_id):
     """True if the task already had a build/rework step: work was in
     progress and hung, so the starved timer applies to its slot wait.
@@ -94,8 +135,7 @@ def _slot_work_started(mgr, task_id):
             if mgr.task_storage else []
     except Exception:
         return False
-    started = {"build_project", "build_resumed", "rework_requested",
-               "rework_in_progress", "rework_started"}
+    started = BUILD_STARTED_EVENTS
     for a in acts or []:
         ev = a.get("event") if isinstance(a, dict) else str(a)
         if ev in started:
@@ -644,10 +684,18 @@ class TaskAssignmentManager:
         ('kill'|'give_up', silence_minutes) or None. The third signal from
         the spec (live TCP connection of impl-eng to the LLM provider) is
         deliberately not needed: the first two are sufficient.
+
+        A task whose build has not started yet (queued for a slot, freshly
+        restarted - see _build_not_started) is never a kill candidate: it has
+        no steps and no workspace by definition, and waiting for a slot is the
+        norm, not a symptom (flux2 deploy: 13 min in queued_slot was killed
+        here for 'silence' and the restart had nothing to restart from).
         """
         if status not in ("in_progress", "rework_in_progress"):
             return None
         md = md if isinstance(md, dict) else {}
+        if _build_not_started(md, last_step_ts, ws_newest_ts):
+            return None
         if md.get("pending_permission"):
             return None
         cl = md.get("clarifications")
@@ -688,9 +736,18 @@ class TaskAssignmentManager:
                 ws_newest = prog["newest"]
         except Exception:
             pass
+        md = dict(md) if isinstance(md, dict) else {}
+        # the activity log tells whether the build ever started: a queued task
+        # is silent by definition and must not be cut (see _build_not_started)
+        try:
+            md["activity"] = (self.task_storage.get_task_activity(task_id)
+                              if self.task_storage else [])
+        except Exception:
+            md["activity"] = []
         verdict = self._stall_kill_decision(status, md, now,
                                             now - idle_s, ws_newest)
         if not verdict:
+            self._slot_wait_visible(task_id, md, now, idle_s, ws_newest)
             return
         action, silence_min = verdict
         reason = f"watchdog: сборка зависла (тишина {silence_min} мин)"
@@ -721,6 +778,34 @@ class TaskAssignmentManager:
         except Exception as e:
             self._log_activity(task_id, "watchdog_restart_failed",
                                agent="it-lead", detail=str(e)[:200])
+
+    def _slot_wait_visible(self, task_id, md, now, idle_s, ws_newest):
+        """Observability for the queue path: a task that is merely waiting
+        (build not started) and has been silent for SLOT_WAIT_LOG_SECONDS gets
+        a 'slot_waiting' activity event - once per interval, never a spam.
+        Silence in the queue stays visible, but it is not punished."""
+        if idle_s < SLOT_WAIT_LOG_SECONDS:
+            return
+        if not _build_not_started(md, now - idle_s, ws_newest):
+            return
+        # a task waiting on a human is not waiting on a slot - say nothing
+        if md.get("pending_permission"):
+            return
+        cl = md.get("clarifications")
+        if isinstance(cl, list) and any(
+                isinstance(c, dict) and c.get("status") == "pending" for c in cl):
+            return
+        try:
+            last = float(md.get("slot_waiting_at") or 0)
+        except (TypeError, ValueError):
+            last = 0.0
+        if now - last < SLOT_WAIT_LOG_SECONDS:
+            return
+        self._merge_metadata(task_id, {"slot_waiting_at": now})
+        self._log_activity(
+            task_id, "slot_waiting", agent="it-lead",
+            detail=f"тишина {int(idle_s // 60)} мин - сборка ещё не начиналась, "
+                   "задача ждёт слот: это норма ожидания, не зависание")
 
     def _abort_build_session(self, task_id):
         """Ask implementation-engineer to kill the coder's build session
