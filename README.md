@@ -249,6 +249,42 @@ deploy-стадий для binary; очистка при удалении зад
   фиктивному `docker ps`, runtime-эндпоинты с моками, join title).
   Прогон: `python -m pytest it-lead-mcp-server/tests -q`.
 
+## Продукты: github как источник правды, .187 — резервное зеркало
+
+Корневая ловушка (устаревшее дерево в спеках/сборках, молча откатывающий PR)
+закрыта: `products.import_product` больше не сажает новый продукт на
+ssh-зеркало `.187`.
+
+- **import**: при наличии `GITHUB_PAT` создаётся/линкуется github-репозиторий
+  (`GITHUB_OWNER`, по умолчанию in40) и `mirror_url = work_url = github_url =
+  github`. Без PAT фолбэк на `.187` разрешён, но явно: `origin='ssh_fallback'`
+  + предупреждение в ответе (не тихо).
+- **резервное зеркало**: после импорта/публикации/деплоя github пушится в
+  `.187` (`git push --mirror`, `products.sync_backup_mirror`), событие
+  `mirror_synced` пишется в `products.activity` (jsonb).
+- **консистентность**: `consistency_warnings(mirror, work, github)` — при
+  `mirror_url != github_url` (оба заданы) предупреждение «product mirror
+  расходится с github (риск stale-tree PR)»; включено в `list_products`
+  (бейдж «mirror ≠ github» на карточке Products.jsx) и в ответы import/publish.
+- **миграция** (явный запуск, НЕ при старте): `migrate_products_to_github(conn)`
+  — продукт на `.187` + github-репо с тем же именем существует → переключение
+  URL на github и push в нужную сторону (`migrated_github_seeded` /
+  `migrated_github_wins`); репо нет → `needs_github_repo` (ничего не трогается).
+  Отчёт `[{id, name, action}]`.
+- **runtime-env подсказка**: `env_status` — ожидаемые `PRODUCT_<NAME>_ENV_*`
+  из хостового `.env` (`product_deploy.parse_env_file`) + `products.required_env`
+  (jsonb, пусто по умолчанию); ТОЛЬКО наличие, значения наружу не уходят.
+  На карточке — чип «runtime-env: 2/3 задано» с тултипом незаданных имён.
+- MCP-инструменты IT Lead: `check_product_consistency`, `migrate_products`,
+  `product_env_status`.
+- Web-ui backend: `GET /api/products/{id}/consistency`,
+  `GET /api/products/{id}/env-status`, `POST /api/products/migrate`
+  (плюс кнопка «Мигрировать на GitHub» на вкладке Products).
+- Новые колонки (идемпотентный ALTER в `products._sql`): `activity jsonb`,
+  `required_env jsonb`.
+- Тесты: `it-lead-mcp-server/tests/test_products_github.py` (github/ssh/psycopg
+  мокаются). Прогон: `python -m pytest it-lead-mcp-server/tests -q`.
+
 ## Visual assets
 
 Изображения не генерировались: заказчик запретил AI-арт. Иконки блока

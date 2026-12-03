@@ -3,11 +3,11 @@ import {
   Box, Button, Card, CardContent, Checkbox, Chip, Container,
   Dialog, DialogActions, DialogContent, DialogTitle,
   FormControl, FormControlLabel, Grid, InputLabel, MenuItem, Select,
-  TextField, Typography, Alert
+  TextField, Typography, Alert, Tooltip
 } from '@mui/material';
 import {
   Add as AddIcon, Public as PublishIcon, Sync as SyncIcon,
-  Undo as UndoIcon, FolderOpen as FolderIcon
+  Undo as UndoIcon, FolderOpen as FolderIcon, CloudUpload as MigrateIcon
 } from '@mui/icons-material';
 import axios from 'axios';
 import PageHeader from './PageHeader';
@@ -37,6 +37,7 @@ const Products = () => {
   const [curFile, setCurFile] = useState(null);
   const [fileData, setFileData] = useState(null);
   const [filesBusy, setFilesBusy] = useState(false);
+  const [envMap, setEnvMap] = useState({});       // product id -> env-status
 
   const openFiles = async (p) => {
     setFilesP(p); setFilesList([]); setCurFile(null); setFileData(null); setFilesBusy(true);
@@ -59,8 +60,18 @@ const Products = () => {
   const refresh = useCallback(async () => {
     try {
       const r = await axios.get('/api/products');
-      setItems(r.data.products || []);
+      const list = r.data.products || [];
+      setItems(list);
       setError('');
+      // runtime-env hint per card: presence only, values never leave the server
+      const env = {};
+      await Promise.all(list.map(async p => {
+        try {
+          const e = await axios.get(`/api/products/${p.id}/env-status`);
+          if (e.data && e.data.success) env[p.id] = e.data;
+        } catch (_) { /* env-status is advisory */ }
+      }));
+      setEnvMap(env);
     } catch (e) { setError('Не удалось загрузить продукты: ' + (e.message || '')); }
   }, []);
   useEffect(() => { refresh(); const t = setInterval(refresh, 30000); return () => clearInterval(t); }, [refresh]);
@@ -86,6 +97,20 @@ const Products = () => {
       if (r.data && r.data.success === false) alert('Не опубликовано: ' + r.data.error);
       else if (r.data && r.data.github_url) window.open(r.data.github_url, '_blank');
       setPub(null);
+      refresh();
+    } catch (e) { alert('Ошибка: ' + (e.response?.data?.detail || e.message)); }
+    setBusy(false);
+  };
+
+  const doMigrate = async () => {
+    if (!window.confirm('Мигрировать продукты с .187 на github? Явная операция, ничего не удаляется.')) return;
+    setBusy(true);
+    try {
+      const r = await axios.post('/api/products/migrate');
+      const rep = (r.data && r.data.report) || [];
+      alert(rep.length
+        ? rep.map(x => `#${x.id} ${x.name}: ${x.action}`).join('\n')
+        : 'Нечего мигрировать');
       refresh();
     } catch (e) { alert('Ошибка: ' + (e.response?.data?.detail || e.message)); }
     setBusy(false);
@@ -134,6 +159,10 @@ const Products = () => {
   return (
     <Container maxWidth="lg">
       <PageHeader title="Products" >
+        <Button variant="outlined" color="inherit" startIcon={<MigrateIcon />}
+          disabled={busy} onClick={doMigrate}>
+          Мигрировать на GitHub
+        </Button>
         <Button variant="outlined" color="inherit" startIcon={<AddIcon />}
           onClick={() => setImportOpen(true)}>
           Импортировать продукт
@@ -152,6 +181,21 @@ const Products = () => {
                 <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                   <Typography variant="h6">{p.name}</Typography>
                   <Box sx={{ display: 'flex', gap: 0.5 }}>
+                    {p.consistency_warnings?.length > 0 && (
+                      <Tooltip title={p.consistency_warnings.join('; ')}>
+                        <Chip size="small" color="error" variant="outlined"
+                          label="mirror ≠ github" />
+                      </Tooltip>
+                    )}
+                    {envMap[p.id] && envMap[p.id].total > 0 && (
+                      <Tooltip title={envMap[p.id].missing?.length
+                        ? `не задано: ${envMap[p.id].missing.join(', ')}`
+                        : 'все переменные заданы'}>
+                        <Chip size="small" variant="outlined"
+                          color={envMap[p.id].set === envMap[p.id].total ? 'success' : 'warning'}
+                          label={`runtime-env: ${envMap[p.id].set}/${envMap[p.id].total} задано`} />
+                      </Tooltip>
+                    )}
                     {p.upstream_readonly && (
                       <Chip size="small" color="warning" variant="outlined"
                         label="upstream: только чтение" />
