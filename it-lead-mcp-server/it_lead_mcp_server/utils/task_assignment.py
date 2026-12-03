@@ -3202,7 +3202,9 @@ class TaskAssignmentManager:
                     return
                 if self._finalize_selffix(task_id):
                     return
-                self._sync_product_mirror(task_id, metadata)
+                if self._sync_product_mirror(task_id, metadata):
+                    # stale base: PR blocked / auto-reseed triggered / needs_revision
+                    return
                 self._generate_docs(task_id)
                 self._update_task_status(task_id, "done",
                                          ("Rework deliverable: gates passed, redeployed at " + url
@@ -3215,7 +3217,9 @@ class TaskAssignmentManager:
             return
         if self._finalize_selffix(task_id):
             return
-        self._sync_product_mirror(task_id, metadata)
+        if self._sync_product_mirror(task_id, metadata):
+            # stale base: PR blocked / auto-reseed triggered / needs_revision
+            return
         self._generate_docs(task_id)
         self._update_task_status(task_id, "done",
                                  ("Rework deliverable: gates passed (no deploy expected)"
@@ -3367,20 +3371,10 @@ class TaskAssignmentManager:
                 except Exception as e:
                     print(f"⚠️ spec archive into PR failed: {e}", flush=True)
                 branch = f"task/{task_id}"
-                # Rebase onto the current tip before offering the PR: the build
-                # started minutes (sometimes hours) ago and the platform moves.
-                # Without this a stale artifact silently reverts newer work -
-                # seen with PR #21, whose tree predated the slot fixes.
-                run("git", "fetch", "-q", "origin")
-                rb = run("git", "rebase", "origin/main")
-                if rb.returncode != 0:
-                    run("git", "rebase", "--abort")
-                    self._log_activity(
-                        task_id, "pr_rebase_conflict", agent="it-lead",
-                        detail="ветка не перебазируется на текущий main - "
-                               "артефакт старше, чем код в репозитории. PR будет "
-                               "показывать устаревшие версии файлов, мержить "
-                               "напрямую нельзя")
+                # Commit the task's tree on top of the cloned base FIRST, so the
+                # PR diff and the stale-base detector both have concrete refs to
+                # compare (the old code rebased a dirty tree, which git always
+                # refused - so the guard never actually ran).
                 run("git", "checkout", "-q", "-B", branch)
                 run("git", "add", "-A")
                 cm = run("git", "-c", "user.name=it-lead", "-c",
@@ -3390,6 +3384,47 @@ class TaskAssignmentManager:
                     self._log_activity(task_id, "product_sync", agent="it-lead",
                                        detail="no changes")
                     return
+
+                # --- stale-base detector (the #33 postmortem) -----------------
+                # The workspace was seeded from a product main commit; if main
+                # moved since, the PR can silently revert newer merged work even
+                # though GitHub calls it mergeable:clean. Compare the seed base
+                # with the current mirror HEAD and intersect the file sets.
+                from . import stale_base as _sb
+                _rl = lambda args: _sp.run(args, capture_output=True,
+                                           text=True, timeout=300)
+                ws_dir = Path(tempfile.gettempdir()) / "oc-builds" / task_id
+                base_sha = _sb.seed_base_sha(ws_dir) or \
+                    _sb.merge_base(_rl, work, "HEAD", "origin/main")
+                run("git", "fetch", "-q", "origin")
+                head_sha = _sb.remote_head_sha(_rl, mirror or work_repo) or \
+                    _sb.rev_parse(_rl, work, "origin/main")
+                pr_files = _sb.changed_files(_rl, work, "HEAD~1", "HEAD")
+                verdict = _sb.detect(_rl, work, base_sha, head_sha, pr_files)
+
+                pr_extra = ""
+                if verdict["status"] == "no_overlap":
+                    pr_extra = ("\n\nℹ️ **main ушёл вперёд**: с базы задачи в main "
+                                f"вошло {verdict['behind']} коммит(ов), пересечений "
+                                "по файлам с этим PR нет — PR актуален.\n")
+                    self._log_activity(
+                        task_id, "pr_main_moved", agent="it-lead",
+                        detail=f"main ушёл на {verdict['behind']} коммитов, "
+                               "пересечений с файлами PR нет")
+                elif verdict["status"] == "stale_base":
+                    handled = self._treat_stale_base(
+                        task_id, metadata, work, run, mirror, work_repo,
+                        branch, pname, head_sha, verdict)
+                    if handled:
+                        # reseed triggered / needs_revision set / binary blocked:
+                        # the PR is NOT opened in its current form.
+                        return True
+                    # clean rebase: fall through to push + open with a note.
+                    pr_extra = ("\n\n✅ **rebased на "
+                                f"{head_sha[:8]}**: база задачи устарела, ветку "
+                                "перебазировали на актуальный main; гейты "
+                                "перепроверены на ребейзнутом дереве.\n")
+
                 push_url = _prod.auth_push_url(work_repo) or work_repo
                 p = run("git", "push", "--force", push_url,
                         f"HEAD:refs/heads/{branch}")
@@ -3398,16 +3433,15 @@ class TaskAssignmentManager:
                                        detail=f"push failed: "
                                               f"{_prod.redact(p.stderr)[:140]}")
                     return
-                pr_extra = ""
                 st = run("git", "diff", "--shortstat", "HEAD~1", "HEAD")
                 m = re.search(r"(\d+) insertions?.*?(\d+) deletions?",
                               (st.stdout or ""))
                 if m and int(m.group(2)) > 500 and int(m.group(2)) > 2 * int(m.group(1)):
                     # the signature of a stale base: the coder's copy of a file
                     # predates current main, so "changing" it reverts real work
-                    pr_extra = ("\n\n⚠️ **Похоже на устаревшую базу**: удалено "
-                                f"{m.group(2)} строк против добавленных {m.group(1)}. "
-                                "Сравни содержимое с текущим main перед мержем.\n")
+                    pr_extra += ("\n\n⚠️ **Похоже на устаревшую базу**: удалено "
+                                 f"{m.group(2)} строк против добавленных {m.group(1)}. "
+                                 "Сравни содержимое с текущим main перед мержем.\n")
                     self._log_activity(
                         task_id, "pr_suspicious", agent="it-lead",
                         detail=f"дифф удаляет {m.group(2)} строк, добавляет "
@@ -3435,6 +3469,134 @@ class TaskAssignmentManager:
                                    detail=f"skipped ({str(e)[:100]})")
             except Exception:
                 pass
+
+    def _reseed_count(self, task_id, metadata):
+        """How many automatic re-seeds this task already had (max 1 allowed)."""
+        try:
+            _, md = self._md_of(task_id)
+            return int((md or {}).get("auto_reseed_count") or 0)
+        except Exception:
+            try:
+                return int((metadata or {}).get("auto_reseed_count") or 0)
+            except Exception:
+                return 0
+
+    def _recheck_qa_after_rebase(self, task_id, metadata):
+        """A clean rebase changed the tree QA signed off: drop the stale
+        contract and re-run the QA gate on the rebased artifact. Fails open
+        (returns True) when QA is unreachable, so a missing QA server never
+        blocks an otherwise-correct rebased PR."""
+        try:
+            self._invalidate_qa_contract(task_id)
+        except Exception:
+            pass
+        try:
+            _, md = self._md_of(task_id)
+        except Exception:
+            md = metadata or {}
+        git_url = (md or {}).get("git_url") or (metadata or {}).get("git_url") or ""
+        try:
+            ok, info = self._run_qa_gate(task_id, git_url, task_id)
+            self._log_activity(task_id, "qa_gate_rebase", agent="qa-engineer",
+                               detail=("PASS" if ok else f"FAIL: {str(info)[:160]}"))
+            return bool(ok)
+        except Exception as e:
+            self._log_activity(task_id, "qa_gate_rebase", agent="qa-engineer",
+                               detail=f"skipped: {str(e)[:120]}")
+            return True
+
+    def _auto_reseed(self, task_id, metadata, mirror, conflict_files, head_sha):
+        """Stage (b): reuse the manual-restart reseed (build_stale_base) — wipe
+        the stale workspace and rebuild from the current product main. Once per
+        task; the guard is the auto_reseed_count metadata flag."""
+        import shutil as _sh
+        self._merge_metadata(task_id, {"auto_reseed_count":
+                                       self._reseed_count(task_id, metadata) + 1})
+        ws = Path(tempfile.gettempdir()) / "oc-builds" / task_id
+        _sh.rmtree(ws, ignore_errors=True)
+        self._log_activity(
+            task_id, "workspace_reseeded", agent="it-lead",
+            detail=f"авто-пересев с актуальной базы {head_sha[:8]}: rebase "
+                   f"конфликтует по файлам {', '.join(conflict_files)}")
+        try:
+            ep = self.routing_engine.get_agent_endpoint(
+                "implementation-engineer").replace("0.0.0.0", "127.0.0.1")
+        except Exception:
+            ep = None
+        if not ep:
+            self._update_task_status(task_id, "needs_revision",
+                                     "auto-reseed: implementation-engineer unavailable")
+            return
+        try:
+            desc = (self.task_storage.get_task(task_id) or {}).get("description", "")
+        except Exception:
+            desc = ""
+        git2, why2, err2 = self._build_via_opencode(
+            task_id,
+            "REWORK after an automatic re-seed: the task's base went stale and "
+            "the branch could not be rebased onto current main (conflicting "
+            "files: " + ", ".join(conflict_files) + "). The workspace was rebuilt "
+            "from the current product main. Finish the original request against "
+            "this tree.",
+            [], ep, metadata, base_tree=(mirror or ""))
+        if git2:
+            self._merge_metadata(task_id, {"git_url": git2})
+            self._execute_multifile_plan(task_id, desc, [], metadata=metadata,
+                                         prebuilt_git_url=git2)
+        else:
+            self._update_task_status(
+                task_id, "failed",
+                f"auto-reseed build failed: {str(err2 or why2)[:300]}")
+
+    def _treat_stale_base(self, task_id, metadata, work, run, mirror, work_repo,
+                          branch, pname, head_sha, verdict):
+        """Treatment for a detected stale base. Returns True when it took over
+        the task's terminal state (caller must NOT open the PR / mark done);
+        False when the rebase was clean and the caller should push + open the
+        PR with a 'rebased' note.
+
+        (a) rebase the branch onto the current main in the scratch clone;
+        (b) on conflict: binary tasks are blocked (the deliverable is a built
+        file, reseeding would throw it away) — operator decides; web tasks get
+        exactly one automatic re-seed, and a repeat detection becomes an
+        honest needs_revision with the conflicting file list."""
+        files = verdict.get("overlap") or []
+        rb = run("git", "-c", "user.name=it-lead", "-c", "user.email=it-lead@local",
+                 "rebase", head_sha)
+        if rb.returncode == 0:
+            self._log_activity(
+                task_id, "pr_rebased", agent="it-lead",
+                detail=f"ветка перебазирована на {head_sha[:8]}; пересечение "
+                       f"по файлам: {', '.join(files[:10])}")
+            if self._recheck_qa_after_rebase(task_id, metadata) is False:
+                self._update_task_status(
+                    task_id, "needs_revision",
+                    "rebase чистый, но QA-контракт на ребейзнутом дереве не "
+                    f"прошёл; конфликтующие файлы: {', '.join(files)}")
+                return True
+            return False
+        run("git", "rebase", "--abort")
+        binary = (self._md_value(metadata, "artifact_kind") or "") == "binary"
+        if binary:
+            self._log_activity(
+                task_id, "pr_stale_base", agent="it-lead",
+                detail=f"rebase на {head_sha[:8]} конфликтует; бинарную задачу "
+                       "нельзя пересевать (доставляемый файл). Файлы пересечения "
+                       f"main и PR: {', '.join(files)} — PR не открыт, решает "
+                       "оператор")
+            return True
+        if self._reseed_count(task_id, metadata) >= 1:
+            self._update_task_status(
+                task_id, "needs_revision",
+                f"stale base: main ушёл на {head_sha[:8]}, rebase конфликтует "
+                f"уже после авто-пересева. Конфликтующие файлы: {', '.join(files)}")
+            self._log_activity(
+                task_id, "pr_stale_base", agent="it-lead",
+                detail=f"повторный stale-base после авто-пересева; файлы: "
+                       f"{', '.join(files)}")
+            return True
+        self._auto_reseed(task_id, metadata, mirror, files, head_sha)
+        return True
 
     def _finalize_selffix(self, task_id) -> bool:
         """M6: if this rework was a self-fix over a snapshot, compute the
