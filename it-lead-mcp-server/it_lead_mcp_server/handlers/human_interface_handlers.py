@@ -108,6 +108,7 @@ class HumanInterfaceHandlers:
             {
                 "name": "get_pending_clarifications",
                 "description": "List unanswered clarification questions across tasks "
+                               "plus recent notify_done pages (published artifacts) "
                                "(for the requestor's notification bell).",
                 "inputSchema": {"type": "object", "properties": {}}
             },
@@ -766,13 +767,16 @@ class HumanInterfaceHandlers:
         return {"success": True, "answered": updated, "still_pending": pending}
 
     def _get_pending_clarifications(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
-        """Flatten pending questions across tasks for the UI bell."""
+        """Flatten pending questions across tasks for the UI bell, plus the
+        notify_done pages (metadata.notifications): human-readable 'done'
+        notifications with an absolute artifact link, no answer required."""
         out = []
         try:
             cursor = self.task_storage.connection.cursor()
             cursor.execute(
                 "SELECT task_id, title, metadata::jsonb FROM task_registry "
                 "WHERE metadata::jsonb->'clarifications' IS NOT NULL "
+                "OR metadata::jsonb->'notifications' IS NOT NULL "
                 "ORDER BY updated_at DESC LIMIT 200")
             rows = cursor.fetchall()
             # commit: release the transaction lock - an idle-in-transaction
@@ -780,7 +784,10 @@ class HumanInterfaceHandlers:
             self.task_storage.connection.commit()
             cursor.close()
         except Exception as e:
-            return {"success": False, "error": str(e), "clarifications": []}
+            return {"success": False, "error": str(e), "clarifications": [],
+                    "notifications": []}
+        notes = []
+        cutoff = time.time() - 7 * 24 * 3600  # bell shows recent pages, not history
         for tid, title, md in rows:
             if isinstance(md, str):
                 try:
@@ -795,7 +802,19 @@ class HumanInterfaceHandlers:
                                 "asked_by": c.get("asked_by"),
                                 "image": c.get("image") or "",
                                 "asked_at": c.get("asked_at")})
-        return {"success": True, "clarifications": out}
+            for n in (md or {}).get("notifications") or []:
+                if not isinstance(n, dict) or n.get("type") != "notify_done":
+                    continue
+                if (n.get("created_at") or 0) < cutoff:
+                    continue
+                notes.append({"task_id": tid, "title": title,
+                              "id": n.get("id"), "type": n.get("type"),
+                              "text": n.get("text"), "url": n.get("url"),
+                              "filename": n.get("filename"),
+                              "size": n.get("size"),
+                              "created_at": n.get("created_at")})
+        notes.sort(key=lambda n: n.get("created_at") or 0, reverse=True)
+        return {"success": True, "clarifications": out, "notifications": notes[:20]}
 
     def _get_pipeline_alerts(self) -> Dict[str, Any]:
         """Recent incident events from task activity logs (48h window)."""

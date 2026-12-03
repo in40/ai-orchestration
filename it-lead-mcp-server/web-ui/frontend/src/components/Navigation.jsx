@@ -1,11 +1,11 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   AppBar, Toolbar, Typography, Button, Box, Container,
-  IconButton, Badge, Menu, MenuItem,
+  IconButton, Badge, Menu, MenuItem, Link as MuiLink, Tooltip,
   Dialog, DialogTitle, DialogContent, DialogActions, TextField,
   Checkbox, FormControlLabel, Chip, FormControl, InputLabel, Select
 } from '@mui/material';
-import { NotificationsNone as BellIcon } from '@mui/icons-material';
+import { NotificationsNone as BellIcon, ContentCopy as CopyIcon } from '@mui/icons-material';
 import { Link, useLocation } from 'react-router-dom';
 import axios from 'axios';
 
@@ -13,6 +13,7 @@ import axios from 'axios';
 // planner/QA lack critical details; pending questions come from IT Lead.
 const ClarificationBell = () => {
   const [items, setItems] = useState([]);
+  const [notes, setNotes] = useState([]); // notify_done pages (artifact ready)
   const [digest, setDigest] = useState(null);
   const [proposals, setProposals] = useState([]);
   const [selffix, setSelffix] = useState([]);
@@ -32,6 +33,7 @@ const ClarificationBell = () => {
   const [flags, setFlags] = useState({});
   const [busy, setBusy] = useState(false);
   const seenIds = useRef(new Set());
+  const seenNotes = useRef(null);
   const primed = useRef(false);
 
   // short two-tone chirp via WebAudio (no audio assets needed)
@@ -63,6 +65,7 @@ const ClarificationBell = () => {
     try {
       const r = await axios.get('/api/clarifications/pending');
       setItems(r.data.clarifications || []);
+      setNotes(r.data.notifications || []);
     } catch (e) { /* backend hiccup: keep the last snapshot */ }
     try {
       const d = await axios.get('/api/retro/latest');
@@ -95,6 +98,25 @@ const ClarificationBell = () => {
     if (!primed.current) { primed.current = true; return; } // skip load-time backlog
     if (fresh.length && document.hidden) { beep(); systemNotify(fresh); }
   }, [items]);
+
+  // notify_done pages (e.g. «APK готов»): beep once per new page, no answer
+  // required - the system notification opens the absolute artifact link
+  useEffect(() => {
+    const keys = notes.map(n => n.id).sort().join(',');
+    if (seenNotes.current === null) { seenNotes.current = keys; return; } // backlog on load
+    if (keys !== seenNotes.current) {
+      seenNotes.current = keys;
+      if (document.hidden && notes.length) {
+        beep();
+        if ('Notification' in window && Notification.permission === 'granted') {
+          const n = new Notification('Пайплайн: артефакт готов', {
+            body: notes.map(x => x.text).join('\n').slice(0, 300),
+            tag: 'artifact-done' });
+          n.onclick = () => { window.focus(); window.location.href = notes[0]?.url || '/tasks'; n.close(); };
+        }
+      }
+    }
+  }, [notes]);
 
   // nightly retro digest: notify once per new report
   useEffect(() => {
@@ -239,11 +261,26 @@ const ClarificationBell = () => {
     setBusy(false);
   };
 
+  // clipboard with fallback: the UI is served over plain http on the LAN,
+  // where navigator.clipboard is unavailable (non-secure context)
+  const copyNoteUrl = (url) => {
+    if (!url) return;
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        navigator.clipboard.writeText(url); return;
+      }
+      const ta = document.createElement('textarea');
+      ta.value = url; ta.style.position = 'fixed'; ta.style.opacity = '0';
+      document.body.appendChild(ta); ta.select(); document.execCommand('copy');
+      document.body.removeChild(ta);
+    } catch (e) { /* clipboard unavailable */ }
+  };
+
   return (
     <>
       <IconButton color="inherit" aria-label="clarification requests"
         onClick={(e) => { setAnchor(e.currentTarget); refresh(); }}>
-        <Badge badgeContent={items.length + proposals.length + selffix.length} color="error">
+        <Badge badgeContent={items.length + notes.length + proposals.length + selffix.length} color="error">
           <BellIcon />
         </Badge>
       </IconButton>
@@ -287,7 +324,34 @@ const ClarificationBell = () => {
             ))}
           </Box>
         )}
-        {groups.length === 0 && proposals.length === 0 && selffix.length === 0 &&
+        {notes.length > 0 && (
+          <Box sx={{ px: 2, py: 1, borderBottom: '1px solid', borderColor: 'divider' }}>
+            <Typography variant="subtitle2" color="success.main">
+              ✅ Готово: {notes.length}
+            </Typography>
+            {notes.slice(0, 6).map(n => (
+              <Box key={n.id} sx={{ display: 'flex', alignItems: 'flex-start', gap: 0.5, mb: 0.5 }}>
+                <Box sx={{ minWidth: 0 }}>
+                  <Typography variant="body2" sx={{ whiteSpace: 'normal' }}>
+                    <MuiLink href={n.url} underline="hover" target="_blank" rel="noopener"
+                             sx={{ wordBreak: 'break-all' }}>{n.text}</MuiLink>
+                  </Typography>
+                  <Typography variant="caption" sx={{ display: 'block', fontFamily: 'monospace',
+                                                       color: 'text.secondary' }}>
+                    {n.task_id}
+                  </Typography>
+                </Box>
+                <Tooltip title="Скопировать ссылку">
+                  <IconButton size="small" aria-label="Скопировать ссылку"
+                              onClick={() => copyNoteUrl(n.url)} sx={{ flex: 'none' }}>
+                    <CopyIcon fontSize="small" />
+                  </IconButton>
+                </Tooltip>
+              </Box>
+            ))}
+          </Box>
+        )}
+        {groups.length === 0 && notes.length === 0 && proposals.length === 0 && selffix.length === 0 &&
           <MenuItem disabled>Нет активных вопросов</MenuItem>}
         <MenuItem onClick={() => { setAnchor(null); setFixDialog(true); }}
           sx={{ color: 'primary.main', fontSize: 13 }}>
