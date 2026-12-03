@@ -292,6 +292,50 @@ class HumanInterfaceHandlers:
                                 "properties": {"id": {"type": "integer"},
                                                "reason": {"type": "string"}},
                                 "required": ["id"]}
+            },
+            {
+                "name": "adopt_existing_deployments",
+                "description": "Backfill the product runtime registry: bind live "
+                               "deploy-task-* containers to their product "
+                               "(products.deploy_container/deploy_port/deploy_url). "
+                               "Idempotent; no-op when every product is already bound.",
+                "inputSchema": {"type": "object", "properties": {}}
+            },
+            {
+                "name": "list_product_runtimes",
+                "description": "Per product: name, runtime status "
+                               "(running/exited/none), stable URL, port and the "
+                               "last deploying task (id + title). For the "
+                               "Deployments tab «Продукты» section.",
+                "inputSchema": {"type": "object", "properties": {}}
+            },
+            {
+                "name": "get_product_runtime",
+                "description": "Runtime of one product: "
+                               "{container, status, url, port}.",
+                "inputSchema": {"type": "object",
+                                "properties": {"id": {"type": "integer"}},
+                                "required": ["id"]}
+            },
+            {
+                "name": "control_product_runtime",
+                "description": "docker start/stop/restart of the product's own "
+                               "container. Errors come back as plain text.",
+                "inputSchema": {"type": "object",
+                                "properties": {"id": {"type": "integer"},
+                                               "action": {"type": "string",
+                                                          "enum": ["start", "stop",
+                                                                   "restart"]}},
+                                "required": ["id", "action"]}
+            },
+            {
+                "name": "get_task_titles",
+                "description": "{task_id: title} from task_registry for the "
+                               "given task ids (Deployments tab tooltips).",
+                "inputSchema": {"type": "object",
+                                "properties": {"task_ids": {"type": "array",
+                                                            "items": {"type": "string"}}},
+                                "required": ["task_ids"]}
             }
         ]
 
@@ -414,6 +458,44 @@ class HumanInterfaceHandlers:
             return products.rollback_upstream(
                 self.task_storage.connection, int(arguments.get("id", 0)),
                 arguments.get("tag", ""))
+        elif tool_name == "adopt_existing_deployments":
+            from ..utils import product_deploy
+            try:
+                adopted = product_deploy.adopt_existing_deployments(
+                    self.task_storage.connection)
+                return {"success": True, "adopted": adopted}
+            except Exception as e:
+                return {"success": False, "error": str(e)[:300]}
+        elif tool_name == "list_product_runtimes":
+            from ..utils import product_deploy
+            try:
+                return {"success": True, "runtimes":
+                        product_deploy.list_product_runtimes(
+                            self.task_storage.connection)}
+            except Exception as e:
+                return {"success": False, "error": str(e)[:300],
+                        "runtimes": []}
+        elif tool_name == "get_product_runtime":
+            from ..utils import product_deploy
+            try:
+                return product_deploy.get_product_runtime(
+                    self.task_storage.connection, int(arguments.get("id", 0)))
+            except Exception as e:
+                return {"container": None, "status": "none", "url": None,
+                        "port": None, "error": str(e)[:300]}
+        elif tool_name == "control_product_runtime":
+            from ..utils import product_deploy
+            try:
+                return product_deploy.control_product_runtime(
+                    self.task_storage.connection, int(arguments.get("id", 0)),
+                    arguments.get("action", ""))
+            except Exception as e:
+                return {"success": False, "error": str(e)[:300]}
+        elif tool_name == "get_task_titles":
+            from ..utils import product_deploy
+            return {"titles": product_deploy.task_titles(
+                self.task_storage.connection,
+                arguments.get("task_ids") or [])}
         elif tool_name == "request_self_fix":
             from ..utils import self_fix
             return self_fix.file_self_fix(

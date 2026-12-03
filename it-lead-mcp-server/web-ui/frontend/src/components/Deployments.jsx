@@ -21,7 +21,16 @@ import {
   Select,
   MenuItem,
   Grid,
-  Link
+  Link,
+  Tooltip,
+  Dialog,
+  DialogTitle,
+  DialogContent,
+  DialogContentText,
+  DialogActions,
+  List,
+  ListItem,
+  ListItemText
 } from '@mui/material';
 import {
   Launch as LaunchIcon,
@@ -33,18 +42,45 @@ import {
   PlayArrow as PlayIcon,
   Stop as StopIcon,
   Delete as DeleteIcon,
-  Science as TestIcon
+  Science as TestIcon,
+  RestartAlt as RestartIcon,
+  Inventory as ProductIcon
 } from '@mui/icons-material';
 import axios from 'axios';
 import DeploymentTester from './DeploymentTester';
+import TaskDetails from './TaskDetails';
 import PageHeader from './PageHeader';
+
+/** task_id cell: clickable (opens the task card) + tooltip with the task
+ *  title, so an operator sees what every container is for. */
+const TaskIdCell = ({ taskId, title, onOpen }) => {
+  if (!taskId) return <Typography variant="body2" color="text.secondary">—</Typography>;
+  return (
+    <Tooltip title={title || 'задача не найдена в реестре'}>
+      <Link
+        component="button"
+        variant="body2"
+        underline="hover"
+        sx={{ fontFamily: 'monospace' }}
+        onClick={() => onOpen(taskId)}
+      >
+        {taskId}
+      </Link>
+    </Tooltip>
+  );
+};
 
 const Deployments = () => {
   const [deployments, setDeployments] = useState([]);
+  const [products, setProducts] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [statusFilter, setStatusFilter] = useState('all');
   const [testerFor, setTesterFor] = useState(null);
+  const [detailsTaskId, setDetailsTaskId] = useState(null);
+  const [stopAllOpen, setStopAllOpen] = useState(false);
+  const [stopAllBusy, setStopAllBusy] = useState(false);
+  const [productBusy, setProductBusy] = useState(null);
 
   const fetchDeployments = async (filter = 'all') => {
     try {
@@ -61,13 +97,105 @@ const Deployments = () => {
     }
   };
 
+  const fetchProducts = async () => {
+    try {
+      const response = await axios.get('/api/products/runtimes');
+      setProducts(response.data?.runtimes || []);
+    } catch (err) {
+      // section is additive: task deploys still render without it
+      console.error('Error loading product runtimes:', err);
+      setProducts([]);
+    }
+  };
+
+  const refreshAll = () => {
+    fetchDeployments(statusFilter);
+    fetchProducts();
+  };
+
   useEffect(() => {
     fetchDeployments(statusFilter);
   }, [statusFilter]);
 
+  useEffect(() => {
+    fetchProducts();
+  }, []);
+
   const handleRefresh = () => {
-    fetchDeployments(statusFilter);
+    refreshAll();
   };
+
+  // ------------------------------------------------ product runtime controls
+
+  const handleProductAction = async (product, action) => {
+    if (action === 'stop' &&
+        !window.confirm(`Остановить продукт «${product.name}» (контейнер ${product.container})? Это продакшн: URL перестанет отвечать.`)) {
+      return;
+    }
+    setProductBusy(product.product_id);
+    try {
+      await axios.post(`/api/products/${product.product_id}/runtime/${action}`);
+      fetchProducts();
+    } catch (err) {
+      console.error(`Error ${action}ning product:`, err);
+      alert(`Не удалось ${action === 'stop' ? 'остановить' : action === 'start' ? 'запустить' : 'перезапустить'} продукт: ${err.response?.data?.detail || 'Unknown error'}`);
+    } finally {
+      setProductBusy(null);
+    }
+  };
+
+  const productStatusMeta = (status) => {
+    switch (status) {
+      case 'running':
+        return { label: 'running', color: 'success' };
+      case 'exited':
+        return { label: 'exited', color: 'error' };
+      default:
+        return { label: 'не деплоился', color: 'default' };
+    }
+  };
+
+  // ------------------------------------- stop-all-except-products (task rows)
+
+  // containers owned by products: never touched by "stop all"
+  const productContainers = new Set(
+    products.map((p) => p.container).filter(Boolean)
+  );
+
+  const isTestDeploy = (d) => {
+    const name = (d.container_id || `deploy-${d.task_id || ''}`).toLowerCase();
+    return name.startsWith('deploy-test-') || String(d.task_id || '').startsWith('test-');
+  };
+
+  const stopAllCandidates = deployments.filter((d) => {
+    if (d.status !== 'running' || !d.task_id) return false;
+    if (isTestDeploy(d)) return false;
+    const derived = `deploy-${String(d.task_id).toLowerCase()}`;
+    return !productContainers.has(d.container_id) &&
+           !productContainers.has(derived);
+  });
+
+  const handleStopAllExceptProducts = async () => {
+    setStopAllBusy(true);
+    let stopped = 0;
+    const failures = [];
+    for (const d of stopAllCandidates) {
+      try {
+        await axios.post(`/api/deployments/${d.task_id}/stop`);
+        stopped += 1;
+      } catch (err) {
+        failures.push(d.task_id);
+      }
+    }
+    setStopAllBusy(false);
+    setStopAllOpen(false);
+    refreshAll();
+    if (failures.length) {
+      alert(`Остановлено ${stopped}, не удалось: ${failures.join(', ')}`);
+    }
+  };
+
+  // ------------------------------------------------- existing task controls
 
   const handleStartDeployment = async (taskId) => {
     try {
@@ -176,6 +304,125 @@ const Deployments = () => {
         </Alert>
       )}
 
+      {/* ==================== Products: stable, operator-safe ==================== */}
+      <Typography variant="h6" gutterBottom sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+        <ProductIcon /> Продукты
+      </Typography>
+      {products.length === 0 ? (
+        <Alert severity="info" sx={{ mb: 3 }}>
+          Продуктов с задеплоенным контейнером пока нет.
+        </Alert>
+      ) : (
+        <TableContainer component={Paper} sx={{ mb: 4 }}>
+          <Table>
+            <TableHead>
+              <TableRow>
+                <TableCell>Продукт</TableCell>
+                <TableCell>Статус</TableCell>
+                <TableCell>Стабильный URL</TableCell>
+                <TableCell>Контейнер</TableCell>
+                <TableCell>Порт</TableCell>
+                <TableCell>Последняя задача</TableCell>
+                <TableCell>Управление</TableCell>
+              </TableRow>
+            </TableHead>
+            <TableBody>
+              {products.map((p) => {
+                const meta = productStatusMeta(p.status);
+                const busy = productBusy === p.product_id;
+                return (
+                  <TableRow key={p.product_id} hover>
+                    <TableCell>
+                      <Typography variant="body2" fontWeight={600}>{p.name}</Typography>
+                    </TableCell>
+                    <TableCell>
+                      <Chip
+                        icon={p.status === 'running' ? <CheckCircleIcon /> : <ErrorIcon />}
+                        label={meta.label}
+                        color={meta.color}
+                        size="small"
+                      />
+                    </TableCell>
+                    <TableCell>
+                      {p.url ? (
+                        <Link href={p.url} target="_blank" rel="noopener noreferrer"
+                          sx={{ fontSize: '0.875rem' }}>
+                          {p.url}
+                        </Link>
+                      ) : (
+                        <Typography variant="body2" color="text.secondary">N/A</Typography>
+                      )}
+                    </TableCell>
+                    <TableCell>
+                      <Typography variant="body2" color="text.secondary"
+                        sx={{ fontFamily: 'monospace' }}>
+                        {p.container || '—'}
+                      </Typography>
+                    </TableCell>
+                    <TableCell>{p.port || '—'}</TableCell>
+                    <TableCell>
+                      <TaskIdCell taskId={p.task_id} title={p.title}
+                        onOpen={setDetailsTaskId} />
+                    </TableCell>
+                    <TableCell>
+                      <Box sx={{ display: 'flex', gap: 0.5 }}>
+                        <IconButton
+                          size="small"
+                          color="success"
+                          disabled={busy || p.status === 'running' || !p.container}
+                          onClick={() => handleProductAction(p, 'start')}
+                          title="Запустить продукт"
+                        >
+                          <PlayIcon />
+                        </IconButton>
+                        <IconButton
+                          size="small"
+                          color="warning"
+                          disabled={busy || p.status !== 'running'}
+                          onClick={() => handleProductAction(p, 'stop')}
+                          title="Остановить продукт"
+                        >
+                          <StopIcon />
+                        </IconButton>
+                        <IconButton
+                          size="small"
+                          color="primary"
+                          disabled={busy || p.status !== 'running'}
+                          onClick={() => handleProductAction(p, 'restart')}
+                          title="Перезапустить продукт"
+                        >
+                          <RestartIcon />
+                        </IconButton>
+                      </Box>
+                    </TableCell>
+                  </TableRow>
+                );
+              })}
+            </TableBody>
+          </Table>
+        </TableContainer>
+      )}
+
+      {/* ==================== Task deploys (previous table) ==================== */}
+      <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', mb: 2 }}>
+        <Typography variant="h6">Задачные деплои</Typography>
+        <Tooltip title={stopAllCandidates.length
+          ? 'Остановить запущенные контейнеры задач, кроме продуктовых (test-* не трогает)'
+          : 'Нечего останавливать'}>
+          <span>
+            <Button
+              variant="outlined"
+              color="error"
+              startIcon={<StopIcon />}
+              disabled={stopAllCandidates.length === 0}
+              onClick={() => setStopAllOpen(true)}
+            >
+              Остановить всё, кроме продуктов
+            </Button>
+          </span>
+        </Tooltip>
+      </Box>
+
       {/* Summary Cards */}
       <Grid container spacing={2} mb={3}>
         <Grid item xs={12} sm={4}>
@@ -249,9 +496,8 @@ const Deployments = () => {
               {deployments.map((deployment, index) => (
                 <TableRow key={deployment.task_id || index} hover>
                   <TableCell>
-                    <Typography variant="body2" fontFamily="monospace">
-                      {deployment.task_id}
-                    </Typography>
+                    <TaskIdCell taskId={deployment.task_id}
+                      title={deployment.title} onOpen={setDetailsTaskId} />
                   </TableCell>
                   <TableCell>
                     <Chip
@@ -348,7 +594,43 @@ const Deployments = () => {
         </TableContainer>
       )}
 
+      {/* Stop-all-except-products confirmation: the operator sees exactly
+          which task containers will be stopped before anything happens. */}
+      <Dialog open={stopAllOpen} onClose={() => setStopAllOpen(false)} maxWidth="sm" fullWidth>
+        <DialogTitle>Остановить всё, кроме продуктов?</DialogTitle>
+        <DialogContent dividers>
+          <DialogContentText sx={{ mb: 1 }}>
+            Будут остановлены {stopAllCandidates.length} контейнеров задач
+            (продуктовые и test-* не пострадают):
+          </DialogContentText>
+          <List dense sx={{ maxHeight: 260, overflow: 'auto' }}>
+            {stopAllCandidates.map((d) => (
+              <ListItem key={d.task_id} disableGutters>
+                <ListItemText
+                  primary={d.task_id}
+                  secondary={d.title || undefined}
+                  primaryTypographyProps={{ fontFamily: 'monospace', fontSize: 13 }}
+                />
+              </ListItem>
+            ))}
+          </List>
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setStopAllOpen(false)} disabled={stopAllBusy}>Отмена</Button>
+          <Button
+            color="error"
+            variant="contained"
+            onClick={handleStopAllExceptProducts}
+            disabled={stopAllBusy}
+            startIcon={stopAllBusy ? <CircularProgress size={16} color="inherit" /> : <StopIcon />}
+          >
+            {stopAllBusy ? 'Останавливаю…' : `Остановить (${stopAllCandidates.length})`}
+          </Button>
+        </DialogActions>
+      </Dialog>
+
       <DeploymentTester open={!!testerFor} onClose={() => setTesterFor(null)} deployment={testerFor} />
+      <TaskDetails taskId={detailsTaskId} onClose={() => setDetailsTaskId(null)} />
     </>
   );
 };

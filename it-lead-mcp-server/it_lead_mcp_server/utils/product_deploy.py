@@ -248,6 +248,7 @@ def ensure_schema(conn):
     cur.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS deploy_port integer")
     cur.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS deploy_task_id text")
     cur.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS deploy_alias text")
+    cur.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS deploy_url text")
     conn.commit()
     cur.close()
 
@@ -284,3 +285,221 @@ def remember_deployment(conn, product_id, container_name, host_port, task_id, al
         cur.close()
     except Exception:
         pass
+
+
+# --- product runtime registry --------------------------------------------------
+# The Deployments tab must show, per product, which container serves it, whether
+# it runs, and its stable URL - so an operator never mistakes a product's
+# container for "unneeded" task debris and stops production (flux2-image-studio
+# live case). PR #31 only wrote these columns during a deploy run, so products
+# deployed before it had nothing: adopt_existing_deployments() backfills the
+# registry from the live docker state. Docker CLI + env only - no secrets,
+# no hardcoded paths.
+
+RUNTIME_ACTIONS = ("start", "stop", "restart")
+
+
+def _docker(args, timeout=30):
+    """docker CLI call: stdout on success, None on any failure (no daemon,
+    no binary, bad container...)."""
+    try:
+        r = subprocess.run(["docker", *args], capture_output=True,
+                           text=True, timeout=timeout)
+    except Exception:
+        return None
+    if getattr(r, "returncode", 1) != 0:
+        return None
+    return getattr(r, "stdout", "") or ""
+
+
+def container_state(container):
+    """docker State.Status ('running'/'exited'/...), '' when unknown/gone."""
+    return (_docker(["inspect", "-f", "{{.State.Status}}", str(container)])
+            or "").strip().lower()
+
+
+def container_host_port(container):
+    """First published host port from HostConfig.PortBindings, None if none."""
+    out = (_docker(["inspect", "-f",
+                    "{{range $p, $b := .HostConfig.PortBindings}}"
+                    "{{if $b}}{{(index $b 0).HostPort}}{{break}}{{end}}{{end}}",
+                    str(container)]) or "").strip()
+    return int(out) if out.isdigit() else None
+
+
+def list_deploy_containers():
+    """Every deploy-task-* container (running or not):
+    [{container, task_id, state}]. [] when docker is unavailable."""
+    out = _docker(["ps", "-a", "--filter", "name=deploy-task-",
+                   "--format", "{{.Names}}\t{{.State}}"])
+    rows = []
+    for line in (out or "").splitlines():
+        name, _, state = line.partition("\t")
+        name = name.strip()
+        if not name.startswith("deploy-task-"):
+            continue
+        rows.append({"container": name,
+                     "task_id": name[len("deploy-"):],
+                     "state": (state or "").strip().lower()})
+    return rows
+
+
+def task_titles(conn, task_ids):
+    """{task_id: title} from task_registry - for the clickable-task_id tooltip
+    on the Deployments tab. {} on any DB problem (the tab still renders)."""
+    ids = [str(t) for t in (task_ids or []) if t]
+    if not ids:
+        return {}
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT task_id, title FROM task_registry "
+                    "WHERE task_id = ANY(%s)", (ids,))
+        rows = cur.fetchall()
+        conn.commit()
+        cur.close()
+    except Exception:
+        return {}
+    return {r[0]: (r[1] or "") for r in rows}
+
+
+def adopt_existing_deployments(conn):
+    """Backfill the runtime registry from live docker state.
+
+    For every container named deploy-task-<id>: find the task in task_registry,
+    take its product_id, and - when that product has no runtime recorded yet -
+    store container/port/URL on the products row (port from
+    HostConfig.PortBindings; URL = product_deploy.apply_alias when a port
+    exists). Products that already have a runtime are never overwritten, so
+    the scan is a no-op once every product is bound (docker is not even
+    called then). Idempotent; [] when docker/DB are unavailable.
+    Returns [{product_id, container, port, url}]."""
+    adopted = []
+    try:
+        ensure_schema(conn)
+        cur = conn.cursor()
+        cur.execute("SELECT id, name, deploy_container FROM products ORDER BY id")
+        products = cur.fetchall()
+        conn.commit()
+    except Exception:
+        return adopted
+    if not any(not p[2] for p in products):
+        cur.close()
+        return adopted  # every product already bound: skip docker entirely
+    try:
+        containers = list_deploy_containers()
+    except Exception:
+        containers = []
+    by_task = {}
+    for c in containers:
+        by_task.setdefault(c["task_id"], c)  # first wins per task
+    pid_by_task = {}
+    if by_task:
+        try:
+            cur.execute("SELECT task_id, metadata->>'product_id' FROM task_registry "
+                        "WHERE task_id = ANY(%s)", (list(by_task.keys()),))
+            for tid, pidv in cur.fetchall():
+                try:
+                    pid_by_task[tid] = int(pidv)
+                except (TypeError, ValueError):
+                    pass
+            conn.commit()
+        except Exception:
+            pass
+    for pid, name, current in products:
+        if current:
+            continue
+        match = next((c for tid, c in by_task.items()
+                      if pid_by_task.get(tid) == pid), None)
+        if not match:
+            continue
+        port = container_host_port(match["container"])
+        url = apply_alias(name, match["task_id"], port) if port else None
+        alias = alias_for(name) if url else ""
+        try:
+            cur.execute(
+                "UPDATE products SET deploy_container=%s, deploy_port=%s, "
+                "deploy_url=%s, deploy_task_id=%s, deploy_alias=%s WHERE id=%s",
+                (match["container"], port, url, match["task_id"], alias, pid))
+            conn.commit()
+        except Exception:
+            continue
+        adopted.append({"product_id": pid, "container": match["container"],
+                        "port": port, "url": url})
+    cur.close()
+    return adopted
+
+
+def get_product_runtime(conn, product_id):
+    """{container, status (running/exited/none), url, port} of one product."""
+    ensure_schema(conn)
+    cur = conn.cursor()
+    cur.execute("SELECT deploy_container, deploy_port, deploy_url FROM products "
+                "WHERE id=%s", (int(product_id),))
+    row = cur.fetchone()
+    conn.commit()
+    cur.close()
+    if not row or not row[0]:
+        return {"container": None, "status": "none", "url": None, "port": None}
+    container, port, url = row[0], row[1], row[2]
+    state = container_state(container)
+    status = "running" if state == "running" else ("exited" if state else "none")
+    return {"container": container, "status": status,
+            "url": url, "port": int(port) if port else None}
+
+
+def control_product_runtime(conn, product_id, action):
+    """docker start/stop/restart of the product's own container. Any failure
+    comes back as {"success": False, "error": <plain text>} - never a traceback."""
+    action = str(action or "").strip().lower()
+    if action not in RUNTIME_ACTIONS:
+        return {"success": False,
+                "error": f"неизвестное действие '{action}': "
+                         f"допустимы start, stop, restart"}
+    rt = get_product_runtime(conn, product_id)
+    container = rt.get("container")
+    if not container:
+        return {"success": False,
+                "error": "у продукта ещё нет задеплоенного контейнера"}
+    try:
+        r = subprocess.run(["docker", action, str(container)],
+                           capture_output=True, text=True, timeout=90)
+    except subprocess.TimeoutExpired:
+        return {"success": False,
+                "error": f"docker {action} {container}: таймаут 90s"}
+    except Exception as e:
+        return {"success": False, "error": f"docker {action} {container}: {e}"}
+    if getattr(r, "returncode", 1) != 0:
+        err = ((getattr(r, "stderr", "") or "") or
+               (getattr(r, "stdout", "") or "")).strip()
+        return {"success": False,
+                "error": f"docker {action} {container}: "
+                         f"{err or f'код выхода {getattr(r, 'returncode', 1)}'}"}
+    rt = get_product_runtime(conn, product_id)
+    return {"success": True, "action": action, "container": container,
+            "status": rt.get("status"), "url": rt.get("url")}
+
+
+def list_product_runtimes(conn):
+    """Rows for the «Продукты» section: per product - name, runtime status,
+    stable URL, and the last task that deployed it (with its title)."""
+    ensure_schema(conn)
+    cur = conn.cursor()
+    cur.execute("SELECT id, name, deploy_container, deploy_port, deploy_url, "
+                "deploy_task_id FROM products ORDER BY id")
+    rows = cur.fetchall()
+    conn.commit()
+    cur.close()
+    titles = task_titles(conn, [r[5] for r in rows if r[5]])
+    out = []
+    for pid, name, container, port, url, task_id in rows:
+        state = container_state(container) if container else ""
+        status = ("running" if state == "running" else
+                  "exited" if state else "none")
+        out.append({"product_id": pid, "name": name,
+                    "container": container or None,
+                    "port": int(port) if port else None,
+                    "url": url or None,
+                    "status": status,
+                    "task_id": task_id or None,
+                    "title": titles.get(task_id, "") if task_id else ""})
+    return out

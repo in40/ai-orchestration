@@ -103,6 +103,20 @@ async def lifespan(app: FastAPI):
     global _planner
     # Planner is lazily initialized on first use
     logger.info("Dynamic Planning System initialized on first use")
+    # Product runtime registry backfill (Deployments tab): bind live
+    # deploy-task-* containers to their products so the operator sees them as
+    # products, not as stray task debris. Best-effort: IT Lead may still be
+    # booting; /api/deployments repeats the check before every listing.
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            await client.post(
+                f"http://{IT_LEAD_HOST}:{IT_LEAD_PORT}/mcp",
+                json={"jsonrpc": "2.0", "id": "adopt-startup",
+                      "method": "tools/call",
+                      "params": {"name": "adopt_existing_deployments",
+                                 "arguments": {}}})
+    except Exception as e:
+        logger.info(f"startup adopt_existing_deployments skipped: {e}")
     yield
     # Cleanup on shutdown
 
@@ -1123,6 +1137,53 @@ async def rollback_upstream(pid: int, body: dict = None):
     return await _it_lead_tool("rollback_upstream", {"id": pid, "tag": b.get("tag", "")})
 
 
+# --- product runtime registry (Deployments tab «Продукты» section) -----------
+
+async def _adopt_existing_deployments():
+    """Best-effort backfill: bind live deploy-task-* containers to products
+    that have no runtime recorded. Never fails the caller (docker/IT Lead may
+    be down; the tab still renders)."""
+    try:
+        return await _it_lead_tool("adopt_existing_deployments", {})
+    except Exception as e:
+        logger.info(f"adopt_existing_deployments skipped: {e}")
+        return {"success": False}
+
+
+@app.get("/api/products/runtimes")
+async def list_product_runtimes():
+    """Per product: name, status (running/exited/none), stable URL, port and
+    the last deploying task (id + title). Backfills the registry first."""
+    await _adopt_existing_deployments()
+    try:
+        return await _it_lead_tool("list_product_runtimes", {})
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.info(f"list_product_runtimes unavailable: {e}")
+        return {"success": False, "runtimes": []}
+
+
+@app.get("/api/products/{pid}/runtime")
+async def get_product_runtime(pid: int):
+    """{container, status (running/exited/none), url, port} of one product."""
+    return await _it_lead_tool("get_product_runtime", {"id": pid})
+
+
+@app.post("/api/products/{pid}/runtime/{action}")
+async def control_product_runtime(pid: int, action: str):
+    """docker start/stop/restart of the product's container (IT Lead side)."""
+    if action not in ("start", "stop", "restart"):
+        raise HTTPException(status_code=400,
+                            detail="действие должно быть start, stop или restart")
+    res = await _it_lead_tool("control_product_runtime",
+                              {"id": pid, "action": action})
+    if isinstance(res, dict) and res.get("success") is False:
+        raise HTTPException(status_code=502,
+                            detail=res.get("error") or "docker-команда не выполнена")
+    return res
+
+
 @app.get("/api/pipeline/alerts")
 async def get_pipeline_alerts():
     """Recent pipeline incidents: rework rejections, self-fix failures, timeouts."""
@@ -1409,13 +1470,29 @@ async def get_tasks():
 
 @app.get("/api/deployments")
 async def get_deployments(status_filter: str = "running"):
-    """Get list of deployed applications via IT Lead server (proxies to DevOps Engineer)"""
+    """Get list of deployed applications via IT Lead server (proxies to DevOps Engineer).
+
+    Readability rework: every row carries the task's title (tooltip next to the
+    clickable task_id), and the product runtime registry is backfilled first so
+    a product container is never mistaken for stray task debris."""
+    await _adopt_existing_deployments()
     deployments = await fetch_deployments_from_it_lead(status_filter=status_filter)
 
     # Return deployments list
     if not deployments:
         logger.info("No deployments retrieved, returning empty list")
         return []
+
+    # join title from task_registry (best-effort: no title -> the tab still works)
+    try:
+        ids = [d.get("task_id") for d in deployments if d.get("task_id")]
+        if ids:
+            res = await _it_lead_tool("get_task_titles", {"task_ids": ids})
+            titles = (res or {}).get("titles") or {}
+            for d in deployments:
+                d["title"] = titles.get(d.get("task_id"), "")
+    except Exception as e:
+        logger.info(f"deployment title join skipped: {e}")
 
     return deployments
 
