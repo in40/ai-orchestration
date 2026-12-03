@@ -1,9 +1,15 @@
 """Products: permanent homes for results the requestor chose to keep.
 
-A product has a bare mirror repo on the artifact host (.187, same ssh access
-as mcp-results) and, only after an explicit human action, a GitHub repo under
-github.com/in40. Nothing here is ever called from a task pipeline: publishing
-requires confirm='publish' (UI button / bell action by a human).
+GitHub is the source of truth: import_product creates/links a github repo
+(owner GITHUB_OWNER) and sets mirror_url = work_url = github_url = github.
+The bare repo on the artifact host (.187, same ssh access as mcp-results) is
+a BACKUP mirror: after import/publish/deploy the pipeline pushes github there
+(git push --mirror) and logs a mirror_synced event into the product activity.
+Without GITHUB_PAT a product may sit on .187 as primary, but explicitly:
+origin='ssh_fallback' + a warning, never silently.
+
+Nothing here is ever called from a task pipeline: publishing requires
+confirm='publish' (UI button / bell action by a human).
 
 Ported from the team's prototype (task-1795202524381) onto platform rails:
 postgres storage, mirrors on .187 via ssh, PAT from /root/qwen/base/.env.
@@ -74,6 +80,12 @@ def _sql(conn):
     # coder. work_url = where branches/PRs go (usually the GitHub repo we run
     # from); mirror_url stays as the legacy .187 copy.
     cur.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS work_url text")
+    # product activity log (jsonb events: mirror_synced, migrated_to_github, ...)
+    cur.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS activity jsonb "
+                "NOT NULL DEFAULT '[]'::jsonb")
+    # optional declared runtime-env var names (PRODUCT_<NAME>_ENV_* hint source)
+    cur.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS required_env "
+                "jsonb NOT NULL DEFAULT '[]'::jsonb")
     conn.commit()
     # product runtime registry (deploy_container/deploy_port/deploy_url/...):
     # guaranteed here too, not only during a deploy run - existing products get
@@ -130,21 +142,254 @@ def _mirror_has_commits(mirror_url):
     return r.returncode == 0 and bool(r.stdout.strip())
 
 
+def _backup_url(name):
+    """Backup .187 mirror url for a product; None when PROJECTS_SSH/DIR unset."""
+    if not SSH_TARGET or not PROJECTS_DIR:
+        return None
+    return f"ssh://{SSH_TARGET}{PROJECTS_DIR}/{name}.git"
+
+
+def _log_event(conn, product_id, event, detail=""):
+    """Append one event to the product's activity (jsonb array). Best-effort."""
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "UPDATE products SET activity = "
+            "COALESCE(activity,'[]'::jsonb) || jsonb_build_array(%s::jsonb) "
+            "WHERE id=%s",
+            (json.dumps({"ts": int(time.time()), "event": event,
+                         "detail": str(detail or "")[:300]}), int(product_id)))
+        conn.commit()
+        cur.close()
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------- consistency
+MIRROR_DIVERGES = ("product mirror расходится с github "
+                   "(риск stale-tree PR)")
+
+
+def consistency_warnings(mirror_url, work_url, github_url):
+    """Compare mirror_url/work_url/github_url: a mirror that is not the github
+    repo (while github is known) means the pipeline may seed stale trees."""
+    w = []
+    m = (mirror_url or "").strip()
+    wk = (work_url or "").strip()
+    g = (github_url or "").strip()
+    if m and g and m != g:
+        w.append(MIRROR_DIVERGES)
+    if wk and g and wk != g:
+        w.append("product work_url расходится с github (задачи могут сидеть "
+                 "на другом дереве)")
+    return w
+
+
+def check_consistency(conn, product_id):
+    _sql(conn)
+    cur = conn.cursor()
+    cur.execute("SELECT name, mirror_url, work_url, github_url FROM products "
+                "WHERE id=%s", (int(product_id),))
+    row = cur.fetchone()
+    conn.commit()
+    cur.close()
+    if not row:
+        return {"success": False, "error": f"product {product_id} not found"}
+    w = consistency_warnings(row[1], row[2], row[3])
+    return {"success": True, "id": int(product_id), "name": row[0],
+            "ok": not w, "warnings": w,
+            "mirror_url": row[1] or "", "work_url": row[2] or "",
+            "github_url": row[3] or ""}
+
+
+def _push_mirror(src, dst):
+    """git clone --mirror src -> push --mirror dst. Returns (ok, error)."""
+    tmp = tempfile.mkdtemp(prefix="prod-push-")
+    try:
+        work = os.path.join(tmp, "m")
+        c = _run(["git", "clone", "--mirror", "--", src, work], timeout=600)
+        if c.returncode != 0:
+            return False, redact(c.stderr)[:200]
+        p = _run(["git", "-C", work, "push", "--mirror", dst], timeout=600)
+        if p.returncode != 0:
+            return False, redact(p.stderr)[:200]
+        return True, ""
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def sync_backup_mirror(conn, product_id):
+    """Push the product's github repo into the backup .187 mirror and log a
+    mirror_synced event. Called after import/publish/deploy. Best-effort:
+    returns a dict, never raises."""
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT name, github_url, mirror_url FROM products "
+                    "WHERE id=%s", (int(product_id),))
+        row = cur.fetchone()
+        conn.commit()
+        cur.close()
+    except Exception:
+        return {"success": False, "error": "product not readable"}
+    if not row:
+        return {"success": False, "error": "product not found"}
+    name, gh, mirror = row
+    backup = _backup_url(name)
+    src = (gh or "").strip() or (mirror or "").strip()
+    if not backup or not src or backup == src:
+        return {"success": False, "skipped": True,
+                "reason": "нет github-репо или backup-зеркала"}
+    ok, err = _push_mirror(auth_push_url(src) or src, backup)
+    if not ok:
+        return {"success": False, "error": err}
+    _log_event(conn, product_id, "mirror_synced", f"github -> backup {backup}")
+    return {"success": True, "backup_url": backup}
+
+
 def list_products(conn):
     _sql(conn)
     cur = conn.cursor()
     cur.execute("SELECT id, name, description, mirror_url, github_url, "
                 "visibility, status, EXTRACT(EPOCH FROM created_at), result, "
-                "upstream_url, upstream_readonly "
+                "upstream_url, upstream_readonly, work_url "
                 "FROM products ORDER BY id DESC")
     out = [{"id": r[0], "name": r[1], "description": r[2] or "",
             "mirror_url": r[3], "github_url": r[4], "visibility": r[5],
             "status": r[6], "created_at": float(r[7]), "result": r[8] or "",
-            "upstream_url": r[9] or "", "upstream_readonly": bool(r[10])}
+            "upstream_url": r[9] or "", "upstream_readonly": bool(r[10]),
+            "work_url": r[11] or "",
+            "consistency_warnings": consistency_warnings(r[3], r[11], r[4])}
            for r in cur.fetchall()]
     conn.commit()
     cur.close()
     return out
+
+
+def migrate_products_to_github(conn):
+    """Explicit migration (CLI/endpoint, NOT on every start) of products still
+    sitting on the .187 ssh mirror over to github:
+
+    * mirror_url points at .187 and a github repo with the same name exists:
+      - github empty  -> push the .187 content into github;
+      - github not empty -> github wins, push it back into .187;
+      then mirror_url = work_url = github_url = github.
+    * no github repo with that name -> action='needs_github_repo', nothing
+      is touched (products 1/3/7 may live here).
+
+    Returns {"success": True, "report": [{id, name, action}, ...]}.
+    """
+    _sql(conn)
+    cur = conn.cursor()
+    cur.execute("SELECT id, name, mirror_url FROM products ORDER BY id")
+    rows = cur.fetchall()
+    conn.commit()
+    report = []
+    for pid, name, mirror in rows:
+        entry = {"id": pid, "name": name, "action": "skipped"}
+        mirror = (mirror or "").strip()
+        if not (SSH_TARGET and SSH_TARGET in mirror):
+            if "github.com" in mirror:
+                entry["action"] = "already_github"
+            report.append(entry)
+            continue
+        if not get_pat():
+            entry["action"] = "needs_github_pat"
+            report.append(entry)
+            continue
+        if not _github_repo_exists(name):
+            entry["action"] = "needs_github_repo"
+            report.append(entry)
+            continue
+        gh_url = f"https://github.com/{GITHUB_OWNER}/{name}"
+        gh_auth = auth_push_url(gh_url) or gh_url
+        if _mirror_has_commits(gh_auth):
+            ok, err = _push_mirror(gh_auth, mirror)
+            entry["action"] = ("migrated_github_wins" if ok
+                               else f"github_to_ssh_failed: {err}")
+        else:
+            ok, err = _push_mirror(mirror, gh_auth)
+            entry["action"] = ("migrated_github_seeded" if ok
+                               else f"ssh_to_github_failed: {err}")
+        if ok:
+            cur.execute("UPDATE products SET mirror_url=%s, work_url=%s, "
+                        "github_url=%s WHERE id=%s",
+                        (gh_url, gh_url, gh_url, pid))
+            conn.commit()
+            _log_event(conn, pid, "migrated_to_github", gh_url)
+        report.append(entry)
+    cur.close()
+    return {"success": True, "report": report}
+
+
+def env_status(conn, product_id):
+    """Which runtime-env vars does this product expect, and which are set?
+    Presence only - values NEVER leave the server. Expected = PRODUCT_<NAME>_ENV_*
+    keys declared in the host .env + the product's required_env (jsonb) names."""
+    _sql(conn)
+    cur = conn.cursor()
+    cur.execute("SELECT name, required_env FROM products WHERE id=%s",
+                (int(product_id),))
+    row = cur.fetchone()
+    conn.commit()
+    cur.close()
+    if not row:
+        return {"success": False, "error": f"product {product_id} not found"}
+    name, required = row
+    if isinstance(required, str):
+        try:
+            required = json.loads(required or "[]")
+        except ValueError:
+            required = []
+    from . import product_deploy
+    prefix = product_deploy.env_prefix(name)
+    raw = product_deploy.parse_env_file(product_deploy.host_env_path())
+    expected = {}
+    if prefix:
+        for k, v in raw.items():
+            if k.startswith(prefix) and len(k) > len(prefix):
+                expected[k] = bool(str(v).strip())
+        for extra in (required or []):
+            var = str(extra or "").strip()
+            if not var:
+                continue
+            key = var if var.startswith(prefix) else prefix + var
+            expected.setdefault(key, bool(str(raw.get(key, "")).strip()))
+    items = [{"var": k, "set": bool(v)} for k, v in sorted(expected.items())]
+    return {"success": True, "id": int(product_id), "name": name,
+            "total": len(items), "set": sum(1 for i in items if i["set"]),
+            "expected": items,
+            "missing": [i["var"] for i in items if not i["set"]]}
+
+
+def _github_link_repo(name, description="", private=True):
+    """Create (or link, when it already exists) the product's github repo.
+    Returns (url, error)."""
+    pat = get_pat()
+    if not pat:
+        return None, "GITHUB_PAT not configured"
+    code, payload = _github_create_repo(pat, name, private,
+                                        description or f"product {name}")
+    if code in (200, 201) or (code == 422 and "already exists" in json.dumps(payload)):
+        return f"https://github.com/{GITHUB_OWNER}/{name}", None
+    return None, (f"github create failed {code}: "
+                  f"{redact(json.dumps(payload))[:200]}")
+
+
+def _github_repo_exists(name):
+    """Does github.com/<GITHUB_OWNER>/<name> exist? (PAT required)."""
+    pat = get_pat()
+    if not pat:
+        return False
+    req = urllib.request.Request(
+        f"{GITHUB_API}/repos/{GITHUB_OWNER}/{name}",
+        headers={"Authorization": f"Bearer {pat}",
+                 "Accept": "application/vnd.github+json",
+                 "User-Agent": "it-lead-products"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
 
 
 def import_product(conn, name, description="", source_url="", seed_task_id="",
@@ -159,15 +404,46 @@ def import_product(conn, name, description="", source_url="", seed_task_id="",
     if cur.fetchone() and not adopt_existing:
         cur.close()
         return {"success": False, "error": f"product {name!r} already exists"}
+    cur.close()
 
-    mirror = _mirror_url(name)
-    origin = "empty"
-    if not adopt_existing or not _mirror_has_commits(mirror):
-        init = _ssh_git(["init", "--bare", "-b", "main",
-                         f"{PROJECTS_DIR}/{name}.git"])
-        if init.returncode != 0:
-            cur.close()
-            return {"success": False, "error": redact(init.stderr)[:200]}
+    pat = get_pat()
+    backup = _backup_url(name)
+    warning = ""
+    gh_url = None
+    if pat:
+        # github is the source of truth: create/link the repo, seed goes there
+        gh_url, err = _github_link_repo(name, description)
+        if err:
+            return {"success": False, "error": err}
+        primary, origin = gh_url, "github"
+    else:
+        # no PAT: .187 as primary is allowed, but explicitly, not silently
+        try:
+            primary = _mirror_url(name)
+        except RuntimeError as e:
+            return {"success": False, "error": str(e)}
+        backup = primary
+        origin = "ssh_fallback"
+        warning = ("GITHUB_PAT не задан — github не может быть источником "
+                   "правды; продукт посажен на .187 (ssh_fallback). "
+                   "Заведите PAT и выполните миграцию (POST /api/products/migrate).")
+    push_target = auth_push_url(primary) or primary
+
+    need_seed = True
+    if not pat:
+        if adopt_existing and _mirror_has_commits(primary):
+            need_seed = False
+            origin = "adopted existing mirror"
+        else:
+            init = _ssh_git(["init", "--bare", "-b", "main",
+                             f"{PROJECTS_DIR}/{name}.git"])
+            if init.returncode != 0:
+                return {"success": False, "error": redact(init.stderr)[:200]}
+    elif adopt_existing and _mirror_has_commits(push_target):
+        need_seed = False
+        origin = "adopted existing github repo"
+
+    if need_seed:
         if source_url:
             tmp = tempfile.mkdtemp(prefix="prod-import-")
             try:
@@ -176,7 +452,7 @@ def import_product(conn, name, description="", source_url="", seed_task_id="",
                 if c.returncode != 0:
                     return {"success": False, "error": redact(c.stderr)[:200]}
                 p = _run(["git", "-C", os.path.join(tmp, "m"), "push", "--mirror",
-                          mirror], timeout=600)
+                          push_target], timeout=600)
                 if p.returncode != 0:
                     return {"success": False, "error": redact(p.stderr)[:200]}
                 origin = f"source_url={source_url}"
@@ -185,7 +461,6 @@ def import_product(conn, name, description="", source_url="", seed_task_id="",
         elif seed_task_id:
             seed = os.path.join(RESULTS_LOCAL, "results", seed_task_id)
             if not os.path.isdir(seed):
-                cur.close()
                 return {"success": False,
                         "error": f"results/{seed_task_id} not found locally"}
             tmp = tempfile.mkdtemp(prefix="prod-seed-")
@@ -196,29 +471,51 @@ def import_product(conn, name, description="", source_url="", seed_task_id="",
                 for cmd in (["init", "-b", "main"], ["add", "-A"],
                             GIT_ID + ["commit", "-m",
                                       f"seed {name} from results/{seed_task_id}"],
-                            ["push", "--", mirror, "main:main"]):
+                            ["push", "--", push_target, "main:main"]):
                     r = _run(["git", *cmd], cwd=work)
                     if r.returncode != 0:
                         return {"success": False, "error": redact(r.stderr)[:200]}
                 origin = f"seed_task_id={seed_task_id}"
             finally:
                 shutil.rmtree(tmp, ignore_errors=True)
-    else:
-        origin = "adopted existing mirror"
+        elif adopt_existing and pat and backup and _mirror_has_commits(backup):
+            # adopt the old .187 mirror content into github
+            ok, err2 = _push_mirror(backup, push_target)
+            if not ok:
+                return {"success": False, "error": err2}
+            origin = "adopted existing .187 mirror"
 
+    cur = conn.cursor()
     cur.execute(
-        "INSERT INTO products(name, description, mirror_url, status, "
-        "upstream_url, upstream_readonly) "
-        "VALUES (%s,%s,%s,'draft',%s,%s) ON CONFLICT (name) DO UPDATE SET "
-        "description=EXCLUDED.description RETURNING id",
-        (name, description, mirror, source_url or None, bool(readonly)))
+        "INSERT INTO products(name, description, mirror_url, work_url, "
+        "github_url, status, upstream_url, upstream_readonly) "
+        "VALUES (%s,%s,%s,%s,%s,'draft',%s,%s) ON CONFLICT (name) DO UPDATE SET "
+        "description=EXCLUDED.description, mirror_url=EXCLUDED.mirror_url, "
+        "work_url=EXCLUDED.work_url, github_url=EXCLUDED.github_url "
+        "RETURNING id",
+        (name, description, primary, primary, gh_url,
+         source_url or None, bool(readonly)))
     pid = cur.fetchone()[0]
     cur.execute("UPDATE products SET result=%s WHERE id=%s",
                 (f"imported: {origin}"[:400], pid))
     conn.commit()
     cur.close()
-    return {"success": True, "id": pid, "name": name, "mirror_url": mirror,
-            "mirror_ready": _mirror_has_commits(mirror), "origin": origin}
+
+    # .187 is the backup mirror: make sure the bare repo exists and github is
+    # pushed into it (mirror_synced in the product activity). Best-effort.
+    if pat and backup and backup != primary:
+        try:
+            _ssh_git(["init", "--bare", "-b", "main",
+                      f"{PROJECTS_DIR}/{name}.git"])
+        except Exception:
+            pass
+        sync_backup_mirror(conn, pid)
+
+    return {"success": True, "id": pid, "name": name, "mirror_url": primary,
+            "work_url": primary, "github_url": gh_url,
+            "mirror_ready": _mirror_has_commits(push_target),
+            "origin": origin, "warning": warning,
+            "consistency": consistency_warnings(primary, primary, gh_url)}
 
 
 def _github_create_repo(pat, repo, private, description):
@@ -339,7 +636,8 @@ def publish_product(conn, product_id, github_repo, private=True, confirm="",
     tmp = tempfile.mkdtemp(prefix="prod-publish-")
     try:
         work = os.path.join(tmp, "w")
-        c = _run(["git", "clone", "--", mirror, work], timeout=300)
+        c = _run(["git", "clone", "--", auth_push_url(mirror) or mirror, work],
+                 timeout=300)
         if c.returncode != 0:
             return {"success": False, "error": redact(c.stderr)[:200]}
         auth_url = f"https://x-access-token:{pat}@github.com/{owner}/{repo}.git"
@@ -359,7 +657,10 @@ def publish_product(conn, product_id, github_repo, private=True, confirm="",
                      f"published to {url}", product_id))
         conn.commit()
         cur.close()
-        return {"success": True, "github_url": url}
+        # .187 stays the backup mirror: push github there (best-effort)
+        sync_backup_mirror(conn, product_id)
+        return {"success": True, "github_url": url,
+                "consistency": consistency_warnings(mirror, mirror, url)}
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

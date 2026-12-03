@@ -188,7 +188,9 @@ class HumanInterfaceHandlers:
             },
             {
                 "name": "list_products",
-                "description": "Products (mirrors on .187, optional GitHub publication).",
+                "description": "Products (github is the source of truth, .187 is "
+                               "the backup mirror); each entry carries "
+                               "consistency_warnings for mirror/github divergence.",
                 "inputSchema": {"type": "object", "properties": {}}
             },
             {
@@ -206,8 +208,11 @@ class HumanInterfaceHandlers:
             },
             {
                 "name": "import_product",
-                "description": "Create a product mirror on the artifact host from "
-                               "a git URL or a results/<task_id> seed.",
+                "description": "Create a product: github repo is created/linked "
+                               "and becomes the source of truth (mirror=work=github); "
+                               ".187 is the backup mirror. Without GITHUB_PAT the "
+                               "product falls back to .187 with origin=ssh_fallback. "
+                               "Seeds from a git URL or a results/<task_id> seed.",
                 "inputSchema": {"type": "object", "properties": {
                     "name": {"type": "string"},
                     "description": {"type": "string"},
@@ -258,6 +263,29 @@ class HumanInterfaceHandlers:
                 "inputSchema": {"type": "object", "properties": {
                     "id": {"type": "integer"},
                     "tag": {"type": "string"}}, "required": ["id", "tag"]}
+            },
+            {
+                "name": "check_product_consistency",
+                "description": "Compare a product's mirror_url/work_url/github_url: "
+                               "a mirror that diverges from github risks stale-tree "
+                               "PRs (the .187 trap).",
+                "inputSchema": {"type": "object", "properties": {
+                    "id": {"type": "integer"}}, "required": ["id"]}
+            },
+            {
+                "name": "migrate_products",
+                "description": "Explicit (never automatic) migration of products "
+                               "still on the .187 ssh mirror over to github. "
+                               "Returns a per-product report {id,name,action}.",
+                "inputSchema": {"type": "object", "properties": {}}
+            },
+            {
+                "name": "product_env_status",
+                "description": "Expected PRODUCT_<NAME>_ENV_* runtime variables of "
+                               "a product and whether each is set (presence only, "
+                               "NEVER values).",
+                "inputSchema": {"type": "object", "properties": {
+                    "id": {"type": "integer"}}, "required": ["id"]}
             },
             {
                 "name": "get_pipeline_alerts",
@@ -458,6 +486,18 @@ class HumanInterfaceHandlers:
             return products.rollback_upstream(
                 self.task_storage.connection, int(arguments.get("id", 0)),
                 arguments.get("tag", ""))
+        elif tool_name == "check_product_consistency":
+            from ..utils import products
+            return products.check_consistency(
+                self.task_storage.connection, int(arguments.get("id", 0)))
+        elif tool_name == "migrate_products":
+            from ..utils import products
+            return products.migrate_products_to_github(
+                self.task_storage.connection)
+        elif tool_name == "product_env_status":
+            from ..utils import products
+            return products.env_status(
+                self.task_storage.connection, int(arguments.get("id", 0)))
         elif tool_name == "adopt_existing_deployments":
             from ..utils import product_deploy
             try:

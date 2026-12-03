@@ -1137,6 +1137,27 @@ async def rollback_upstream(pid: int, body: dict = None):
     return await _it_lead_tool("rollback_upstream", {"id": pid, "tag": b.get("tag", "")})
 
 
+@app.get("/api/products/{pid}/consistency")
+async def product_consistency(pid: int):
+    """mirror_url/work_url vs github_url: divergence = stale-tree PR risk."""
+    return await _it_lead_tool("check_product_consistency", {"id": pid})
+
+
+@app.get("/api/products/{pid}/env-status")
+async def product_env_status(pid: int):
+    """Expected PRODUCT_<NAME>_ENV_* vars and whether each is set.
+    Presence only — values never leave the server."""
+    return await _it_lead_tool("product_env_status", {"id": pid})
+
+
+@app.post("/api/products/migrate")
+async def migrate_products():
+    """Explicit migration of .187-based products to github (never automatic).
+    Report: [{id, name, action}] — action=needs_github_repo means the github
+    repo does not exist yet and nothing was touched."""
+    return await _it_lead_tool("migrate_products", {})
+
+
 # --- product runtime registry (Deployments tab «Продукты» section) -----------
 
 async def _adopt_existing_deployments():

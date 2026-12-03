@@ -283,6 +283,13 @@ def remember_deployment(conn, product_id, container_name, host_port, task_id, al
                      str(task_id or ""), str(alias or ""), int(product_id)))
         conn.commit()
         cur.close()
+        # .187 is the backup mirror: after a deploy the pipeline pushes the
+        # product's github there (mirror_synced in activity). Best-effort.
+        try:
+            from . import products
+            products.sync_backup_mirror(conn, int(product_id))
+        except Exception:
+            pass
     except Exception:
         pass
 
