@@ -1388,7 +1388,6 @@ class ExtendedItLeadServerHandlers:
                     # direct .apk downloads (MIUI) - absent on old tasks
                     _artifact = None
                     if isinstance(md, dict) and md.get("artifact_url"):
-                        from ..utils.artifact_publish import absolute_artifact_url
                         _artifact = {
                             "kind": md.get("artifact_kind"),
                             "subtype": md.get("artifact_subtype") or None,
@@ -1398,11 +1397,6 @@ class ExtendedItLeadServerHandlers:
                             "size": md.get("artifact_size"),
                             "zip_url": md.get("artifact_zip_url"),
                             "zip_sha256": md.get("artifact_zip_sha256"),
-                            # absolute urls (same env-driven base as the bell
-                            # page): sendable to a phone; relative hrefs above
-                            # stay for the proxy. "" on old tasks without a zip
-                            "public_url": absolute_artifact_url(md.get("artifact_url")),
-                            "public_zip_url": absolute_artifact_url(md.get("artifact_zip_url")),
                         }
                     result = {
                         "task_id": task_id,

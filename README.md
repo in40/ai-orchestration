@@ -148,22 +148,6 @@ web-ui бэкендом (тот же образец, что и `/shots`):
 удаления задачи файлы пургируются вместе с ней (как task-files), а в
 диалоге остаётся хеш/размер при `available=false`.
 
-**Уведомление в колокольчик (`notify_done`).** После публикации бинарного
-артефакта конвейер сам зовёт заказчика: в metadata задачи пишется запись
-`notifications` — типа `notify_done`, **ответа не требует** («APK готов:
-<file> (<размер>)» + кликабельная **абсолютная** ссылка на `.zip`, чтобы
-можно было отправить себе на телефон). Механика та же, что у уточнений:
-`get_pending_clarifications` → `/api/clarifications/pending` → колокольчик.
-Идемпотентно по `task_id+sha256`: ретраи и повторная публикация тех же
-байт зовут один раз; задачи без артефакта не меняются. Абсолютный base —
-только из env: `ARTIFACT_PUBLIC_BASE_URL`, иначе `http://DEPLOYMENT_HOST:
-DEPLOY_EDGE_PORT` (`product_deploy`), хардкода нет
-(`artifact_publish.public_base_url`). В блоке «Артефакт» карточки задачи
-тот же абсолютный URL показан отдельной строкой с кнопкой «копировать
-ссылку» (новые поля `public_url`/`public_zip_url` в `artifact` из
-`get_task_history`); относительные href оставлены как есть — прокси
-работает.
-
 Тесты: `python -m pytest it-lead-mcp-server/tests -q`
 (публикация фикстуры — url+sha256+размер сходятся; отсутствие вызовов
 deploy-стадий для binary; очистка при удалении задачи).
@@ -211,12 +195,59 @@ deploy-стадий для binary; очистка при удалении зад
 смены образа, retire только своего продукта, нет product_id → поведение не
 меняется).
 
+## Реестр рантаймов продуктов на вкладке Deployments
+
+Проблема: контейнер продукта (например flux2-image-studio, products.id=2) —
+разовый деплой задачи; оператор не видит, где продукт, останавливает
+«ненужное» и кладёт продакшн. Вкладка Deployments теперь объясняет
+назначение каждого контейнера.
+
+БЭК (`it_lead_mcp_server/utils/product_deploy.py` + web-ui backend):
+
+- колонки `products.deploy_container, deploy_port, deploy_url` (+
+  `deploy_task_id, deploy_alias`) гарантируются идемпотентным ALTER при
+  инициализации схем `products._sql` / `product_deploy.ensure_schema`;
+- `adopt_existing_deployments(conn)` — backfill: проходит `docker ps -a` по
+  контейнерам `deploy-task-*`, по task_id находит задачу в `task_registry`,
+  берёт `product_id` из metadata (вложенность любого уровня), порт из
+  `HostConfig.PortBindings`, URL из `apply_alias`; рантайм уже зарегистриро-
+  ванного продукта никогда не перезаписывается. Запускается при старте
+  web-ui-backend (lifespan) и перед каждым `GET /api/deployments`;
+- `GET /api/products/{id}/runtime` → `{container, status (running/exited/
+  none), url, port}`; `POST /api/products/{id}/runtime/{start|stop|restart}`
+  → docker CLI (subprocess, таймаут 90s, ошибка наружу понятным текстом);
+- `GET /api/products/runtimes` — строки секции «Продукты» (имя, статус, URL,
+  порт, последняя задача + её title);
+- `POST /api/deployments/stop-all-except-products` — останавливает запущенные
+  `deploy-task-*`, не перечисленные в `products.deploy_container`; `test-*`
+  не трогает;
+- `GET /api/deployments` джойнит `task_title` из `task_registry` и флаг
+  `is_product` на каждой строке.
+
+ФРОНТ (`web-ui/frontend/src/components/Deployments.jsx` + новый диалог
+`TaskDetails.jsx`): секция «Продукты» сверху (статус-чип running/exited/«не
+деплоился», кликабельный стабильный URL, start/stop/restart с подтверждением
+на stop), «Задачные деплои» снизу (таблица как была + кнопка «Остановить всё,
+кроме продуктов» с подтверждением и списком останавливаемых). В обеих секциях
+task_id — ссылка, открывающая карточку задачи (`/api/tasks/{id}/history`), с
+тултипом из заголовка задачи.
+
+Секретов и хардкода путей нет: docker CLI + `.env` (`DEPLOYMENT_HOST`,
+`DEPLOY_EDGE_PORT`, `POSTGRES_*` из config).
+
+Тесты: `python -m pytest it-lead-mcp-server/tests -q`
+(`test_product_runtime.py`: backfill по фиктивному `docker ps` с моками,
+runtime-эндпоинты со стартовыми моками docker, join title в `/api/deployments`,
+stop-all не трогает продукты и test-*). Фронт: `npx vite build` без ошибок.
+
 ## Visual assets
 
 Изображения не генерировались: заказчик запретил AI-арт. Иконки блока
-«Артефакт» (скачивание, копирование хеша и абсолютной ссылки) и колокольчика
-— `@mui/icons-material` (SVG), остальное — CSS/MUI-типографика по
-утверждённому макету `mockup/index.html`.
+«Артефакт» (скачивание, копирование хеша) — `@mui/icons-material` (SVG),
+остальное — CSS/MUI-типографика по утверждённому макету `mockup/index.html`.
+Вкладка Deployments (реестр рантаймов продуктов) — тоже только MUI-иконки
+(PlayArrow/Stop/RestartAlt/StopCircle/Dns) и статус-чипы, без растровой
+графики.
 
 ## Далее
 

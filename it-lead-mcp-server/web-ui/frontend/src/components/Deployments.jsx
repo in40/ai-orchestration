@@ -21,11 +21,13 @@ import {
   Select,
   MenuItem,
   Grid,
-  Link
+  Link,
+  Tooltip
 } from '@mui/material';
 import {
   Launch as LaunchIcon,
   Refresh as RefreshIcon,
+  RestartAlt as RestartIcon,
   Dns as ServerIcon,
   CheckCircle as CheckCircleIcon,
   Error as ErrorIcon,
@@ -33,14 +35,20 @@ import {
   PlayArrow as PlayIcon,
   Stop as StopIcon,
   Delete as DeleteIcon,
-  Science as TestIcon
+  Science as TestIcon,
+  StopCircle as StopAllIcon,
+  Inventory as ProductIcon
 } from '@mui/icons-material';
 import axios from 'axios';
 import DeploymentTester from './DeploymentTester';
 import PageHeader from './PageHeader';
+import TaskDetails from './TaskDetails';
 
 const Deployments = () => {
   const [deployments, setDeployments] = useState([]);
+  const [products, setProducts] = useState([]);
+  const [productsError, setProductsError] = useState(null);
+  const [taskDetails, setTaskDetails] = useState(null); // task_id of the open card
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [statusFilter, setStatusFilter] = useState('all');
@@ -61,48 +69,115 @@ const Deployments = () => {
     }
   };
 
+  const fetchProducts = async () => {
+    try {
+      const response = await axios.get('/api/products/runtimes');
+      setProducts(response.data || []);
+      setProductsError(null);
+    } catch (err) {
+      // 503 = registry DB unreachable: the section explains itself, the rest
+      // of the tab keeps working
+      setProducts([]);
+      setProductsError(err.response?.data?.detail || 'Не удалось загрузить продукты');
+    }
+  };
+
   useEffect(() => {
     fetchDeployments(statusFilter);
   }, [statusFilter]);
 
-  const handleRefresh = () => {
+  useEffect(() => {
+    fetchProducts();
+  }, []);
+
+  const refreshAll = () => {
     fetchDeployments(statusFilter);
+    fetchProducts();
   };
 
-  const handleStartDeployment = async (taskId) => {
+  const handleRefresh = () => {
+    refreshAll();
+  };
+
+  const handleRuntimeAction = async (product, action) => {
+    const label = { start: 'Запустить', stop: 'Остановить', restart: 'Перезапустить' }[action];
+    if (action === 'stop' &&
+        !window.confirm(`Остановить продукт «${product.name}» (контейнер ${product.container})?`)) {
+      return;
+    }
     try {
-      await axios.post(`/api/deployments/${taskId}/start`);
-      alert(`Deployment ${taskId} started successfully`);
+      await axios.post(`/api/products/${product.product_id}/runtime/${action}`);
+      fetchProducts();
       fetchDeployments(statusFilter);
     } catch (err) {
-      console.error("Error starting deployment:", err);
-      alert(`Failed to start deployment: ${err.response?.data?.detail || 'Unknown error'}`);
+      console.error(`Error ${action}ing product runtime:`, err);
+      alert(`${label} не удалось: ${err.response?.data?.detail || 'Unknown error'}`);
     }
   };
 
-  const handleStopDeployment = async (taskId) => {
-    if (!window.confirm(`Stop deployment ${taskId}?`)) return;
+  // containers the "stop all" button would stop: running task deploys that are
+  // not a product runtime; test-* containers are never touched (backend agrees)
+  const stoppableContainers = () =>
+    deployments.filter((d) => {
+      const name = String(d.container_id || `deploy-${d.task_id}`).toLowerCase();
+      return d.status === 'running' && !d.is_product && !name.includes('test-');
+    });
+
+  const handleStopAllExceptProducts = async () => {
+    const stoppable = stoppableContainers();
+    if (stoppable.length === 0) {
+      alert('Нечего останавливать: все запущенные задачные деплои уже остановлены или являются продуктами.');
+      return;
+    }
+    const list = stoppable
+      .map((d) => `• ${d.container_id || `deploy-${d.task_id}`} (${d.task_title || d.task_id})`)
+      .join('\n');
+    if (!window.confirm(
+      `Остановить все задачные деплои, кроме продуктов? Будут остановлены:\n${list}`)) {
+      return;
+    }
     try {
-      await axios.post(`/api/deployments/${taskId}/stop`);
-      alert(`Deployment ${taskId} stopped successfully`);
-      fetchDeployments(statusFilter);
+      const res = await axios.post('/api/deployments/stop-all-except-products');
+      alert(`Остановлено контейнеров: ${res.data?.count ?? 0}`);
+      refreshAll();
     } catch (err) {
-      console.error("Error stopping deployment:", err);
-      alert(`Failed to stop deployment: ${err.response?.data?.detail || 'Unknown error'}`);
+      console.error('Error stopping non-product deployments:', err);
+      alert(`Failed to stop deployments: ${err.response?.data?.detail || 'Unknown error'}`);
     }
   };
 
-  const handleDeleteDeployment = async (taskId) => {
-    if (!window.confirm(`Delete deployment ${taskId}? This action cannot be undone.`)) return;
-    try {
-      await axios.delete(`/api/deployments/${taskId}`);
-      alert(`Deployment ${taskId} deleted successfully`);
-      fetchDeployments(statusFilter);
-    } catch (err) {
-      console.error("Error deleting deployment:", err);
-      alert(`Failed to delete deployment: ${err.response?.data?.detail || 'Unknown error'}`);
+  const getRuntimeStatusColor = (status) => {
+    switch (status) {
+      case 'running': return 'success';
+      case 'exited': return 'error';
+      case 'none': return 'default';
+      default: return 'warning';
     }
   };
+
+  const getRuntimeStatusLabel = (status) => {
+    switch (status) {
+      case 'running': return 'running';
+      case 'exited': return 'exited';
+      case 'none': return 'не деплоился';
+      default: return status || 'unknown';
+    }
+  };
+
+  // task_id rendered as a link to the task card, with the task title tooltip
+  const taskIdCell = (taskId, title) => (
+    <Tooltip title={title || 'задача'}>
+      <Link
+        component="button"
+        type="button"
+        underline="hover"
+        onClick={() => setTaskDetails(taskId)}
+        sx={{ fontFamily: 'monospace', fontSize: '0.875rem', textAlign: 'left' }}
+      >
+        {taskId || '—'}
+      </Link>
+    </Tooltip>
+  );
 
   const getStatusIcon = (status) => {
     switch (status?.toLowerCase()) {
@@ -162,6 +237,14 @@ const Deployments = () => {
         </FormControl>
         <Button
           variant="outlined"
+          color="error"
+          startIcon={<StopAllIcon />}
+          onClick={handleStopAllExceptProducts}
+        >
+          Остановить всё, кроме продуктов
+        </Button>
+        <Button
+          variant="outlined"
           startIcon={<RefreshIcon />}
           onClick={handleRefresh}
         >
@@ -176,7 +259,104 @@ const Deployments = () => {
         </Alert>
       )}
 
+      {/* ------------------------------------------------------- Products section */}
+      <Typography variant="h6" sx={{ mb: 1, display: 'flex', alignItems: 'center', gap: 1 }}>
+        <ProductIcon color="action" /> Продукты
+      </Typography>
+      {productsError && (
+        <Alert severity="warning" sx={{ mb: 2 }}>{productsError}</Alert>
+      )}
+      {products.length === 0 && !productsError ? (
+        <Alert severity="info" sx={{ mb: 3 }}>
+          Продуктов с задеплоенным рантаймом пока нет.
+        </Alert>
+      ) : products.length > 0 && (
+        <TableContainer component={Paper} sx={{ mb: 4 }}>
+          <Table size="small">
+            <TableHead>
+              <TableRow>
+                <TableCell>Продукт</TableCell>
+                <TableCell>Статус</TableCell>
+                <TableCell>URL</TableCell>
+                <TableCell>Последняя задача</TableCell>
+                <TableCell>Контейнер</TableCell>
+                <TableCell>Действия</TableCell>
+              </TableRow>
+            </TableHead>
+            <TableBody>
+              {products.map((p) => (
+                <TableRow key={p.product_id} hover>
+                  <TableCell>
+                    <Typography variant="body2" fontWeight={600}>{p.name}</Typography>
+                  </TableCell>
+                  <TableCell>
+                    <Chip
+                      size="small"
+                      label={getRuntimeStatusLabel(p.status)}
+                      color={getRuntimeStatusColor(p.status)}
+                    />
+                  </TableCell>
+                  <TableCell>
+                    {p.url ? (
+                      <Link href={p.url} target="_blank" rel="noopener noreferrer"
+                            sx={{ fontSize: '0.875rem' }}>
+                        {p.url}
+                      </Link>
+                    ) : (
+                      <Typography variant="body2" color="text.secondary">—</Typography>
+                    )}
+                  </TableCell>
+                  <TableCell>
+                    {p.task_id ? taskIdCell(p.task_id, p.task_title) : (
+                      <Typography variant="body2" color="text.secondary">—</Typography>
+                    )}
+                  </TableCell>
+                  <TableCell>
+                    <Typography variant="body2" color="text.secondary" fontFamily="monospace"
+                                noWrap sx={{ maxWidth: 200 }}>
+                      {p.container || '—'}
+                    </Typography>
+                  </TableCell>
+                  <TableCell>
+                    <Box sx={{ display: 'flex', gap: 0.5 }}>
+                      <IconButton
+                        size="small"
+                        color="success"
+                        onClick={() => handleRuntimeAction(p, 'start')}
+                        disabled={!p.container || p.status === 'running'}
+                        title="Запустить продукт"
+                      >
+                        <PlayIcon />
+                      </IconButton>
+                      <IconButton
+                        size="small"
+                        color="warning"
+                        onClick={() => handleRuntimeAction(p, 'stop')}
+                        disabled={!p.container || p.status !== 'running'}
+                        title="Остановить продукт"
+                      >
+                        <StopIcon />
+                      </IconButton>
+                      <IconButton
+                        size="small"
+                        color="primary"
+                        onClick={() => handleRuntimeAction(p, 'restart')}
+                        disabled={!p.container}
+                        title="Перезапустить продукт"
+                      >
+                        <RestartIcon />
+                      </IconButton>
+                    </Box>
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </TableContainer>
+      )}
+
       {/* Summary Cards */}
+      <Typography variant="h6" sx={{ mb: 1 }}>Задачные деплои</Typography>
       <Grid container spacing={2} mb={3}>
         <Grid item xs={12} sm={4}>
           <Card>
@@ -249,9 +429,13 @@ const Deployments = () => {
               {deployments.map((deployment, index) => (
                 <TableRow key={deployment.task_id || index} hover>
                   <TableCell>
-                    <Typography variant="body2" fontFamily="monospace">
-                      {deployment.task_id}
-                    </Typography>
+                    {taskIdCell(deployment.task_id, deployment.task_title)}
+                    {deployment.is_product && (
+                      <Tooltip title="Этот контейнер — рантайм продукта (см. секцию «Продукты»)">
+                        <Chip size="small" label="продукт" color="primary"
+                              variant="outlined" sx={{ ml: 1, height: 20 }} />
+                      </Tooltip>
+                    )}
                   </TableCell>
                   <TableCell>
                     <Chip
@@ -349,6 +533,9 @@ const Deployments = () => {
       )}
 
       <DeploymentTester open={!!testerFor} onClose={() => setTesterFor(null)} deployment={testerFor} />
+
+      {/* task card: opened from any task_id link on this tab */}
+      <TaskDetails open={!!taskDetails} taskId={taskDetails} onClose={() => setTaskDetails(null)} />
     </>
   );
 };

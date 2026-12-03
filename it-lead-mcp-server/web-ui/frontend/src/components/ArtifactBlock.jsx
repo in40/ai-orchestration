@@ -34,21 +34,12 @@ export const fmtArtifactSize = (n) => {
 // disables but hash+size stay for comparison - per the approved mockup.
 const ArtifactBlock = ({ artifact, copyText }) => {
   const [copied, setCopied] = useState(false);
-  const [linkCopied, setLinkCopied] = useState(false);
   if (!artifact) return null;
   const a = artifact;
-  // absolute (env-driven base) link, phone-friendly zip first: unlike the
-  // relative href it survives being sent out of the proxy - to a phone
-  const absUrl = a.public_zip_url || a.public_url || '';
   const onCopy = () => {
     copyText(a.sha256, 'SHA-256');
     setCopied(true);
     setTimeout(() => setCopied(false), 1500);
-  };
-  const onCopyLink = () => {
-    copyText(absUrl, 'Ссылка');
-    setLinkCopied(true);
-    setTimeout(() => setLinkCopied(false), 1500);
   };
   return (
     <Box sx={{ mb: 2 }}>
@@ -73,26 +64,6 @@ const ArtifactBlock = ({ artifact, copyText }) => {
           <Typography variant="caption" color="error" sx={{ display: 'block', mt: 1 }}>
             Файл недоступен: артефакты задачи удалены
           </Typography>
-        )}
-        {absUrl && a.available !== false && (
-          <Box sx={{ mt: 1.5 }}>
-            <Typography variant="caption" color="textSecondary" display="block" sx={{ mb: 0.25 }}>
-              Ссылка для телефона (отправьте себе в мессенджер)
-            </Typography>
-            <Box sx={{ display: 'flex', alignItems: 'flex-start' }}>
-              <Link href={absUrl} underline="hover"
-                    sx={{ fontFamily: 'monospace', fontSize: 12, wordBreak: 'break-all', lineHeight: 1.6 }}>
-                {absUrl}
-              </Link>
-              <Tooltip title={linkCopied ? 'Скопировано' : 'Скопировать ссылку'}
-                       open={linkCopied || undefined} placement="top">
-                <IconButton size="small" onClick={onCopyLink} aria-label="Скопировать ссылку"
-                            sx={{ ml: 1, color: 'primary.main', flex: 'none' }}>
-                  <CopyIcon fontSize="small" />
-                </IconButton>
-              </Tooltip>
-            </Box>
-          </Box>
         )}
         {a.sha256 && (
           <Box sx={{ mt: 1.5 }}>

@@ -38,32 +38,6 @@ def artifacts_root() -> str:
     return os.environ.get("ARTIFACTS_DIR") or DEFAULT_ARTIFACTS_DIR
 
 
-def public_base_url() -> str:
-    """Absolute base for artifact links - the :3080 edge is the only public
-    door (same host/port the deployed products are served from). ARTIFACTS
-    metadata stores RELATIVE urls (the web-ui proxy serves them under any
-    prefix); a link that must survive being sent to a phone needs the host,
-    so it is assembled here from env only: ARTIFACT_PUBLIC_BASE_URL wins,
-    otherwise DEPLOYMENT_HOST + DEPLOY_EDGE_PORT via product_deploy.
-    Never hardcoded."""
-    base = (os.environ.get("ARTIFACT_PUBLIC_BASE_URL") or "").strip().rstrip("/")
-    if base:
-        return base
-    from .product_deploy import deployment_host, edge_port
-    return f"http://{deployment_host()}:{edge_port()}"
-
-
-def absolute_artifact_url(rel_url) -> str:
-    """Absolute URL for a stored relative /artifacts/... path (empty in ->
-    empty out: old tasks without a zip sibling keep showing nothing)."""
-    rel = str(rel_url or "")
-    if not rel:
-        return ""
-    if rel.startswith(("http://", "https://")):
-        return rel
-    return public_base_url() + "/" + rel.lstrip("/")
-
-
 def task_artifacts_dir(task_id: str, root: str = None) -> str:
     """ARTIFACTS_DIR/<task_id> - the task's slice, purged with the task."""
     if not task_id or not SAFE_ID.match(task_id):

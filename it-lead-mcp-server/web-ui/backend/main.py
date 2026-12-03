@@ -64,6 +64,80 @@ logger = logging.getLogger(__name__)
 # Global planner instance
 _planner: Optional[DynamicPlanner] = None
 
+# ---------------------------------------------------------------------------
+# Product runtime registry (Deployments tab rework).
+# product_deploy.py is loaded by path: importing the it_lead_mcp_server
+# package would drag the whole MCP server (and its registry traffic) into the
+# web-ui process. Everything here degrades gracefully - no DB / no docker just
+# means the products section stays empty instead of breaking the tab.
+# ---------------------------------------------------------------------------
+_product_deploy_mod = None
+
+
+def _pd():
+    """Lazy-load it-lead-mcp-server/it_lead_mcp_server/utils/product_deploy.py."""
+    global _product_deploy_mod
+    if _product_deploy_mod is None:
+        import importlib.util
+        # resolve from THIS file's repo, not BASE_DIR: the env may point at a
+        # different deployment checkout than the one running this backend
+        repo_root = str(Path(__file__).resolve().parents[3])
+        p = os.path.join(repo_root, "it-lead-mcp-server", "it_lead_mcp_server",
+                         "utils", "product_deploy.py")
+        spec = importlib.util.spec_from_file_location("mcp_product_deploy", p)
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        _product_deploy_mod = m
+    return _product_deploy_mod
+
+
+_runtime_db_conn = None
+
+
+def _runtime_db():
+    """Postgres connection for products + task_registry reads/writes, or None.
+    Credentials come from config/.env (settings), never hardcoded."""
+    global _runtime_db_conn
+    try:
+        import psycopg2
+    except ImportError:
+        return None
+    if _runtime_db_conn is not None:
+        try:
+            cur = _runtime_db_conn.cursor()
+            cur.execute("SELECT 1")
+            cur.close()
+            _runtime_db_conn.rollback()
+            return _runtime_db_conn
+        except Exception:
+            _runtime_db_conn = None
+    try:
+        _runtime_db_conn = psycopg2.connect(
+            host=settings.POSTGRES_HOST, port=settings.POSTGRES_PORT,
+            database=settings.POSTGRES_DB, user=settings.POSTGRES_USER,
+            password=settings.POSTGRES_PASSWORD, connect_timeout=5)
+        return _runtime_db_conn
+    except Exception as e:
+        logger.warning(f"product runtime registry DB unavailable: {e}")
+        return None
+
+
+def _backfill_product_runtimes():
+    """adopt_existing_deployments, never raising (startup / list path)."""
+    try:
+        conn = _runtime_db()
+        if conn is None:
+            return []
+        adopted = _pd().adopt_existing_deployments(conn)
+        if adopted:
+            logger.info(f"product runtime backfill adopted: "
+                        f"{[a.get('name') for a in adopted]}")
+        return adopted
+    except Exception as e:
+        logger.warning(f"product runtime backfill failed: {e}")
+        return []
+
+
 # IT Lead server configuration (from settings)
 IT_LEAD_HOST = settings.IT_LEAD_HOST
 IT_LEAD_PORT = settings.IT_LEAD_PORT
@@ -103,6 +177,9 @@ async def lifespan(app: FastAPI):
     global _planner
     # Planner is lazily initialized on first use
     logger.info("Dynamic Planning System initialized on first use")
+    # Product runtime registry: adopt deploy-task-* containers that belong to
+    # products but were deployed before the deploy_* columns existed.
+    _backfill_product_runtimes()
     yield
     # Cleanup on shutdown
 
@@ -1409,7 +1486,12 @@ async def get_tasks():
 
 @app.get("/api/deployments")
 async def get_deployments(status_filter: str = "running"):
-    """Get list of deployed applications via IT Lead server (proxies to DevOps Engineer)"""
+    """Get list of deployed applications via IT Lead server (proxies to DevOps Engineer).
+
+    Each row is joined with the task title from task_registry (task_title) and
+    flagged is_product when its container is a registered product runtime, so
+    the UI can explain what every container is for and never stop a product by
+    accident."""
     deployments = await fetch_deployments_from_it_lead(status_filter=status_filter)
 
     # Return deployments list
@@ -1417,7 +1499,105 @@ async def get_deployments(status_filter: str = "running"):
         logger.info("No deployments retrieved, returning empty list")
         return []
 
+    # a product whose container was deployed before the registry existed must
+    # show up in the products section on the very next listing
+    _backfill_product_runtimes()
+
+    titles: Dict[str, str] = {}
+    product_containers: set = set()
+    try:
+        conn = _runtime_db()
+        if conn is not None:
+            titles = _pd().task_titles(conn, [d.get("task_id") for d in deployments])
+            product_containers = _pd().product_containers(conn)
+    except Exception as e:
+        logger.warning(f"deployments title join failed: {e}")
+    for d in deployments:
+        d["task_title"] = titles.get(str(d.get("task_id") or ""), "")
+        d["is_product"] = str(d.get("container_id") or "").lower() in product_containers
+
     return deployments
+
+
+# ---------------------------------------------------------------------------
+# Product runtime registry endpoints: the Deployments tab shows products as
+# first-class runtimes (stable URL + start/stop/restart), not as anonymous
+# one-off task containers. Control goes straight to the docker CLI (timeout,
+# plain-text errors); no secrets, paths come from env/config.
+# ---------------------------------------------------------------------------
+@app.get("/api/products/runtimes")
+async def get_product_runtimes():
+    """Every product with its current runtime: container, status, stable URL,
+    port and the task that last deployed it (id + title)."""
+    conn = _runtime_db()
+    if conn is None:
+        raise HTTPException(status_code=503,
+                            detail="реестр рантаймов продуктов недоступен: нет связи с БД")
+    try:
+        return _pd().product_runtimes(conn)
+    except Exception as e:
+        logger.error(f"product runtimes failed: {e}")
+        raise HTTPException(status_code=500, detail=f"не удалось получить рантаймы продуктов: {e}")
+
+
+@app.get("/api/products/{pid}/runtime")
+async def get_product_runtime(pid: int):
+    """{container, status (running/exited/none), url, port} for one product."""
+    conn = _runtime_db()
+    if conn is None:
+        raise HTTPException(status_code=503,
+                            detail="реестр рантаймов продуктов недоступен: нет связи с БД")
+    try:
+        rt = _pd().product_runtime(conn, pid)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"не удалось получить рантайм продукта: {e}")
+    if rt is None:
+        raise HTTPException(status_code=404, detail=f"продукт {pid} не найден")
+    return rt
+
+
+@app.post("/api/products/{pid}/runtime/{action}")
+async def product_runtime_action(pid: int, action: str):
+    """start | stop | restart the product's container via docker CLI."""
+    if action not in ("start", "stop", "restart"):
+        raise HTTPException(status_code=400,
+                            detail="действие должно быть start, stop или restart")
+    conn = _runtime_db()
+    if conn is None:
+        raise HTTPException(status_code=503,
+                            detail="реестр рантаймов продуктов недоступен: нет связи с БД")
+    try:
+        rt = _pd().product_runtime(conn, pid)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"не удалось получить рантайм продукта: {e}")
+    if rt is None:
+        raise HTTPException(status_code=404, detail=f"продукт {pid} не найден")
+    if not rt["container"]:
+        raise HTTPException(
+            status_code=409,
+            detail=f"у продукта «{rt['name']}» нет задеплоенного контейнера — "
+                   "сначала задеплойте его задачу")
+    ok, msg = _pd().control_container(rt["container"], action)
+    if not ok:
+        raise HTTPException(status_code=500, detail=msg)
+    return {"success": True, "action": action, "container": rt["container"],
+            "detail": msg}
+
+
+@app.post("/api/deployments/stop-all-except-products")
+async def stop_all_except_products():
+    """Stop every running deploy-task-* container that is not a registered
+    product runtime. test-* containers are never touched."""
+    conn = _runtime_db()
+    if conn is None:
+        raise HTTPException(status_code=503,
+                            detail="реестр рантаймов продуктов недоступен: нет связи с БД")
+    try:
+        stopped = _pd().stop_non_product_deployments(conn)
+    except Exception as e:
+        logger.error(f"stop-all-except-products failed: {e}")
+        raise HTTPException(status_code=500, detail=f"не удалось остановить контейнеры: {e}")
+    return {"success": True, "stopped": stopped, "count": len(stopped)}
 
 
 # ---------------------------------------------------------------------------

@@ -23,6 +23,7 @@ Fixes, per the repo's existing conventions:
 Tasks without a product_id (one-off previews) keep the old behavior entirely:
 task URL, no alias, no retirement. Paths/URLs come from .env/config only.
 """
+import json
 import os
 import re
 import subprocess
@@ -248,6 +249,7 @@ def ensure_schema(conn):
     cur.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS deploy_port integer")
     cur.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS deploy_task_id text")
     cur.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS deploy_alias text")
+    cur.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS deploy_url text")
     conn.commit()
     cur.close()
 
@@ -275,12 +277,307 @@ def remember_deployment(conn, product_id, container_name, host_port, task_id, al
     one is retired), so the next redeploy knows exactly what to stop."""
     try:
         ensure_schema(conn)
+        url = None
+        if alias and host_port:
+            url = f"http://{deployment_host()}:{edge_port()}/{alias}/"
         cur = conn.cursor()
         cur.execute("UPDATE products SET deploy_container=%s, deploy_port=%s, "
-                    "deploy_task_id=%s, deploy_alias=%s WHERE id=%s",
+                    "deploy_task_id=%s, deploy_alias=%s, deploy_url=%s WHERE id=%s",
                     (str(container_name or ""), int(host_port or 0),
-                     str(task_id or ""), str(alias or ""), int(product_id)))
+                     str(task_id or ""), str(alias or ""), url, int(product_id)))
         conn.commit()
         cur.close()
     except Exception:
         pass
+
+
+# --- product runtime registry --------------------------------------------------
+# The Deployments tab must show "what serves a product" without the operator
+# having to find the original task: products keep deploy_container/port/url
+# (backfilled here from live deploy-task-* containers), and start/stop/restart
+# goes straight to the docker CLI. No secrets, no hardcoded paths: docker + env.
+
+DEPLOY_PREFIX = "deploy-task-"
+DOCKER_TIMEOUT = 30
+
+
+def _docker(args, timeout=None):
+    """docker CLI call; args already includes the leading 'docker'."""
+    return subprocess.run([str(a) for a in args], capture_output=True,
+                          text=True, timeout=timeout or DOCKER_TIMEOUT)
+
+
+def container_status(name, run=None):
+    """running / exited / created / ... / none (container missing)."""
+    if not name:
+        return "none"
+    run = run or _docker
+    try:
+        r = run(["docker", "inspect", "-f", "{{.State.Status}}", str(name)])
+    except Exception:
+        return "none"
+    if getattr(r, "returncode", 1) != 0:
+        return "none"
+    return ((getattr(r, "stdout", "") or "").strip() or "none")
+
+
+def container_host_port(name, run=None):
+    """First published host port from HostConfig.PortBindings, or None."""
+    run = run or _docker
+    try:
+        r = run(["docker", "inspect", "-f", "{{json .HostConfig.PortBindings}}",
+                 str(name)])
+    except Exception:
+        return None
+    if getattr(r, "returncode", 1) != 0:
+        return None
+    try:
+        pb = json.loads((getattr(r, "stdout", "") or "").strip() or "null")
+    except Exception:
+        return None
+    if not isinstance(pb, dict):
+        return None
+    for bindings in pb.values():
+        for b in bindings or []:
+            hp = str((b or {}).get("HostPort") or "")
+            if hp.isdigit():
+                return int(hp)
+    return None
+
+
+def control_container(container, action, run=None, timeout=90):
+    """docker start|stop|restart one container. Returns (ok, message) with a
+    plain-text error the UI can show as-is."""
+    if action not in ("start", "stop", "restart"):
+        return False, f"неизвестное действие {action!r}: нужно start, stop или restart"
+    if not container:
+        return False, "у продукта нет записанного контейнера — сначала задеплойте его задачу"
+    run = run or _docker
+    try:
+        r = run(["docker", action, str(container)], timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return False, f"docker {action} не завершился за {timeout}s"
+    except FileNotFoundError:
+        return False, "docker CLI не найден на этом хосте"
+    except Exception as e:
+        return False, f"docker {action} не выполнен: {e}"
+    if getattr(r, "returncode", 1) != 0:
+        err = ((getattr(r, "stderr", "") or "") or
+               (getattr(r, "stdout", "") or "")).strip()
+        return False, err or f"docker {action} завершился с кодом {getattr(r, 'returncode', '?')}"
+    return True, f"{container}: {action} выполнен"
+
+
+def _pid_from_metadata(md, depth=0):
+    """product_id may sit at top level or nested in assign wrappers (same
+    walk as task_assignment._pid_from)."""
+    if not isinstance(md, dict) or depth > 4:
+        return None
+    if md.get("product_id"):
+        return md["product_id"]
+    for v in md.values():
+        r = _pid_from_metadata(v, depth + 1)
+        if r:
+            return r
+    return None
+
+
+def _metadata_of(row):
+    """task_registry.metadata arrives as dict (psycopg2 JSONB) or JSON text."""
+    md = (row or [None, None])[1]
+    if isinstance(md, str):
+        try:
+            md = json.loads(md)
+        except Exception:
+            md = {}
+    return md if isinstance(md, dict) else {}
+
+
+def task_titles(conn, task_ids):
+    """{task_id: title} join for the Deployments tab (unknown ids omitted)."""
+    ids = [str(t) for t in (task_ids or []) if t]
+    out = {}
+    if not ids:
+        return out
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT task_id, title FROM task_registry WHERE task_id = ANY(%s)",
+                    (ids,))
+        for tid, title in cur.fetchall():
+            out[str(tid)] = title or ""
+        cur.close()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+    return out
+
+
+def product_containers(conn):
+    """Lowercased set of container names registered as product runtimes."""
+    out = set()
+    try:
+        ensure_schema(conn)
+        cur = conn.cursor()
+        cur.execute("SELECT COALESCE(deploy_container, '') FROM products")
+        for row in cur.fetchall():
+            name = str(row[0] or "").strip().lower()
+            if name:
+                out.add(name)
+        cur.close()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+    return out
+
+
+def adopt_existing_deployments(conn, run=None):
+    """Backfill products.deploy_* from existing deploy-task-* containers.
+
+    For every container named deploy-task-*: derive the task_id (container =
+    deploy-<task_id>), find the task in task_registry, take its product_id,
+    and record container/port/URL on the product - but only when the product
+    has no runtime registered yet (never overwrite a live deploy state). Port
+    comes from HostConfig.PortBindings, URL from apply_alias when a port was
+    found. Returns the list of adopted entries; safe to call repeatedly."""
+    run = run or _docker
+    adopted = []
+    try:
+        ensure_schema(conn)
+    except Exception:
+        return adopted
+    try:
+        ps = run(["docker", "ps", "-a", "--filter", f"name={DEPLOY_PREFIX}",
+                  "--format", "{{.Names}}\t{{.State}}"])
+    except Exception:
+        return adopted
+    if getattr(ps, "returncode", 1) != 0:
+        return adopted
+    lines = [ln for ln in (getattr(ps, "stdout", "") or "").splitlines() if ln.strip()]
+    # prefer live containers: a stopped old deploy must not win over a running one
+    lines.sort(key=lambda ln: 0 if "\trunning" in ln else 1)
+    cur = conn.cursor()
+    for line in lines:
+        parts = line.split("\t")
+        if len(parts) < 2:
+            continue
+        name, state = parts[0].strip(), (parts[1].strip() or "unknown")
+        if not name.lower().startswith(DEPLOY_PREFIX):
+            continue  # --filter matches substrings: keep only real deploy-task-*
+        task_id = name[len("deploy-"):]
+        try:
+            cur.execute("SELECT title, metadata FROM task_registry WHERE task_id=%s",
+                        (task_id,))
+            trow = cur.fetchone()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            continue
+        if not trow:
+            continue
+        pid = _pid_from_metadata(_metadata_of(trow))
+        if not pid:
+            continue
+        try:
+            cur.execute("SELECT name, deploy_container, deploy_port FROM products "
+                        "WHERE id=%s", (int(pid),))
+            prow = cur.fetchone()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            continue
+        if not prow:
+            continue
+        pname, have_container, have_port = prow
+        if have_container and have_port:
+            continue  # runtime already registered: backfill never overwrites
+        port = container_host_port(name, run=run)
+        url = None
+        if port:
+            try:
+                url = apply_alias(pname, task_id, port)
+            except Exception:
+                url = None
+        cur.execute("UPDATE products SET deploy_container=%s, deploy_port=%s, "
+                    "deploy_url=%s, deploy_task_id=%s WHERE id=%s",
+                    (name, port, url, task_id, int(pid)))
+        adopted.append({"product_id": int(pid), "name": pname, "container": name,
+                        "port": port, "url": url, "task_id": task_id,
+                        "state": state})
+    try:
+        conn.commit()
+    except Exception:
+        pass
+    cur.close()
+    return adopted
+
+
+def product_runtime(conn, pid, run=None):
+    """{container, status, url, port, ...} for one product, or None when the
+    product does not exist."""
+    ensure_schema(conn)
+    cur = conn.cursor()
+    cur.execute("SELECT name, deploy_container, deploy_port, deploy_url, "
+                "deploy_task_id FROM products WHERE id=%s", (int(pid),))
+    row = cur.fetchone()
+    cur.close()
+    if not row:
+        return None
+    name, container, port, url, task_id = row
+    return {"product_id": int(pid), "name": name or "",
+            "container": container or "", "port": port,
+            "url": url or "", "task_id": task_id or "",
+            "status": container_status(container, run=run) if container else "none"}
+
+
+def product_runtimes(conn, run=None):
+    """Rows for the 'Продукты' section: every product with its live runtime."""
+    ensure_schema(conn)
+    cur = conn.cursor()
+    cur.execute("SELECT id, name, deploy_container, deploy_port, deploy_url, "
+                "deploy_task_id FROM products ORDER BY id")
+    rows = cur.fetchall()
+    cur.close()
+    out = []
+    for pid, name, container, port, url, task_id in rows:
+        title = ""
+        if task_id:
+            title = task_titles(conn, [task_id]).get(str(task_id), "")
+        out.append({"product_id": pid, "name": name or "",
+                    "container": container or "", "port": port,
+                    "url": url or "", "task_id": task_id or "",
+                    "task_title": title,
+                    "status": container_status(container, run=run) if container else "none"})
+    return out
+
+
+def stop_non_product_deployments(conn, run=None):
+    """Stop running deploy-task-* containers that are NOT registered product
+    runtimes. test-* containers are never touched. Returns stopped names."""
+    run = run or _docker
+    keep = product_containers(conn)
+    stopped = []
+    try:
+        ps = run(["docker", "ps", "--filter", f"name={DEPLOY_PREFIX}",
+                  "--format", "{{.Names}}"])
+    except Exception:
+        return stopped
+    if getattr(ps, "returncode", 1) != 0:
+        return stopped
+    for line in (getattr(ps, "stdout", "") or "").splitlines():
+        name = line.strip()
+        if not name.lower().startswith(DEPLOY_PREFIX):
+            continue
+        if name.lower() in keep or is_test_container(name):
+            continue
+        ok, _ = control_container(name, "stop", run=run)
+        if ok:
+            stopped.append(name)
+    return stopped

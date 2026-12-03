@@ -74,6 +74,12 @@ def _sql(conn):
     # coder. work_url = where branches/PRs go (usually the GitHub repo we run
     # from); mirror_url stays as the legacy .187 copy.
     cur.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS work_url text")
+    # product runtime registry (Deployments tab rework): which container/port/
+    # URL currently serves the product. Same idempotent ALTER convention as
+    # product_deploy.ensure_schema - whichever module runs first creates them.
+    cur.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS deploy_container text")
+    cur.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS deploy_port integer")
+    cur.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS deploy_url text")
     conn.commit()
 
 
