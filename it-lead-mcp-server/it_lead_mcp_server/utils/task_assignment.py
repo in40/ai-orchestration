@@ -11,6 +11,7 @@ following proper MCP architecture - NOT direct database access.
 from pathlib import Path
 import json
 import os
+import shlex
 import time
 import tempfile
 import traceback
@@ -51,6 +52,245 @@ from .env_helpers import results_repo_url
 from ..utils.titles import human_title
 
 _BASE_DIR = os.environ.get("BASE_DIR") or str(Path(__file__).resolve().parents[3])
+
+
+# --------------------------------------------------------------------------
+# Run-contract gate
+#
+# The planning agent (opencode-agents/contract-planner.md) returns a JSON
+# contract {install, run, cwd, ...} which is cached in /tmp/qa-contracts/<task>.json
+# and then executed AS IS. A contract that names a path which does not exist,
+# sweeps a whole legacy test directory, or forgets a dependency the tests import
+# makes a perfectly valid coder artifact fail - and the coder used to be sent to
+# rewrite code that was never broken. Everything below decides, BEFORE anyone is
+# blamed, whether the CONTRACT is at fault rather than the code.
+# --------------------------------------------------------------------------
+
+# Auto-replans of a broken contract. Beyond this the planner is out of chances
+# and the task goes to needs_revision with an honest reason - not to a rework.
+MAX_CONTRACT_REPLANS = 2
+
+# Reference lines that mean "the contract is broken", not "the code is broken".
+CONTRACT_BUG_MARKERS = (
+    "file or directory not found",   # pytest usage error (exit 2)
+    "no tests ran",                  # pytest exit 5: nothing was collected
+    "exit code 2",                   # usage error from the runner itself
+    "modulenotfounderror",           # install did not provide what tests import
+    "importerror: no module named",
+)
+
+# A test that was collected and then failed: the contract did its job here, so
+# whatever went wrong belongs to the coder, not to the planner.
+_REAL_TEST_FAILURE = re.compile(
+    r"(?:^|\n)\s*(?:FAILED|ERROR)\s+\S+[^\n]*assert|AssertionError", re.I)
+
+# Tokens of a run command that are never artifact paths.
+_RUN_NOISE = {"python", "python3", "pytest", "bash", "sh", "zsh", "node", "npm",
+              "npx", "make", "pip", "pip3", "uv", "poetry", "cargo", "go", "java"}
+
+_PATH_SUFFIXES = (".py", ".sh", ".js", ".ts", ".json", ".txt", ".cfg", ".ini",
+                  ".yaml", ".yml", ".toml", ".md", ".html")
+
+
+def contract_bug_reason(text):
+    """Why this install/run output blames the CONTRACT, or '' when it does not.
+
+    'file or directory not found' / 'no tests ran' / ModuleNotFoundError mean the
+    run never reached a single test of the task: re-running the same code against
+    the same contract cannot help. A failing assertion is the opposite: the
+    contract worked and the code is wrong, so the coder must get it."""
+    t = str(text or "")
+    if not t.strip():
+        return ""
+    if _REAL_TEST_FAILURE.search(t):
+        return ""
+    low = t.lower()
+    for marker in CONTRACT_BUG_MARKERS:
+        if marker in low:
+            return marker
+    return ""
+
+
+def is_contract_bug(text):
+    """True when the output is a contract bug (see contract_bug_reason)."""
+    return bool(contract_bug_reason(text))
+
+
+def run_path_tokens(run):
+    """Artifact-path arguments of a shell command (test files/dirs, scripts).
+
+    Flags, interpreters and bare words are dropped: only things that name a file
+    or a directory inside the artifact tree are returned, because those are the
+    only parts of a contract that can point at something missing."""
+    run = str(run or "")
+    if not run.strip():
+        return []
+    try:
+        toks = shlex.split(run)
+    except ValueError:
+        toks = run.split()
+    out = []
+    for t in toks:
+        if not t or t.startswith("-") or t in _RUN_NOISE:
+            continue
+        if "/" in t or t.lower().endswith(_PATH_SUFFIXES):
+            out.append(t)
+    return out
+
+
+def _path_known(rel, root=None, files=None):
+    """Does `rel` exist in the artifact tree (on disk, or in the known set)?"""
+    rel = str(rel or "").lstrip("./").rstrip("/")
+    if not rel:
+        return True
+    if files is not None:
+        if rel in files:
+            return True
+        pref = rel + "/"
+        if any(str(f).startswith(pref) for f in files):
+            return True
+    if root:
+        try:
+            if os.path.exists(os.path.join(root, rel)):
+                return True
+        except OSError:
+            return False
+    if files is None and not root:
+        return True  # nothing to check against: fail open, the probe decides
+    return False
+
+
+def validate_contract_paths(contract, root=None, files=None):
+    """Static pre-flight: cwd and every path `run` points at must exist inside
+    the artifact root. Returns a list of problems ([] = paths are plausible).
+
+    Catches the bare-name defect (run='pytest test_foo.py' when the file lives
+    in a tests/ directory) before a single container is started."""
+    problems = []
+    if not isinstance(contract, dict):
+        return ["контракт не JSON-объект"]
+    cwd = str(contract.get("cwd") or "").strip()
+    if cwd and not _path_known(cwd, root, files):
+        problems.append(f"cwd='{cwd}' не существует в дереве артефакта")
+    base = cwd.rstrip("/") + "/" if cwd else ""
+    for tok in run_path_tokens(contract.get("run")):
+        rel = tok.lstrip("./")
+        candidates = [rel]
+        if base:
+            candidates.append(base + rel)
+        # a path written from the artifact root while cwd points elsewhere is
+        # still fine, so both spellings are tried before calling it missing
+        if not any(_path_known(c, root, files) for c in candidates):
+            problems.append(f"run ссылается на несуществующий путь '{tok}'")
+    return problems
+
+
+def default_contract_runner(cmd, cwd=None):
+    """Run a cheap probe command; returns (exit_code, combined_output).
+
+    'python' is resolved to THIS interpreter: the probe must collect the
+    artifact's tests with a pytest that exists, not with a name that may be
+    missing from a sandbox PATH."""
+    import subprocess
+    import sys
+    if isinstance(cmd, (list, tuple)) and cmd and str(cmd[0]) in ("python", "python3"):
+        cmd = [sys.executable] + list(cmd[1:])
+    try:
+        p = subprocess.run(cmd, cwd=cwd or None, shell=isinstance(cmd, str),
+                           capture_output=True, text=True, timeout=120)
+        return p.returncode, ((p.stdout or "") + (p.stderr or ""))
+    except subprocess.TimeoutExpired:
+        return 124, "probe timeout 120s"
+    except Exception as e:  # a probe that cannot start is not a passed probe
+        return 127, str(e)
+
+
+def collect_probe_command(contract):
+    """The cheap trial-build for a contract, or None when there is nothing to
+    collect: `python -m pytest --collect-only -q <targets>` for a pytest-like
+    run, `bash -n <script>` for a shell-script run."""
+    run = str((contract or {}).get("run") or "").strip()
+    if not run:
+        return None
+    if "pytest" in run.lower():
+        return ["python", "-m", "pytest", "--collect-only", "-q"] + run_path_tokens(run)
+    for t in run_path_tokens(run):
+        if t.endswith(".sh"):
+            return ["bash", "-n", t]
+    return None
+
+
+def contract_collect_probe(contract, root=None, runner=None):
+    """Trial collection of the contract in the same sandbox as the real run.
+
+    Returns (ok, reason). exit 2/3, 'file or directory not found', 'no tests
+    ran' or ModuleNotFoundError all mean the contract cannot drive this tree.
+    Needs a real artifact root: without one there is nothing to collect, and
+    collecting the caller's own tree would be worse than not checking."""
+    if not root:
+        return True, ""
+    cmd = collect_probe_command(contract)
+    if not cmd:
+        return True, ""
+    cwd = str((contract or {}).get("cwd") or "").strip()
+    where = os.path.join(root, cwd) if root and cwd else (root or cwd or None)
+    run = runner or default_contract_runner
+    try:
+        exit_code, out = run(cmd, where)
+    except Exception as e:
+        return False, f"пробный сбор не запустился: {str(e)[:160]}"
+    text = str(out or "")
+    if exit_code in (2, 3):
+        return False, contract_bug_reason(text) or f"сбор вернул exit {exit_code}"
+    reason = contract_bug_reason(text)
+    if reason:
+        return False, reason
+    return True, ""
+
+
+def validate_run_contract(contract, root=None, files=None, runner=None, probe=True):
+    """Full pre-flight of a contract before it is allowed to judge a coder:
+    static path check, then the cheap collect-only trial.
+
+    Returns {'valid': bool, 'reason': str}. Never touches docker or a real
+    pytest when `runner` is injected, so it is safe in unit tests."""
+    if not isinstance(contract, dict) or not contract:
+        return {"valid": False, "reason": "контракт пуст или не JSON-объект"}
+    problems = validate_contract_paths(contract, root=root, files=files)
+    if problems:
+        return {"valid": False, "reason": "; ".join(problems[:3])}
+    if probe:
+        ok, reason = contract_collect_probe(contract, root=root, runner=runner)
+        if not ok:
+            return {"valid": False, "reason": reason or "пробный сбор не прошёл"}
+    return {"valid": True, "reason": ""}
+
+
+def manifest_test_files(file_manifest):
+    """test_*.py paths a task's own manifest created or changed.
+
+    This is the scope the contract must aim at: the task's tests, not the whole
+    repository (legacy suites that need root or network must not sink a task)."""
+    out = []
+    for entry in file_manifest or []:
+        path = entry.get("path") if isinstance(entry, dict) else entry
+        path = str(path or "").strip()
+        if not path:
+            continue
+        name = path.rsplit("/", 1)[-1]
+        if name.startswith("test_") and name.endswith(".py") and path not in out:
+            out.append(path)
+    return out
+
+
+def contract_scope_hint(file_manifest):
+    """The line handed to the planner telling it which tests to aim `run` at."""
+    tests = manifest_test_files(file_manifest)
+    if tests:
+        return ("ТЕСТЫ ЭТОЙ ЗАДАЧИ (целись run ровно на них, через каталог, "
+                "а не на весь репозиторий): " + ", ".join(tests[:12]))
+    return ("В манифесте задачи нет тестовых файлов: НЕ запускай весь каталог "
+            "и чужие легаси-тесты - выбери ближайший релевантный набор.")
 
 
 class TaskAssignmentManager:
@@ -536,6 +776,97 @@ class TaskAssignmentManager:
         except OSError:
             pass
 
+    def _contract_preflight(self, qa_info, file_manifest=None, root=None, runner=None):
+        """Trial-build the contract a QA gate just returned, before it is allowed
+        to blame the coder (see the run-contract gate at the top of this module).
+
+        Returns {'valid': bool, 'reason': str}. A gate that never produced a
+        contract cannot be judged here: it passes through untouched."""
+        smoke = (qa_info or {}).get("smoke_run") if isinstance(qa_info, dict) else None
+        contract = (smoke or {}).get("contract") if isinstance(smoke, dict) else None
+        if not isinstance(contract, dict) or not contract:
+            return {"valid": True, "reason": ""}
+        files = {str(e.get("path")) for e in (file_manifest or [])
+                 if isinstance(e, dict) and e.get("path")} or None
+        return validate_run_contract(contract, root=root, files=files, runner=runner)
+
+    def _replan_contract(self, task_id, git_url, qa_info, reason, answers_text="",
+                         file_manifest=None, limit=MAX_CONTRACT_REPLANS):
+        """Auto-replan a broken contract INSTEAD of sending the coder to rewrite
+        code that was never wrong.
+
+        Drops /tmp/qa-contracts/<task>.json, re-invokes the planning agent with
+        the last error line as the hint, and re-runs the gate. At most `limit`
+        replans; when they are spent the task is the planner's problem, not the
+        coder's. Returns (qa_ok, qa_info, replans_used, exhausted)."""
+        replans = 0
+        while replans < limit:
+            text = self._qa_gate_text(qa_info)
+            last = self._last_error_line(text)
+            replans += 1
+            self._invalidate_qa_contract(task_id)
+            self._log_activity(
+                task_id, "contract_replanned", agent="it-lead",
+                detail=f"переплан #{replans}/{limit}: контракт негоден ({reason}); "
+                       f"последняя строка ошибки: {last[:200] or 'нет'}")
+            print(f"♻️ {task_id}: contract bug ({reason}) -> replan {replans}/{limit}",
+                  flush=True)
+            hint = ((answers_text + "\n\n") if answers_text else "") + (
+                "ПРОШЛЫЙ КОНТРАКТ БЫЛ НЕВАЛИДЕН (баг контракта, а не кода): " + reason
+                + ("\nПоследняя строка ошибки: " + last if last else "")
+                + "\nВерни ДРУГОЙ контракт. run и cwd — только существующие пути "
+                  "относительно корня артефакта, обязательно с каталогом; голые "
+                  "имена файлов недопустимы. install обязан поставить всё, что "
+                  "импортируют запускаемые тесты."
+                + "\n" + contract_scope_hint(file_manifest))
+            qa_ok, qa_info = self._run_qa_gate(task_id, git_url, task_id,
+                                               answers_text=hint,
+                                               file_manifest=file_manifest)
+            if qa_ok:
+                return qa_ok, qa_info, replans, False
+            check = self._contract_preflight(qa_info, file_manifest)
+            reason = contract_bug_reason(self._qa_gate_text(qa_info)) \
+                or ("" if check.get("valid") else check.get("reason")) \
+                or ""
+            if not reason:
+                # the new contract is fine and the suite really failed: from here
+                # on it IS the coder's problem, hand it back untouched
+                return qa_ok, qa_info, replans, False
+        self._log_activity(
+            task_id, "contract_invalid", agent="it-lead",
+            detail=f"контракт невалиден, планировщик не смог за {limit} "
+                   f"переплан(ов): {reason}")
+        return False, qa_info, replans, True
+
+    @staticmethod
+    def _qa_gate_text(info):
+        """Everything a QA gate said about a failure, as one string to scan."""
+        info = info if isinstance(info, dict) else {}
+        parts = []
+        va = info.get("validate_artifact") or {}
+        if isinstance(va, dict) and va.get("errors"):
+            parts.append(" ".join(str(e) for e in va["errors"]))
+        smoke = info.get("smoke_run") or {}
+        if isinstance(smoke, dict):
+            for k in ("errors", "output", "stderr", "stdout"):
+                v = smoke.get(k)
+                if v:
+                    parts.append(v if isinstance(v, str)
+                                 else json.dumps(v, ensure_ascii=False))
+        return "\n".join(str(p) for p in parts)
+
+    @staticmethod
+    def _last_error_line(text):
+        """The last line that actually reads like an error - what the planner
+        needs to see to stop repeating the same mistake."""
+        lines = [l.strip() for l in str(text or "").splitlines() if l.strip()]
+        for l in reversed(lines):
+            low = l.lower()
+            if ("error" in low or "not found" in low or "no tests ran" in low
+                    or low.startswith("e.") or "exception" in low):
+                return l[:300]
+        return lines[-1][:300] if lines else ""
+
     @staticmethod
     def _qa_fail_brief(info, limit=1200):
         """A gate verdict that fits the activity feed WITHOUT hiding the reason.
@@ -576,13 +907,15 @@ class TaskAssignmentManager:
         return (txt[:limit]) if txt else json.dumps(info, ensure_ascii=False)[:limit]
 
     def _run_qa_gate(self, task_id: str, git_url: str, async_task_id: str,
-                     answers_text: str = ""):
+                     answers_text: str = "", file_manifest=None, root=None):
         """Run QA validate_artifact + smoke_run on a coder artifact.
 
         Returns (passed, info). Fails open (passed=True) when QA is
         unreachable so a missing QA server never blocks delivery.
         answers_text: requestor's clarification answers, forwarded to the
         contract planner so it stops asking for known config.
+        file_manifest: the task's own files - the pre-run contract check uses
+        them as the set of paths that are known to exist in the artifact.
         """
         try:
             services = self.mcp_registry_client.list_services(use_cache=False)
@@ -617,6 +950,42 @@ class TaskAssignmentManager:
                      + str(_md["sample_passport"]))
         except Exception:
             pass
+        # Trial build BEFORE the race. smoke_run plans this contract anyway and
+        # QA caches it, so asking for it here costs nothing extra and buys a
+        # cheap static check: a contract naming a path that does not exist in the
+        # artifact tree is refused without installing anything or running a
+        # single test, and the verdict says 'contract', not 'coder'.
+        try:
+            cr = requests.post(qa_endpoint, json={
+                "jsonrpc": "2.0", "id": f"precheck-{task_id}", "method": "tools/call",
+                "params": {"name": "plan_run_contract",
+                           "arguments": {"task_id": async_task_id, "git_url": git_url,
+                                         "requestor_answers": answers_text}}},
+                timeout=300)
+            out = cr.json().get("result", {})
+            if isinstance(out, dict) and isinstance(out.get("result"), dict):
+                out = out["result"]
+            planned = (out or {}).get("contract") if isinstance(out, dict) else None
+        except Exception as e:
+            # a pre-check that cannot run must not block the gate: smoke_run
+            # plans the contract itself and will report its own verdict
+            self._log_activity(task_id, "contract_precheck", agent="it-lead",
+                               detail=f"пропущен: {str(e)[:120]}")
+            planned = None
+        if isinstance(planned, dict) and planned and not planned.get("need_info"):
+            known = {str(e.get("path")) for e in (file_manifest or [])
+                     if isinstance(e, dict) and e.get("path")} or None
+            verdict = validate_run_contract(planned, root=root, files=known)
+            self._log_activity(
+                task_id, "contract_precheck", agent="it-lead",
+                detail=("годен" if verdict.get("valid")
+                        else f"негоден: {verdict.get('reason')}"))
+            if not verdict.get("valid"):
+                return False, {"smoke_run": {
+                    "passed": False, "stage": "contract",
+                    "errors": [f"контракт не прошёл пробную проверку: "
+                               f"{verdict.get('reason')}"],
+                    "contract": planned}}
         for tool in ("validate_artifact", "smoke_run"):
             try:
                 # 120s was too tight: smoke_run boots the artifact and drives it,
@@ -3025,8 +3394,14 @@ class TaskAssignmentManager:
                      "\"python -m pytest -q <каталог тестов из дерева>\". Не "
                      "запускать серверы и не делать HTTP-healthcheck: приёмка "
                      "такой задачи - её собственный pytest.")
+        # Scope the planner on THIS task's tests: pointed at a whole legacy
+        # directory, the contract judges the coder on suites the task never
+        # touched, and their old failures read like a phantom rework.
+        _scope = contract_scope_hint(file_manifest)
+        _hint = f"{_hint}\n{_scope}" if _hint else _scope
         qa_ok, qa_info = self._run_qa_gate(task_id, git_url, task_id,
-                                           answers_text=_hint)
+                                           answers_text=_hint,
+                                           file_manifest=file_manifest)
         # QA-side clarification: the contract planner could not decide how to
         # run/test this artifact without requestor input (backend URL, creds,
         # test target). Pause THIS thread, wait for answers, re-plan the
@@ -3044,7 +3419,7 @@ class TaskAssignmentManager:
                 qa_ok, qa_info = self._run_qa_gate(
                     task_id, git_url, task_id,
                     answers_text=((_hint + "\n\n") if _hint else "")
-                    + self._answers_text(task_id))
+                    + self._answers_text(task_id), file_manifest=file_manifest)
             if added:
                 self._update_task_status(
                     task_id, "awaiting_input",
@@ -3062,7 +3437,8 @@ class TaskAssignmentManager:
                 qa_ok, qa_info = self._run_qa_gate(task_id, git_url, task_id,
                                                    answers_text=(
                                                        (_hint + "\n\n") if _hint else "")
-                                                       + self._answers_text(task_id))
+                                                       + self._answers_text(task_id),
+                                                   file_manifest=file_manifest)
         # A gate that could not run is not a gate that passed: the fail-open
         # branch returns ok=True, and logging that as "PASS" right after a
         # "SKIPPED fail-open" line is exactly the silent degradation we are
@@ -3073,6 +3449,29 @@ class TaskAssignmentManager:
             _qa_detail = ("PASS" if qa_ok
                           else "FAIL: " + self._qa_fail_brief(qa_info))
         self._log_activity(task_id, "qa_gate", agent="qa-engineer", detail=_qa_detail)
+        # A failed gate has two very different causes. If the run contract is
+        # what is broken (bad path, nothing collected, missing dependency) the
+        # coder's code was never judged: re-plan the contract instead of sending
+        # a working implementation off to rewrite itself.
+        if not qa_ok:
+            _chk = self._contract_preflight(qa_info, file_manifest)
+            _reason = contract_bug_reason(self._qa_gate_text(qa_info)) \
+                or ("" if _chk.get("valid") else _chk["reason"])
+            if _reason:
+                qa_ok, qa_info, _used, _spent = self._replan_contract(
+                    task_id, git_url, qa_info, _reason, answers_text=_hint,
+                    file_manifest=file_manifest)
+                if _spent:
+                    self._update_task_status(
+                        task_id, "needs_revision",
+                        f"контракт невалиден, планировщик не смог ({_reason}); "
+                        "код не переписывался: провал относится на контракт")
+                    return
+                if not qa_ok:
+                    self._log_activity(
+                        task_id, "qa_gate", agent="qa-engineer",
+                        detail="FAIL после переплана контракта: "
+                               + self._qa_fail_brief(qa_info))
         if not qa_ok:
             qa_ok, qa_info = self._repair_and_recheck(
                 task_id, task_description, file_manifest, coder_endpoint,

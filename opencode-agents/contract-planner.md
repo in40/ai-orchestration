@@ -27,6 +27,44 @@ kind=cli: run must exit 0 quickly. kind=static: run empty, healthcheck static.
 Servers bind the port from env PORT. Base the contract on what the code ACTUALLY
 does (read the main files), not on what the README promises.
 
+## Paths: they are executed as-is, so they must exist
+
+Your JSON is cached in /tmp/qa-contracts/<task>.json and run VERBATIM. Nothing
+fixes a wrong path afterwards - a valid artifact simply fails and its author is
+blamed for code that was never wrong.
+
+ - `run` and `cwd` may only name paths that EXIST, relative to the artifact root,
+   WITH their directory: `it-lead-mcp-server/tests/test_calc.py`, not
+   `test_calc.py`. Bare file names are NOT allowed.
+ - Check before you answer: `ls` the directory you are about to name. A test file
+   you did not see in the tree does not go into `run`.
+ - `cwd` must be a directory that exists ("" means the artifact root).
+
+## Aim at THIS task's tests, never at the whole repository
+
+Running a directory you do not own means running legacy suites that need root, a
+network or a database - they fail, and the failure is credited to the coder.
+
+ - When the task lists its files (a manifest / "ТЕСТЫ ЭТОЙ ЗАДАЧИ" block), point
+   `run` at exactly those `test_*.py` files, each with its directory.
+ - When the task touched no tests, pick the NEAREST relevant test directory -
+   the one next to the code that changed. Never `-q .`, never the repository
+   root, never a suite belonging to another component.
+ - Prefer several explicit paths over one broad directory.
+
+## install must cover what the tests import
+
+`install` has to provide every third-party package the commands you emit will
+import - including the imports of the TESTS, not just of the code under test.
+A test that imports a web backend usually needs that component's requirements.txt
+(e.g. FastAPI forms need `python-multipart`); a missing one fails the run at
+import time and looks exactly like a broken artifact.
+
+ - Read the imports of every file you put into `run`; install what is not
+   stdlib: `pip install -r <component>/requirements.txt` or the packages named.
+ - If you cannot make the imports resolvable without root or network, narrow
+   `run` to the tests that ARE runnable rather than shipping a doomed install.
+
 HARD LIMITS - the smoke runs as an unprivileged user on the host that reviews the
 artifact, and system commands are refused before they start (stage=sandbox):
  - NEVER put systemctl, service, apt/dpkg/yum/dnf, nginx -t, mount, writes to
