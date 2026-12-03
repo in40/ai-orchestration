@@ -289,6 +289,48 @@ ssh-зеркало `.187`.
   `required_env jsonb`.
 - Тесты: `it-lead-mcp-server/tests/test_products_github.py` (github/ssh/psycopg
   мокаются). Прогон: `python -m pytest it-lead-mcp-server/tests -q`.
+## Watchdog не режет ожидающих слота (`queued_slot`)
+
+Постмортем flux2-деплоя: задача простояла 13 мин в `queued_slot` (слот занят) и
+была убрана stall-watchdog за «тишину» (`watchdog_kill`), а перезапуск не
+состоялся — воркспейса ещё нет (`nothing to restart from`). Очередь — это норма
+ожидания, а не зависание: у задачи нет ни `agent_step`, ни воркспейса. PR #36
+починил только slot-starved путь; здесь починен stall-путь
+(`it_lead_mcp_server/utils/task_assignment.py`).
+
+1. **Ранний выход `None`.** `_stall_kill_decision` (сигнатура не менялась:
+   `status, md, now, last_step_ts, ws_newest_ts, kill_min=None`) сначала зовёт
+   `_build_not_started(md, last_step_ts, ws_newest_ts)` и возвращает `None` —
+   такую задачу watchdog не убивает никогда, сколько бы она ни ждала. Признаки
+   «сборка не начиналась» (достаточно одного): в activity нет ни одного события
+   `build_project`/`build_resumed`/`rework_*` **после** последнего
+   `restarted`/`assign`, либо переданный `last_step_ts` пуст/`None` и воркспейс
+   отсутствует (`ws_newest_ts is None`). Без activity-лога решение остаётся
+   прежним (два сигнала) — регресс #29 сохранён.
+2. **Наблюдаемость очереди.** Задача в очереди дольше 30 мин получает событие
+   `slot_waiting` раз в `SLOT_WAIT_LOG_SECONDS` (1800 с, не спам) — и в цикле
+   ожидания слота (`_slot_wait_for_turn`), и в витке watchdog'а
+   (`_slot_wait_visible`, маркер `metadata.slot_waiting_at`). Тишина видна, но
+   не наказывается; задачи, ждущие человека (`pending_permission`,
+   pending-уточнения), не получают и этого.
+3. **Тюнинг и герметичность тестов.** Пороги читаются из env при вызове:
+   `STALL_KILL_MINUTES` (10), `SLOT_STARVE_SECONDS` (900),
+   `SLOT_WAIT_LOG_SECONDS` (1800). На проде хост экспортирует свои значения
+   (например `STALL_KILL_MINUTES=240`), поэтому `test_stall_watchdog_kill.py` и
+   `test_stall_watchdog_queued.py` фикстурами пинят дефолты — набор даёт один и
+   тот же вердикт там, где бы его ни прогнали.
+4. **Зависимость web-ui backend.** `POST /api/tasks/{id}/attachments`
+   (`UploadFile = File(...)`) требует `python-multipart` — он был установлен на
+   хосте, но отсутствовал в `it-lead-mcp-server/requirements.txt`, поэтому
+   чистая установка из requirements не поднимала backend и 4 теста падали на
+   сборе. Пин добавлен (`python-multipart==0.0.22`).
+
+Тесты: `it-lead-mcp-server/tests/test_stall_watchdog_queued.py` (queued + 60 мин
+тишины → `None`; queued + pending clarification → `None`; нет шагов и нет
+воркспейса → `None`; начатая сборка с тишиной → `kill`; `give_up` после 2
+киллов; `slot_waiting` раз в интервал, не спам) и
+`it-lead-mcp-server/tests/test_stall_watchdog_kill.py` (регресс #29).
+Прогон: `python -m pytest it-lead-mcp-server/tests -q`.
 
 ## Visual assets
 

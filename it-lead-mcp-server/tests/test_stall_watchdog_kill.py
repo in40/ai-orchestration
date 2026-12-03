@@ -14,6 +14,16 @@ from it_lead_mcp_server.utils.task_assignment import (  # noqa: E402
 M = 60.0
 
 
+@pytest.fixture(autouse=True)
+def _default_stall_threshold(monkeypatch):
+    """Hermeticity: STALL_KILL_MINUTES is an ops knob read at call time, and
+    the deploy host exports it (e.g. 240 on the flux2 box). The rule under
+    test here is the documented default (10 min), so pin it - otherwise the
+    suite passes or fails depending on where it is run. Tests that exercise
+    the knob itself set their own value and are unaffected."""
+    monkeypatch.delenv("STALL_KILL_MINUTES", raising=False)
+
+
 def _dec(status="in_progress", md=None, steps_min_ago=30, ws_min_ago=30,
          now=None, kill_min=None):
     """steps_min_ago / ws_min_ago: minutes since the last signal;
