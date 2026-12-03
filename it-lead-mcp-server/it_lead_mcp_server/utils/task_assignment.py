@@ -30,6 +30,127 @@ except ValueError:
     PIPELINE_SLOTS = 2
 _PIPELINE_SEM = threading.BoundedSemaphore(PIPELINE_SLOTS)
 
+# Starved timer: how long a task may wait for a slot before it is declared
+# dead - and ONLY for tasks whose work already started (a build_project/rework
+# step in the activity: that run hung and the wait is a real loss). A task
+# that merely waits for a slot has lost nothing and waits without a limit; it
+# logs 'slot_waiting' every SLOT_WAIT_LOG_SECONDS for observability. Read at
+# call time so tests and ops can tune them.
+SLOT_STARVE_SECONDS = float(os.environ.get("SLOT_STARVE_SECONDS", "900") or 900)
+SLOT_WAIT_LOG_SECONDS = float(os.environ.get("SLOT_WAIT_LOG_SECONDS", "1800") or 1800)
+SLOT_POLL_SECONDS = float(os.environ.get("SLOT_POLL_SECONDS", "60") or 60)
+
+
+class SlotSuperseded(RuntimeError):
+    """A queued run was replaced by a newer submission/restart of the same
+    task: the stale waiter must exit quietly - the new run owns the task."""
+
+
+# --- FIFO slot queue helpers (module-level: they must work on any object
+# that borrows _task_slot, like the slot tests' mock managers) ---------------
+def _slot_cond(mgr):
+    """Lazily created FIFO wait queue (condition + ordered waiter list)."""
+    cond = getattr(mgr, "_slot_qcond", None)
+    if cond is None:
+        cond = mgr._slot_qcond = threading.Condition(threading.Lock())
+        mgr._slot_q = []
+    return cond
+
+
+def _slot_head_locked(mgr):
+    """First live waiter; caller holds the condition lock. Purges leading
+    superseded entries so a dead waiter cannot block the whole queue."""
+    q = getattr(mgr, "_slot_q", [])
+    while q and q[0].get("superseded"):
+        q.pop(0)
+    return q[0] if q else None
+
+
+def _slot_drop(mgr, entry):
+    cond = _slot_cond(mgr)
+    with cond:
+        if entry in mgr._slot_q:
+            mgr._slot_q.remove(entry)
+        cond.notify_all()  # the head may have changed
+
+
+def _slot_wake(mgr):
+    """A permit was returned: let the head waiter pick it up."""
+    cond = getattr(mgr, "_slot_qcond", None)
+    if cond is None:
+        return
+    with cond:
+        cond.notify_all()
+
+
+def _slot_work_started(mgr, task_id):
+    """True if the task already had a build/rework step: work was in
+    progress and hung, so the starved timer applies to its slot wait.
+    A task that never started a build only waits - it waits without a
+    limit. Any doubt (no storage, unreadable log) counts as 'not
+    started': waiting is the safe error, starving is not."""
+    try:
+        acts = mgr.task_storage.get_task_activity(task_id) \
+            if mgr.task_storage else []
+    except Exception:
+        return False
+    started = {"build_project", "build_resumed", "rework_requested",
+               "rework_in_progress", "rework_started"}
+    for a in acts or []:
+        ev = a.get("event") if isinstance(a, dict) else str(a)
+        if ev in started:
+            return True
+    return False
+
+
+def _slot_wait_for_turn(mgr, task_id, entry):
+    """Block until this entry is at the head of the FIFO queue and has
+    taken a permit. The 'queued' status and the queued_slot event say
+    honestly why the task waits."""
+    cond = _slot_cond(mgr)
+    with cond:
+        pos = sum(1 for e in mgr._slot_q if not e.get("superseded"))
+    mgr._update_task_status(
+        task_id, "queued",
+        f"ждёт слот: одновременно выполняется не более {PIPELINE_SLOTS} "
+        f"(MAX_CONCURRENT_TASKS)")
+    mgr._log_activity(task_id, "queued_slot", agent="it-lead",
+                      detail=f"активных уже {PIPELINE_SLOTS} - жду освобождения "
+                             f"(позиция в очереди: {max(pos, 1)})")
+    work_started = None
+    last_wait_log = 0.0
+    while True:
+        with cond:
+            if entry.get("superseded"):
+                raise SlotSuperseded(
+                    f"{task_id}: место в очереди слотов занято более новой подачей")
+            if _slot_head_locked(mgr) is entry and \
+                    _PIPELINE_SEM.acquire(blocking=False):
+                if entry in mgr._slot_q:
+                    mgr._slot_q.remove(entry)
+                return
+            cond.wait(timeout=SLOT_POLL_SECONDS)
+        waited = time.time() - entry["t0"]
+        if work_started is None:
+            work_started = _slot_work_started(mgr, task_id)
+        if work_started and waited > SLOT_STARVE_SECONDS:
+            mgr._log_activity(
+                task_id, "slot_starved", agent="it-lead",
+                detail=f"слот не освободился за {int(waited // 60)} мин - "
+                       "владелец, похоже, мёртв; задача возвращена в "
+                       "needs_revision, перезапусти её")
+            mgr._update_task_status(
+                task_id, "needs_revision",
+                f"не получила слот за {int(waited // 60)} мин")
+            raise RuntimeError("pipeline slot starved")
+        if not work_started and waited - last_wait_log >= SLOT_WAIT_LOG_SECONDS:
+            last_wait_log = waited
+            mgr._log_activity(
+                task_id, "slot_waiting", agent="it-lead",
+                detail=f"ждёт слота {int(waited)} с - сборка ещё не "
+                       "начиналась, ничего не потеряно, жду без ограничения "
+                       "времени")
+
 # Stall watchdog: minutes of total silence (no agent steps AND no workspace
 # file edits) after which a build is declared dead and auto-restarted. Read
 # at call time from the environment (.env), so ops can tune it without a code
@@ -3107,7 +3228,20 @@ class TaskAssignmentManager:
         """One slot per concurrently running task (MAX_CONCURRENT_TASKS).
 
         A task that cannot get a slot waits in status 'queued' - visible, with a
-        reason, and it starts by itself when a slot frees.
+        reason, and it starts by itself when a slot frees. Every entry point
+        (first assign, restart, re-submit, resume) funnels through here, so no
+        path can build in parallel beyond the limit.
+
+        The wait queue is FIFO by enqueue time: a resubmitted task never
+        overtakes one that queued earlier (priority is only a UI hint). A new
+        request for a task that is still queued supersedes the stale waiter,
+        which exits with SlotSuperseded instead of building twice.
+
+        The starved timer (SLOT_STARVE_SECONDS) applies ONLY to tasks whose
+        work already started (a build_project/rework step in the activity):
+        that run hung and the wait is a real loss. A task that just waits for
+        a slot waits without a time limit and logs 'slot_waiting' every
+        SLOT_WAIT_LOG_SECONDS for observability.
 
         Slots are owned by a handle, not by a thread: restarting a task must be
         able to reclaim the slot its previous (now orphaned) run still holds,
@@ -3127,29 +3261,33 @@ class TaskAssignmentManager:
             # is a self-deadlock - the thread waits for a permit it owns.
             yield {"task_id": task_id, "released": True, "reentrant": True}
             return
+        cond = _slot_cond(self)
         handle = {"task_id": task_id, "released": False, "t0": time.time()}
         held.add(task_id)
-        if not _PIPELINE_SEM.acquire(blocking=False):
-            self._update_task_status(
-                task_id, "queued",
-                f"ждёт слот: одновременно выполняется не более {PIPELINE_SLOTS} "
-                f"(MAX_CONCURRENT_TASKS)")
-            self._log_activity(task_id, "queued_slot", agent="it-lead",
-                               detail=f"активных уже {PIPELINE_SLOTS} - жду освобождения")
-            while True:
-                if _PIPELINE_SEM.acquire(timeout=60):
-                    break
-                waited = time.time() - handle["t0"]
-                if waited > 900:
-                    self._log_activity(
-                        task_id, "slot_starved", agent="it-lead",
-                        detail=f"слот не освободился за {int(waited // 60)} мин - "
-                               "владелец, похоже, мёртв; задача возвращена в "
-                               "needs_revision, перезапусти её")
-                    self._update_task_status(
-                        task_id, "needs_revision",
-                        f"не получила слот за {int(waited // 60)} мин")
-                    raise RuntimeError("pipeline slot starved")
+        entry = None
+        with cond:
+            # fast path only while nobody is queued ahead: a free permit must
+            # never be stolen from the head of the FIFO by a late arrival
+            if _slot_head_locked(self) is None and \
+                    _PIPELINE_SEM.acquire(blocking=False):
+                granted = True
+            else:
+                granted = False
+                # re-submission/restart of a task that is still queued: the
+                # new run takes the old waiter's place; the old thread exits
+                for e in list(self._slot_q):
+                    if e["task_id"] == task_id and not e.get("superseded"):
+                        e["superseded"] = True
+                entry = {"task_id": task_id, "t0": time.time(), "superseded": False}
+                self._slot_q.append(entry)
+                cond.notify_all()  # a superseded head must wake and step aside
+        if not granted:
+            try:
+                _slot_wait_for_turn(self, task_id, entry)
+            except BaseException:
+                held.discard(task_id)
+                _slot_drop(self, entry)
+                raise
             self._log_activity(task_id, "slot_granted", agent="it-lead",
                                detail="слот освобождён — продолжаю")
         slots[task_id] = handle
@@ -3163,6 +3301,7 @@ class TaskAssignmentManager:
                 handle["released"] = True
                 _PIPELINE_SEM.release()
             # a reclaimed zombie skips this: reclaim already returned the permit
+            _slot_wake(self)  # whoever freed the permit: let the head take it
 
     def _reclaim_slot(self, task_id):
         """Take the slot away from a previous run of this task (restart/rework).
@@ -3170,7 +3309,8 @@ class TaskAssignmentManager:
         The permit is returned exactly once - here - and the zombie's finally is
         told to skip it (handle marked released). Otherwise the restart queues
         behind its own dead predecessor, or the permit is returned twice and the
-        limit silently inflates."""
+        limit silently inflates. A stale queued waiter of the same task is not
+        touched here: the new run supersedes it when it registers in the queue."""
         handle = getattr(self, "_slots", {}).get(task_id)
         if handle and not handle["released"]:
             handle["released"] = True
@@ -3182,6 +3322,7 @@ class TaskAssignmentManager:
                                           "его слот освобождён, чтобы очередь не встала")
             except Exception:
                 pass
+            _slot_wake(self)
 
     def _with_slot(self, task_id, fn):
         with self._task_slot(task_id):
@@ -4219,12 +4360,14 @@ class TaskAssignmentManager:
 
         # Secondary guard (defense in depth): by this point a legitimate fresh
         # assignment has stored itself as 'submitted'; active states still mean
-        # a concurrent pipeline owns this task.
+        # a concurrent pipeline owns this task. 'queued' counts too: the task
+        # already holds its place in the slot queue, a second pipeline thread
+        # for it would build the same task twice.
         try:
             existing = self.task_storage.get_task(task_id) if self.task_storage else None
             if existing and existing.get("status") in ("in_progress", "review",
                                                        "rework_in_progress",
-                                                       "awaiting_input"):
+                                                       "awaiting_input", "queued"):
                 msg = (f"task {task_id} already has an active pipeline "
                        f"(status={existing.get('status')}); refusing concurrent run")
                 print(f"⛔ {msg}")
@@ -5152,6 +5295,16 @@ class TaskAssignmentManager:
         an auto-recoverable state instead."""
         try:
             fn(*args, **kwargs)
+        except SlotSuperseded as e:
+            # a newer submission/restart of this task took its queue place:
+            # the stale thread exits quietly, the new run owns the status
+            print(f"♻️ pipeline thread superseded for {task_id}", flush=True)
+            try:
+                self._log_activity(task_id, "pipeline_superseded", agent="it-lead",
+                                   detail=str(e)[:200])
+            except Exception:
+                pass
+            return
         except Exception as e:
             tb = traceback.format_exc()
             tail = " | ".join(ln.strip() for ln in tb.strip().splitlines()[-3:])
@@ -5159,6 +5312,10 @@ class TaskAssignmentManager:
             try:
                 self._log_activity(task_id, "pipeline_thread_died", agent="it-lead",
                                    detail=f"{type(e).__name__}: {str(e)[:200]} :: {tail[:400]}")
+                if "pipeline slot starved" in str(e):
+                    # _task_slot already parked the task in needs_revision
+                    # with the honest reason - do not overwrite it
+                    return
                 self._update_task_status(
                     task_id, "needs_revision",
                     f"внутренняя ошибка конвейера: {type(e).__name__}: {str(e)[:160]}",
@@ -6292,9 +6449,6 @@ Please generate the complete, corrected code with proper {metadata.get('language
             return ""
 
     def restart_task(self, task_id: str, from_step: str = "auto") -> Dict[str, Any]:
-        # a restart supersedes the previous run: without this the new run queues
-        # behind the slot its own zombie thread still holds
-        self._reclaim_slot(task_id)
         """Restart a failed/stale task from a sensible step instead of redoing
         everything. from_step:
           auto   - infer from artifacts (git_url/workspace) and last activity
@@ -6302,7 +6456,13 @@ Please generate the complete, corrected code with proper {metadata.get('language
                    else rebuild from the existing artifact tree (rework mode)
           gates  - rerun QA/security/docs on the existing artifact (no build)
           deploy - rerun only the devops deployment of the existing artifact
-        Runs in a background thread; returns immediately with the chosen step."""
+        Runs in a background thread; returns immediately with the chosen step.
+
+        A restart is NOT a slot bypass: it enters the same queued_slot queue as
+        every other pipeline entry point. The slot held by this task's own
+        zombie run is reclaimed only AFTER the restart is accepted - reclaiming
+        before validation used to free a live build's permit on a rejected
+        restart, and two builds then ran at MAX_CONCURRENT_TASKS=1."""
         if not self.task_storage:
             return {"success": False, "error": "no task storage"}
         task_obj = self.task_storage.get_task(task_id)
@@ -6358,7 +6518,12 @@ Please generate the complete, corrected code with proper {metadata.get('language
                     "error": f"cannot restart from {from_step}: task has no "
                              "artifact (git_url) - restart from build instead"}
 
-        self._update_task_status(task_id, "in_progress", f"restarted from {from_step}",
+        # accepted: only now this run supersedes its own zombie predecessor,
+        # then it enters the shared queue honestly ('queued' until a slot is
+        # granted; in_progress is set inside the slot, not before the wait)
+        self._reclaim_slot(task_id)
+        self._update_task_status(task_id, "queued",
+                                 f"restart from {from_step}: жду слот",
                                  metadata={"auto_retry": None}, force=True)
         self._log_activity(task_id, "restarted", agent="it-lead",
                            detail=f"from_step={from_step} git_url={'yes' if git_url else 'no'} "
@@ -6369,6 +6534,8 @@ Please generate the complete, corrected code with proper {metadata.get('language
 
         def _run():
             try:
+                self._update_task_status(task_id, "in_progress",
+                                         f"restarted from {from_step}", force=True)
                 if from_step == "build":
                     if ws.exists():
                         # a resumed workspace carries the tree cloned when the
@@ -6527,8 +6694,11 @@ Please generate the complete, corrected code with proper {metadata.get('language
                 self._update_task_status(task_id, "failed",
                                          f"restart error: {type(e).__name__}: {str(e)[:300]}")
 
-        threading.Thread(target=lambda: self._with_slot(task_id, _run),
-                         daemon=True).start()
+        # guarded so a superseded/starved exit is logged honestly instead of
+        # killing the thread in silence (or marking the task failed)
+        threading.Thread(target=self._guard,
+                         args=(task_id, self._with_slot, task_id, _run),
+                         daemon=True, name=f"restart:{task_id}").start()
         return {"success": True, "task_id": task_id, "restarted_from": from_step,
                 "artifact": bool(git_url), "workspace": ws.exists()}
 
