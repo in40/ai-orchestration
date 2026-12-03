@@ -14,6 +14,8 @@ import axios from 'axios';
 const ClarificationBell = () => {
   const [items, setItems] = useState([]);
   const [notes, setNotes] = useState([]); // notify_done pages (artifact ready)
+  const [envs, setEnvs] = useState([]);   // env_proposal pages (product env)
+  const [envEdit, setEnvEdit] = useState({}); // proposal id -> 'VAR=значение'
   const [digest, setDigest] = useState(null);
   const [proposals, setProposals] = useState([]);
   const [selffix, setSelffix] = useState([]);
@@ -28,6 +30,7 @@ const ClarificationBell = () => {
   const seenDigest = useRef(null);
   const seenSelffix = useRef(null);
   const [anchor, setAnchor] = useState(null);
+  const bellRef = useRef(null);
   const [answering, setAnswering] = useState(null);
   const [draft, setDraft] = useState({});
   const [flags, setFlags] = useState({});
@@ -66,6 +69,7 @@ const ClarificationBell = () => {
       const r = await axios.get('/api/clarifications/pending');
       setItems(r.data.clarifications || []);
       setNotes(r.data.notifications || []);
+      setEnvs(r.data.env_proposals || []);
     } catch (e) { /* backend hiccup: keep the last snapshot */ }
     try {
       const d = await axios.get('/api/retro/latest');
@@ -90,6 +94,15 @@ const ClarificationBell = () => {
     const t = setInterval(refresh, 15000);
     return () => clearInterval(t);
   }, [refresh]);
+
+  // deep link: /?bell=1 opens the bell (a system notification or a doc link
+  // can land the operator straight on the decision that is waiting)
+  useEffect(() => {
+    if (new URLSearchParams(window.location.search).get('bell') === '1'
+        && bellRef.current) {
+      setAnchor(bellRef.current);
+    }
+  }, []);
 
   // system notification for NEW questions while the tab is in the background
   useEffect(() => {
@@ -229,6 +242,22 @@ const ClarificationBell = () => {
     }
   };
 
+  // env_proposal: the pipeline already resolved the values, the operator only
+  // decides. 'применить всё' | 'применить, но VAR=другое' | 'отклонить'
+  const decideEnv = async (n, answer) => {
+    try {
+      const r = await axios.post(`/api/tasks/${n.task_id}/env_proposal`,
+                                 { id: n.id, answer });
+      if (r.data && r.data.success === false) {
+        alert('Не применилось: ' + (r.data.error || ''));
+      }
+      setEnvEdit((d) => { const c = { ...d }; delete c[n.id]; return c; });
+      refresh();
+    } catch (e) {
+      alert('Не удалось: ' + (e.response?.data?.detail || e.message));
+    }
+  };
+
   const byTask = {};
   items.forEach(i => { (byTask[i.task_id] = byTask[i.task_id] || []).push(i); });
   const groups = Object.entries(byTask);
@@ -278,9 +307,10 @@ const ClarificationBell = () => {
 
   return (
     <>
-      <IconButton color="inherit" aria-label="clarification requests"
+      <IconButton ref={bellRef} color="inherit" aria-label="clarification requests"
         onClick={(e) => { setAnchor(e.currentTarget); refresh(); }}>
-        <Badge badgeContent={items.length + notes.length + proposals.length + selffix.length} color="error">
+        <Badge badgeContent={items.length + notes.length + envs.length
+                              + proposals.length + selffix.length} color="error">
           <BellIcon />
         </Badge>
       </IconButton>
@@ -351,7 +381,48 @@ const ClarificationBell = () => {
             ))}
           </Box>
         )}
-        {groups.length === 0 && notes.length === 0 && proposals.length === 0 && selffix.length === 0 &&
+        {envs.length > 0 && (
+          <Box sx={{ px: 2, py: 1, borderBottom: '1px solid', borderColor: 'divider' }}>
+            <Typography variant="subtitle2" color="primary">
+              ⚙️ Переменные продукта: {envs.length}
+            </Typography>
+            {envs.slice(0, 4).map(n => (
+              <Box key={n.id} sx={{ mb: 1.25 }}>
+                <Typography variant="body2">
+                  <b>{n.product}</b>{' '}
+                  <span style={{ fontFamily: 'monospace', fontSize: 11,
+                                 color: 'text.secondary' }}>{n.task_id}</span>
+                </Typography>
+                {(n.lines || []).map((l, i) => (
+                  <Typography key={i} variant="caption" sx={{ display: 'block',
+                           fontFamily: 'monospace', fontSize: 11.5, whiteSpace: 'normal' }}>
+                    {l}
+                  </Typography>
+                ))}
+                <Box sx={{ display: 'flex', gap: 1, mt: 0.5 }}>
+                  <Button size="small" variant="contained"
+                          onClick={() => decideEnv(n, 'применить всё')}>
+                    Применить всё
+                  </Button>
+                  <Button size="small" onClick={() => decideEnv(n, 'отклонить')}>
+                    Отклонить
+                  </Button>
+                </Box>
+                <Box sx={{ display: 'flex', gap: 0.5, mt: 0.5, alignItems: 'center' }}>
+                  <TextField size="small" fullWidth placeholder="VAR=другое значение"
+                    value={envEdit[n.id] || ''}
+                    onChange={e => setEnvEdit(d => ({ ...d, [n.id]: e.target.value }))} />
+                  <Button size="small" disabled={!(envEdit[n.id] || '').includes('=')}
+                          onClick={() => decideEnv(n, `применить, но ${envEdit[n.id]}`)}>
+                    Применить с правкой
+                  </Button>
+                </Box>
+              </Box>
+            ))}
+          </Box>
+        )}
+        {groups.length === 0 && notes.length === 0 && envs.length === 0
+          && proposals.length === 0 && selffix.length === 0 &&
           <MenuItem disabled>Нет активных вопросов</MenuItem>}
         <MenuItem onClick={() => { setAnchor(null); setFixDialog(true); }}
           sx={{ color: 'primary.main', fontSize: 13 }}>

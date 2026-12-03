@@ -912,6 +912,17 @@ async def get_pending_clarifications():
     return await _it_lead_tool("get_pending_clarifications", {})
 
 
+@app.post("/api/tasks/{task_id}/env_proposal")
+async def answer_env_proposal(task_id: str, body: dict = None):
+    """Decision on an env_proposal bell page: 'применить всё' writes the
+    PRODUCT_<NAME>_ENV_* lines into the host .env (idempotent, backup),
+    'применить, но VAR=другое' overrides one value, 'отклонить' closes it."""
+    b = body or {}
+    return await _it_lead_tool("answer_env_proposal",
+                               {"task_id": task_id, "id": b.get("id", ""),
+                                "answer": b.get("answer", "")})
+
+
 @app.get("/api/retro/latest")
 async def get_retro_latest():
     """Latest nightly retro digest (team health snapshot)."""

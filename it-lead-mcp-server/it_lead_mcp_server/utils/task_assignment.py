@@ -1728,6 +1728,100 @@ class TaskAssignmentManager:
             print(f"⚠️ product env skipped: {str(e)[:150]}")
             return None
 
+    def _artifact_tree_dir(self, task_id):
+        """Local directory with the task's artifact tree: the coder's workspace
+        first, then the results checkout. None when neither is on this host."""
+        cands = [Path(tempfile.gettempdir()) / "oc-builds" / str(task_id)]
+        try:
+            from .task_lifecycle import RESULTS_LOCAL
+            cands.append(os.path.join(RESULTS_LOCAL, "results", str(task_id)))
+        except Exception:
+            pass
+        for c in cands:
+            try:
+                if c.is_dir():
+                    return str(c)
+            except OSError:
+                continue
+        return None
+
+    def _product_hint_metadata(self, pid, exclude_task=""):
+        """Metadata of the product's last SUCCESSFUL task - the third resolver
+        source (deploy_env the operator already approved, sample_passport,
+        run notes). {} on any DB problem: hints are a bonus, never a blocker."""
+        try:
+            if not pid or not self.task_storage:
+                return {}
+            cur = self.task_storage.connection.cursor()
+            cur.execute("SELECT metadata FROM task_registry "
+                        "WHERE metadata->>'product_id'=%s AND status='done' "
+                        "AND task_id<>%s ORDER BY updated_at DESC LIMIT 1",
+                        (str(pid), str(exclude_task or "")))
+            row = cur.fetchone()
+            self.task_storage.connection.commit()
+            cur.close()
+            md = (row or [None])[0] or {}
+            if isinstance(md, str):
+                try:
+                    md = json.loads(md)
+                except Exception:
+                    md = {}
+            return md if isinstance(md, dict) else {}
+        except Exception:
+            return {}
+
+    def _product_env_guard(self, dep_tid, metadata):
+        """Env-requirements bell page BEFORE the container starts.
+
+        The operator must not be asked where PRODUCT_<NAME>_ENV_* values come
+        from - the pipeline reads the product's own code, resolves what it can
+        from the platform context, and pages only a DECISION ('применить всё' /
+        'применить, но <VAR>=другое' / 'отклонить'). Non-blocking by design:
+        the deploy starts with whatever the host .env already declares and the
+        proposal stays in the bell until it is answered. Best effort - any
+        failure here is swallowed and the deploy proceeds untouched."""
+        try:
+            pid = self._product_id_of(dep_tid, metadata)
+            name = self._product_name(pid)
+            if not name:
+                return None
+            tree = self._artifact_tree_dir(dep_tid)
+            if not tree:
+                return None
+            from . import env_requirements as er
+            from . import product_deploy as pd
+            reqs = er.scan_env_requirements(tree)
+            if not reqs:
+                return None
+            declared = pd.product_env(name)
+            missing = [r for r in reqs if r["name"] not in declared]
+            if not missing:
+                self._log_activity(
+                    dep_tid, "env_scan", agent="it-lead",
+                    detail=f"{len(reqs)} требование продукта, все уже объявлены "
+                           f"в .env хоста")
+                return None
+            hints = er.hints_from_metadata(
+                self._product_hint_metadata(pid, exclude_task=dep_tid),
+                task_id=dep_tid)
+            res = er.resolve_requirements(missing, hints=hints)
+            _, md = self._md_of(dep_tid)
+            existing = (md or {}).get("notifications") or []
+            note = er.build_env_proposal(name, res, declared=declared,
+                                         existing=existing, task_id=dep_tid,
+                                         product_id=pid)
+            if note is None:
+                return None
+            self._merge_metadata(dep_tid, {"notifications": list(existing) + [note]})
+            self._log_activity(
+                dep_tid, "env_proposal", agent="it-lead",
+                detail=f"{len(note['names'])} переменная(й) не объявлены: "
+                       f"{', '.join(note['names'])[:180]}")
+            return note
+        except Exception as e:
+            print(f"⚠️ product env scan skipped: {str(e)[:150]}")
+            return None
+
     def _promote_product_alias(self, dep_tid, dep, metadata):
         """After a healthy deploy of a PRODUCT task: switch the stable alias
         /<name>/ to the new container (config generated, nginx -s reload),
@@ -3774,6 +3868,10 @@ class TaskAssignmentManager:
         if want_deploy and git_url:
             dep_tid = deploy_task_id or task_id
             self._log_activity(task_id, "deploy", agent="devops-release-engineer", detail="started")
+            # env requirements of the product: page the bell with a DECISION
+            # (never a question about where values come from) and start the
+            # container with what the host .env already declares - non-blocking
+            self._product_env_guard(dep_tid, metadata)
             env_file = self._product_env_file(dep_tid, metadata)
             dep = self._deploy_multifile(dep_tid, git_url, env_file=env_file)
             url = dep.get("deployment_url")
@@ -6760,6 +6858,7 @@ Please generate the complete, corrected code with proper {metadata.get('language
                                                  metadata=metadata,
                                                  prebuilt_git_url=git_url)
                 elif from_step == "deploy":
+                    self._product_env_guard(task_id, metadata)
                     res = self._deploy_multifile(task_id, git_url,
                                                  env_file=self._product_env_file(task_id, metadata))
                     if isinstance(res, dict) and res.get("error"):
