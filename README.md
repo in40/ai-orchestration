@@ -343,6 +343,34 @@ ssh-зеркало `.187`.
 `it-lead-mcp-server/tests/test_stall_watchdog_kill.py` (регресс #29).
 Прогон: `python -m pytest it-lead-mcp-server/tests -q`.
 
+## Baseline полного набора pytest при посеве задачи (`baseline_green`)
+
+Свежий пропуск регресса: #44 сломал тесты #42/#43, а гейт этого не увидел —
+QA-контракт (решение #34) прицелен только на тесты самой задачи, межзадачные
+семантические конфликты ему не видны. Требовать полный прогон всегда нельзя:
+на легаси-деревьях он падает по окружению (история с sandbox-тестами).
+
+1. **Baseline при посеве.** `_seed_baseline_pytest` (it-lead,
+   `utils/task_assignment.py`) для web-service задач (кроме `binary`) ДО
+   сборщика прогоняет полный набор pytest на посеянном базовом дереве
+   (поверхностный клон зеркала продукта; для платформенного репо ~10 с,
+   потолок `BASELINE_PYTEST_TIMEOUT`, по умолчанию 120 с) и пишет в metadata
+   `baseline_green: true/false` + счётчики (`baseline_passed/failed/errors/
+   seconds`), в activity — событие `qa_baseline`. Нет дерева / клон упал /
+   таймаут → красный (fail-safe: прежний скоуп), задача не страдает.
+2. **Правило для планировщика контрактов.** `contract_scope_hint(file_manifest,
+   baseline_green)` и блок `BASELINE GREEN/RED` в подсказке QA: при зелёном
+   baseline `run` обязан покрывать весь набор (или тесты задачи + полный
+   прогон отдельным шагом), падение ЛЮБОГО теста = провал гейта; при красном —
+   прежний скоуп-на-задачу. То же правило записано в
+   `opencode-agents/contract-planner.md` и в дефолтный контракт QA-хендлеров
+   (`_heuristic_contract`: маркер BASELINE GREEN + тесты в дереве →
+   `python -m pytest -q` на весь набор).
+
+Тесты: `it-lead-mcp-server/tests/test_baseline_gate.py` (моки прогона: green
+baseline → контракт полный; red → скоуп задачи; binary — мимо; счётчики;
+дефолтный контракт QA). Прогон: `python -m pytest it-lead-mcp-server/tests -q`.
+
 ## Visual assets
 
 Изображения не генерировались: заказчик запретил AI-арт. Иконки блока
