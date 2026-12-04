@@ -1216,6 +1216,27 @@ async def control_product_runtime(pid: int, action: str):
     return res
 
 
+@app.post("/api/products/{pid}/deploy")
+async def deploy_product_endpoint(pid: int):
+    """«Задеплоить»: creates (idempotently) a deploy task for a product that
+    has code but no container. IT Lead validates (repo has commits, no running
+    container, no unfinished deploy task already) and creates the task through
+    the same assign mechanism as POST /api/tasks/assign."""
+    res = await _it_lead_tool("deploy_product", {"id": pid})
+    if isinstance(res, dict) and res.get("success") is False:
+        try:
+            code = int(res.get("code"))
+        except (TypeError, ValueError):
+            code = 502
+        if code not in (400, 404, 409, 502):
+            code = 502
+        raise HTTPException(status_code=code,
+                            detail=str(res.get("error") or "задача-деплой не создана"))
+    if not isinstance(res, dict) or not res.get("task_id"):
+        raise HTTPException(status_code=502, detail="IT Lead не вернул task_id")
+    return {"task_id": res["task_id"], "status": res.get("status", "queued")}
+
+
 @app.get("/api/pipeline/alerts")
 async def get_pipeline_alerts():
     """Recent pipeline incidents: rework rejections, self-fix failures, timeouts."""

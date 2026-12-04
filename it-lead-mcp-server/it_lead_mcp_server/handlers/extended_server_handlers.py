@@ -48,6 +48,20 @@ class ExtendedItLeadServerHandlers:
                 }
             },
             {
+                "name": "deploy_product",
+                "description": "Create (idempotently) a deploy task for a "
+                               "product that has code but no container: "
+                               "validates the repo and the runtime, reuses an "
+                               "unfinished deploy task if one exists, "
+                               "otherwise assigns through the same mechanism "
+                               "as the task board. Returns {task_id, "
+                               "status: 'queued'}.",
+                "inputSchema": {"type": "object",
+                                "properties": {"id": {"type": "integer",
+                                                      "description": "products.id"}},
+                                "required": ["id"]}
+            },
+            {
                 "name": "review_code",
                 "description": "Review code submitted by team members",
                 "inputSchema": {
@@ -907,6 +921,9 @@ class ExtendedItLeadServerHandlers:
                 priority, deadline, {"tool_call": "assign_task", "original_arguments": arguments}
             )
 
+        elif tool_name == "deploy_product":
+            return self._execute_deploy_product(arguments)
+
         elif tool_name == "review_code":
             pull_request_id = arguments.get("pull_request_id", "unknown")
             code_diff = arguments.get("code_diff", "")
@@ -1562,6 +1579,39 @@ class ExtendedItLeadServerHandlers:
                 "message": f"Task '{task_id}' submitted for processing. LLM planning and routing in background."
             }
         }
+
+    def _execute_deploy_product(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        """Deployments tab «Задеплоить»: validations in product_deploy, then
+        the task goes through the very assign path POST /api/tasks/assign
+        uses (assign_task -> _execute_assign_task_async), so the pipeline
+        treats a button-created deploy exactly like a hand-written one."""
+        from ..utils import product_deploy
+
+        def create_task(task_id, title, description, context):
+            base_arguments = {
+                "task_id": task_id,
+                "task_description": f"{title}\n\n{description}",
+                "assignee": "IT Lead",
+                "priority": "medium",
+                "metadata": {
+                    "product_id": context.get("product_id"),
+                    "deploy_after_implementation": context.get(
+                        "deploy_after_implementation", False),
+                    "spec_first": context.get("spec_first", False),
+                    "visual_assets": context.get("visual_assets"),
+                },
+            }
+            return self._execute_assign_task_async(
+                task_id, base_arguments["task_description"], "IT Lead",
+                "medium", "",
+                {"tool_call": "assign_task", "original_arguments": base_arguments})
+
+        try:
+            return product_deploy.deploy_product(
+                self.task_storage.connection, int(arguments.get("id", 0)),
+                create_task=create_task)
+        except Exception as e:
+            return {"success": False, "code": 502, "error": str(e)[:300]}
 
     def _background_task_processing(self, task_id: str, task_description: str, assignee: str, arguments: Dict[str, Any] = None):
         """Background thread to run LLM planning and forward task to appropriate agent"""
