@@ -235,17 +235,28 @@ deploy-стадий для binary; очистка при удалении зад
   виден в «Продукты» с кнопкой start.
 - MCP-инструменты IT Lead: `adopt_existing_deployments`,
   `list_product_runtimes`, `get_product_runtime`, `control_product_runtime`,
-  `get_task_titles`.
+  `get_task_titles`, `deploy_product`.
 - Web-ui backend (прокси к IT Lead, docker вызывается только на его стороне):
-  - `GET /api/products/runtimes` — строки секции «Продукты» (после backfill);
+  - `GET /api/products/runtimes` — строки секции «Продукты» (после backfill;
+    у продукта с незавершённой задачей-деплоем стоит `deploy_pending`);
   - `GET /api/products/{id}/runtime` — `{container, status(running/exited/none), url, port}`;
   - `POST /api/products/{id}/runtime/{start|stop|restart}` — docker
     start/stop/restart контейнера продукта (таймаут 90s, ошибки — понятным
     текстом, HTTP 502);
+  - `POST /api/products/{id}/deploy` — «Задеплоить»: 400 `в репозитории нет
+    кода`, если в mirror_url нет коммитов; 409 `продукт уже задеплоен,
+    используйте start/restart` при запущенном контейнере; идемпотентно — при
+    активной задаче-деплое возвращает её `task_id`; иначе создаёт задачу через
+    тот же assign-механизм, что `POST /api/tasks/assign` (context:
+    `product_id`, `deploy_after_implementation=true`, `spec_first=false`,
+    `visual_assets=forbid`), ответ `{task_id, status:'queued'}`;
   - `GET /api/deployments` — джойнит `title` из `task_registry` в каждую
     строку.
-- Вкладка Deployments: секция «Продукты» (статус-чип, кликабельный стабильный
-  URL, start/stop/restart с подтверждением на stop) и «Задачные деплои»
+- Вкладка Deployments: секция «Продукты» (статус-чип, чип `deploy pending`,
+  кликабельный стабильный URL, кнопка «Задеплоить» (🚀) для продуктов без
+  контейнера — подтверждение, POST, Snackbar с кликабельным `task_id` →
+  `TaskDetails`, текст ошибки 400/409 в Snackbar; start/stop/restart с
+  подтверждением на stop) и «Задачные деплои»
   (таблица как была) + «Остановить всё, кроме продуктов» — останавливает
   запущенные `deploy-task-*`, не перечисленные в `products.deploy_container`;
   `test-*` не трогает; в обеих секциях task_id — ссылка на карточку задачи

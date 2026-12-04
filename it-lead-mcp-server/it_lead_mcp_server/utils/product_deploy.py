@@ -23,10 +23,12 @@ Fixes, per the repo's existing conventions:
 Tasks without a product_id (one-off previews) keep the old behavior entirely:
 task URL, no alias, no retirement. Paths/URLs come from .env/config only.
 """
+import json
 import os
 import re
 import socket
 import subprocess
+import time
 from pathlib import Path
 
 DEFAULT_EDGE_PORT = "3080"
@@ -272,27 +274,16 @@ def previous_deployment(conn, product_id):
     return {"container": row[0], "port": row[1], "task_id": row[2]}
 
 
-def remember_deployment(conn, product_id, container_name, host_port, task_id, alias,
-                        url=None):
+def remember_deployment(conn, product_id, container_name, host_port, task_id, alias):
     """Record the container that now serves the product (before the previous
-    one is retired), so the next redeploy knows exactly what to stop.
-    When the caller passes the stable URL (alias promotion), deploy_url lands
-    in the SAME commit as the container/port registration (gap #39 follow-up:
-    without it the «Продукты» tab showed N/A for fresh deploys)."""
+    one is retired), so the next redeploy knows exactly what to stop."""
     try:
         ensure_schema(conn)
         cur = conn.cursor()
-        if url is None:
-            cur.execute("UPDATE products SET deploy_container=%s, deploy_port=%s, "
-                        "deploy_task_id=%s, deploy_alias=%s WHERE id=%s",
-                        (str(container_name or ""), int(host_port or 0),
-                         str(task_id or ""), str(alias or ""), int(product_id)))
-        else:
-            cur.execute("UPDATE products SET deploy_container=%s, deploy_port=%s, "
-                        "deploy_task_id=%s, deploy_alias=%s, deploy_url=%s WHERE id=%s",
-                        (str(container_name or ""), int(host_port or 0),
-                         str(task_id or ""), str(alias or ""), str(url),
-                         int(product_id)))
+        cur.execute("UPDATE products SET deploy_container=%s, deploy_port=%s, "
+                    "deploy_task_id=%s, deploy_alias=%s WHERE id=%s",
+                    (str(container_name or ""), int(host_port or 0),
+                     str(task_id or ""), str(alias or ""), int(product_id)))
         conn.commit()
         cur.close()
         # .187 is the backup mirror: after a deploy the pipeline pushes the
@@ -599,16 +590,182 @@ def list_product_runtimes(conn):
     conn.commit()
     cur.close()
     titles = task_titles(conn, [r[5] for r in rows if r[5]])
+    pending = deploy_pending_map(conn)
     out = []
     for pid, name, container, port, url, task_id in rows:
         state = container_state(container) if container else ""
         status = ("running" if state == "running" else
                   "exited" if state else "none")
-        out.append({"product_id": pid, "name": name,
-                    "container": container or None,
-                    "port": int(port) if port else None,
-                    "url": url or None,
-                    "status": status,
-                    "task_id": task_id or None,
-                    "title": titles.get(task_id, "") if task_id else ""})
+        row = {"product_id": pid, "name": name,
+               "container": container or None,
+               "port": int(port) if port else None,
+               "url": url or None,
+               "status": status,
+               "task_id": task_id or None,
+               "title": titles.get(task_id, "") if task_id else ""}
+        # 'deploy pending' chip: an unfinished deploy task exists for this
+        # product - the section is not broken, the pipeline is still working
+        if pid in pending:
+            row["deploy_pending"] = True
+        out.append(row)
     return out
+
+
+# --- «Задеплоить»: deploy task for a product -----------------------------------
+# A product without a container ("не деплоился") used to be raised only by a
+# manual task with deploy_after_implementation (the operator dictated, the
+# IT Lead wrote the ТЗ - flux2-image-studio, vless-subscription-ui). The
+# deploy button automates exactly that: validations first, then the task goes
+# through the same assign mechanism as POST /api/tasks/assign.
+
+DEPLOY_TERMINAL_STATUSES = ("done", "failed", "cancelled")
+
+
+def deploy_task_title(product_name):
+    """Title the requestor dictated for manual deploy tasks."""
+    return (f"Деплой продукта {product_name}: "
+            f"Dockerfile, контейнер, стабильный URL")
+
+
+def deploy_task_description(product_name):
+    """Deploy ТЗ by the manual deploy tasks' pattern: Dockerfile if missing,
+    healthcheck on GET /, fill products.deploy_* with the stable alias.
+    The port is deliberately NOT mentioned as a requirement: the deploy stage
+    hands it out."""
+    alias = alias_for(product_name) or slug(product_name)
+    return (
+        f"Продукт «{product_name}» ещё не поднят: контейнера нет, но код в "
+        "репозитории продукта уже есть. Поднять его как продукт.\n\n"
+        "Требования:\n"
+        "1. Если в репозитории нет Dockerfile — добавить его (собрать "
+        "приложение и запустить контейнер; порт НЕ указывать — его раздаёт "
+        "деплой-стейдж).\n"
+        "2. Healthcheck по GET / — контейнер считается поднятым только при "
+        "успешном ответе.\n"
+        f"3. После деплоя заполнить products.deploy_* (deploy_container, "
+        f"deploy_port, deploy_url) со стабильным алиасом /{alias}/.\n"
+    )
+
+
+def _deploy_pid_of(md, depth=0):
+    """product_id of a deploy task's metadata, None when the task is not a
+    deploy task. product_id may sit at top level or nested in the assign
+    wrappers (same tolerance as task_assignment._pid_from)."""
+    if not isinstance(md, dict) or depth > 4:
+        return None
+    if md.get("deploy_after_implementation"):
+        try:
+            return int(md.get("product_id"))
+        except (TypeError, ValueError):
+            pass
+    for v in md.values():
+        pid = _deploy_pid_of(v, depth + 1)
+        if pid:
+            return pid
+    return None
+
+
+def _unfinished_deploy_tasks(conn):
+    """[(task_id, metadata-dict)] of unfinished tasks, newest first; [] on any
+    DB problem (the deploy button then simply creates a new task)."""
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT task_id, metadata FROM task_registry "
+                    "WHERE status NOT IN ('done', 'failed', 'cancelled') "
+                    "ORDER BY created_at DESC")
+        rows = cur.fetchall()
+        conn.commit()
+        cur.close()
+    except Exception:
+        return []
+    out = []
+    for task_id, raw in rows:
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except (TypeError, ValueError):
+                continue
+        out.append((task_id, raw or {}))
+    return out
+
+
+def active_deploy_task(conn, product_id):
+    """task_id of the product's unfinished deploy task, None when there is
+    none. Idempotency guard: a second click never duplicates the task."""
+    for task_id, md in _unfinished_deploy_tasks(conn):
+        if _deploy_pid_of(md) == int(product_id):
+            return task_id
+    return None
+
+
+def deploy_pending_map(conn):
+    """{product_id: task_id} for products with an unfinished deploy task -
+    the 'deploy pending' chip of the «Продукты» section."""
+    out = {}
+    for task_id, md in _unfinished_deploy_tasks(conn):
+        pid = _deploy_pid_of(md)
+        if pid:
+            out.setdefault(pid, task_id)
+    return out
+
+
+def deploy_product(conn, product_id, create_task=None):
+    """POST /api/products/{id}/deploy backend: create (idempotently) a
+    deploy task for a product that has code but no running container.
+
+    Validations, in the order the requestor listed them:
+    1) mirror_url must exist and contain commits -> else 400
+       'в репозитории нет кода';
+    2) deploy_container exists and runs -> 409 'продукт уже задеплоен,
+       используйте start/restart';
+    3) an unfinished deploy task for the product -> return its task_id
+       (idempotent, no duplicates);
+    4) otherwise create the task through create_task(task_id, title,
+       description, context) - the assign mechanism, same path as
+       POST /api/tasks/assign.
+
+    Returns {"task_id", "status": "queued"} ("existing": true on reuse) or
+    {"success": False, "code": <http code>, "error": <plain text>}."""
+    try:
+        ensure_schema(conn)
+        cur = conn.cursor()
+        cur.execute("SELECT name, mirror_url, deploy_container FROM products "
+                    "WHERE id=%s", (int(product_id),))
+        row = cur.fetchone()
+        conn.commit()
+        cur.close()
+    except Exception as e:
+        return {"success": False, "code": 502,
+                "error": f"продукт не прочитан: {str(e)[:200]}"}
+    if not row:
+        return {"success": False, "code": 404,
+                "error": f"продукт {product_id} не найден"}
+    name, mirror_url, container = row[0], (row[1] or "").strip(), row[2]
+
+    from . import products as _products
+    try:
+        has_code = bool(mirror_url) and _products._mirror_has_commits(mirror_url)
+    except Exception:
+        has_code = False
+    if not has_code:
+        return {"success": False, "code": 400, "error": "в репозитории нет кода"}
+    if container and container_state(container) == "running":
+        return {"success": False, "code": 409,
+                "error": "продукт уже задеплоен, используйте start/restart"}
+    existing = active_deploy_task(conn, product_id)
+    if existing:
+        return {"task_id": existing, "status": "queued", "existing": True}
+    if not callable(create_task):
+        return {"success": False, "code": 502, "error": "механизм assign недоступен"}
+    task_id = f"task-{int(time.time() * 1000)}"
+    context = {"product_id": int(product_id),
+               "deploy_after_implementation": True,
+               "spec_first": False,
+               "visual_assets": "forbid"}
+    try:
+        create_task(task_id, deploy_task_title(name),
+                    deploy_task_description(name), context)
+    except Exception as e:
+        return {"success": False, "code": 502,
+                "error": f"задача-деплой не создана: {str(e)[:200]}"}
+    return {"task_id": task_id, "status": "queued"}

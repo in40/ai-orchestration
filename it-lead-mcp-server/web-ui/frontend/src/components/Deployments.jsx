@@ -30,7 +30,8 @@ import {
   DialogActions,
   List,
   ListItem,
-  ListItemText
+  ListItemText,
+  Snackbar
 } from '@mui/material';
 import {
   Launch as LaunchIcon,
@@ -44,7 +45,8 @@ import {
   Delete as DeleteIcon,
   Science as TestIcon,
   RestartAlt as RestartIcon,
-  Inventory as ProductIcon
+  Inventory as ProductIcon,
+  RocketLaunch as RocketIcon
 } from '@mui/icons-material';
 import axios from 'axios';
 import DeploymentTester from './DeploymentTester';
@@ -81,19 +83,22 @@ const Deployments = () => {
   const [stopAllOpen, setStopAllOpen] = useState(false);
   const [stopAllBusy, setStopAllBusy] = useState(false);
   const [productBusy, setProductBusy] = useState(null);
+  const [deployBusy, setDeployBusy] = useState(null);
+  // snackbar: {severity, text, taskId?} - taskId renders clickable -> TaskDetails
+  const [notice, setNotice] = useState(null);
 
-  const fetchDeployments = async (filter = 'all') => {
+  const fetchDeployments = async (filter = 'all', silent = false) => {
     try {
-      setLoading(true);
-      setError(null);
+      if (!silent) setLoading(true);
+      if (!silent) setError(null);
       const response = await axios.get(`/api/deployments?status_filter=${filter}`);
       setDeployments(response.data || []);
     } catch (err) {
-      setError('Failed to load deployments');
+      if (!silent) setError('Failed to load deployments');
       console.error('Error loading deployments:', err);
-      setDeployments([]);
+      if (!silent) setDeployments([]);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
@@ -121,6 +126,16 @@ const Deployments = () => {
     fetchProducts();
   }, []);
 
+  // periodic refresh (~1 min): after a deploy task is created the section
+  // picks up the new state ('deploy pending' -> container) without a manual click
+  useEffect(() => {
+    const t = setInterval(() => {
+      fetchProducts();
+      fetchDeployments(statusFilter, true);
+    }, 60000);
+    return () => clearInterval(t);
+  }, [statusFilter]);
+
   const handleRefresh = () => {
     refreshAll();
   };
@@ -141,6 +156,35 @@ const Deployments = () => {
       alert(`Не удалось ${action === 'stop' ? 'остановить' : action === 'start' ? 'запустить' : 'перезапустить'} продукт: ${err.response?.data?.detail || 'Unknown error'}`);
     } finally {
       setProductBusy(null);
+    }
+  };
+
+  // «Задеплоить»: creates a deploy task for a product without a container.
+  // The pipeline adds the Dockerfile and raises the container; the section
+  // then refreshes (periodic + immediate) and shows 'deploy pending'.
+  const handleDeployProduct = async (product) => {
+    if (!window.confirm(
+        `Создать задачу-деплой продукта ${product.name}? ` +
+        'Конвейер добавит Dockerfile и поднимет контейнер')) {
+      return;
+    }
+    setDeployBusy(product.product_id);
+    try {
+      const res = await axios.post(`/api/products/${product.product_id}/deploy`);
+      const taskId = res.data?.task_id;
+      setNotice({
+        severity: 'success',
+        taskId,
+        text: taskId ? 'создана, следите во вкладке Tasks' : '',
+      });
+      fetchProducts();
+    } catch (err) {
+      setNotice({
+        severity: 'error',
+        text: err.response?.data?.detail || 'Не удалось создать задачу-деплой',
+      });
+    } finally {
+      setDeployBusy(null);
     }
   };
 
@@ -336,12 +380,19 @@ const Deployments = () => {
                       <Typography variant="body2" fontWeight={600}>{p.name}</Typography>
                     </TableCell>
                     <TableCell>
-                      <Chip
-                        icon={p.status === 'running' ? <CheckCircleIcon /> : <ErrorIcon />}
-                        label={meta.label}
-                        color={meta.color}
-                        size="small"
-                      />
+                      <Box sx={{ display: 'flex', gap: 0.5, alignItems: 'center' }}>
+                        <Chip
+                          icon={p.status === 'running' ? <CheckCircleIcon />
+                            : p.deploy_pending ? <WarningIcon /> : <ErrorIcon />}
+                          label={meta.label}
+                          color={p.status !== 'running' && p.deploy_pending ? 'warning' : meta.color}
+                          size="small"
+                        />
+                        {p.deploy_pending && (
+                          <Chip label="deploy pending" size="small" color="info"
+                            variant="outlined" />
+                        )}
+                      </Box>
                     </TableCell>
                     <TableCell>
                       {p.url ? (
@@ -365,7 +416,21 @@ const Deployments = () => {
                         onOpen={setDetailsTaskId} />
                     </TableCell>
                     <TableCell>
-                      <Box sx={{ display: 'flex', gap: 0.5 }}>
+                      <Box sx={{ display: 'flex', gap: 0.5, alignItems: 'center' }}>
+                        {!p.container && (
+                          <Button
+                            size="small"
+                            variant="outlined"
+                            color="primary"
+                            startIcon={deployBusy === p.product_id
+                              ? <CircularProgress size={14} /> : <RocketIcon />}
+                            disabled={deployBusy === p.product_id}
+                            onClick={() => handleDeployProduct(p)}
+                            title="Создать задачу-деплой: конвейер добавит Dockerfile и поднимет контейнер"
+                          >
+                            Задеплоить
+                          </Button>
+                        )}
                         <IconButton
                           size="small"
                           color="success"
@@ -631,6 +696,35 @@ const Deployments = () => {
 
       <DeploymentTester open={!!testerFor} onClose={() => setTesterFor(null)} deployment={testerFor} />
       <TaskDetails taskId={detailsTaskId} onClose={() => setDetailsTaskId(null)} />
+
+      {/* result of «Задеплоить»: task id is clickable -> TaskDetails */}
+      <Snackbar
+        open={!!notice}
+        autoHideDuration={9000}
+        onClose={() => setNotice(null)}
+        anchorOrigin={{ vertical: 'bottom', horizontal: 'center' }}
+      >
+        <Alert
+          severity={notice?.severity || 'success'}
+          variant="filled"
+          onClose={() => setNotice(null)}
+          sx={{ alignItems: 'center' }}
+        >
+          {notice?.taskId ? (
+            <>Задача{' '}
+              <Link
+                component="button"
+                underline="always"
+                sx={{ fontFamily: 'monospace', color: 'inherit', mx: 0.5 }}
+                onClick={() => { setDetailsTaskId(notice.taskId); setNotice(null); }}
+              >
+                {notice.taskId}
+              </Link>
+              {notice.text}
+            </>
+          ) : (notice?.text || '')}
+        </Alert>
+      </Snackbar>
     </>
   );
 };
