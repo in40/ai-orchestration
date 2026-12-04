@@ -481,8 +481,21 @@ When unsure, verdict=pass and put the doubt into issues.
         except Exception as e:
             return {"verdict": "skipped", "errors": [str(e)[:200]]}
 
-    def _heuristic_contract(self, files):
-        """Fallback contract when no LLM available: mirror legacy deployer heuristics."""
+    def _heuristic_contract(self, files, requestor_answers=""):
+        """Fallback contract when no LLM available: mirror legacy deployer heuristics.
+
+        Baseline rule (same as contract-planner.md): when the task context says
+        BASELINE GREEN, the full pytest suite was green on the seeded tree, so
+        the default run must cover the WHOLE suite - any failing test fails the
+        gate. Without that marker the smoke stays scoped to what the artifact
+        itself is (legacy suites that fail on the environment must not sink
+        every task)."""
+        ra = str(requestor_answers or "")
+        if "BASELINE GREEN" in ra and any(
+                str(f).rsplit("/", 1)[-1].startswith("test_")
+                and str(f).endswith(".py") for f in files):
+            return {"kind": "cli", "install": "", "run": "python -m pytest -q",
+                    "cwd": "", "env": {}, "healthcheck": {"type": "process"}}
         if "index.html" in files:
             return {"kind": "static", "run": "", "cwd": "", "env": {},
                     "healthcheck": {"type": "static"}}
@@ -565,6 +578,16 @@ When unsure, verdict=pass and put the doubt into issues.
                         'run="python -m pytest -q <the test dir that exists>". That is the '
                         'correct smoke for a repo whose acceptance is its own test suite. '
                         'A virtualenv is already created and writable: never use pip --user.')
+                    instruction += (
+                        '\nBASELINE (решает, какой скоуп у run): если в контексте задачи '
+                        'есть блок "BASELINE GREEN" — полный набор pytest был зелёным на '
+                        'посеянном дереве ДО задачи, и run ОБЯЗАН покрывать ВЕСЬ набор '
+                        '(документированная команда полного прогона: pytest.ini testpaths '
+                        '/ приёмочная строка README), как минимум: тесты задачи + полный '
+                        'прогон отдельным шагом; падение ЛЮБОГО теста набора = провал '
+                        'гейта. Если блока нет (baseline_green=false) — целься ТОЛЬКО на '
+                        'тесты задачи: легаси-наборы падают по окружению и не должны '
+                        'душить все задачи.')
                     instruction += (
                         '\nIf the artifact contains openspec/changes/*/specs or '
                         'openspec/specs directories, derive the healthcheck/smoke '
@@ -660,7 +683,7 @@ When unsure, verdict=pass and put the doubt into issues.
                     "model name), optionally add \"need_info\": [{\"field\": \"UPPER_SNAKE\", "
                     "\"question\": \"...\"}] (max 3); never guess secrets.")
                 if not contract or not contract.get("kind"):
-                    contract = self._heuristic_contract(files)
+                    contract = self._heuristic_contract(files, ra)
                     contract["source"] = "heuristic"
                 else:
                     contract["source"] = "llm"

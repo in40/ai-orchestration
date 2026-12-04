@@ -449,14 +449,68 @@ def manifest_test_files(file_manifest):
     return out
 
 
-def contract_scope_hint(file_manifest):
-    """The line handed to the planner telling it which tests to aim `run` at."""
+def contract_scope_hint(file_manifest, baseline_green=False):
+    """The line handed to the planner telling it which tests `run` must cover.
+
+    baseline_green=True means the FULL pytest suite was green on the seeded
+    base tree before this task started (see _seed_baseline_pytest): then run
+    MUST cover the whole suite, so a cross-task regression (#44 breaking the
+    tests of #42/#43) cannot slip through a task-scoped gate. Without a green
+    baseline the scope stays on the task's own tests - legacy suites that fail
+    on the environment must not sink every task again."""
     tests = manifest_test_files(file_manifest)
+    if baseline_green:
+        line = ("BASELINE GREEN (baseline_green=true): полный набор pytest на "
+                "базовом дереве был зелёным ДО этой задачи. run ОБЯЗАН покрывать "
+                "ВЕСЬ набор: документированная команда полного прогона "
+                "(pytest.ini testpaths / приёмочная строка README), либо как "
+                "минимум тесты задачи + полный прогон отдельным шагом. "
+                "Падение ЛЮБОГО теста набора = провал гейта.")
+        if tests:
+            line += (" Тесты этой задачи (обязаны войти): " + ", ".join(tests[:12])
+                     + ".")
+        return line
     if tests:
         return ("ТЕСТЫ ЭТОЙ ЗАДАЧИ (целись run ровно на них, через каталог, "
                 "а не на весь репозиторий): " + ", ".join(tests[:12]))
     return ("В манифесте задачи нет тестовых файлов: НЕ запускай весь каталог "
             "и чужие легаси-тесты - выбери ближайший релевантный набор.")
+
+
+def baseline_pytest_timeout():
+    """Cap for the seeding-time baseline run; the platform suite needs ~10s."""
+    try:
+        return max(10, int(os.environ.get("BASELINE_PYTEST_TIMEOUT", "120") or 120))
+    except ValueError:
+        return 120
+
+
+def parse_pytest_counts(text):
+    """passed/failed/errors/skipped counts from a pytest -q summary tail."""
+    counts = {"passed": 0, "failed": 0, "errors": 0, "skipped": 0}
+    tail = "\n".join(str(text or "").splitlines()[-8:])
+    for num, word in re.findall(r"(\d+)\s+(passed|failed|errors?|skipped)\b", tail):
+        key = "errors" if word.startswith("error") else word
+        counts[key] = counts.get(key, 0) + int(num)
+    return counts
+
+
+def default_baseline_runner(cmd, cwd, timeout):
+    """Run the baseline pytest in the base tree; returns (exit_code, output).
+
+    Bytecode and .pytest_cache are suppressed: the tree may be a shared clone,
+    the run must leave no residue behind."""
+    import subprocess
+    env = dict(os.environ)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    try:
+        p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True,
+                           timeout=timeout, env=env)
+        return p.returncode, ((p.stdout or "") + (p.stderr or ""))
+    except subprocess.TimeoutExpired:
+        return 124, f"baseline timeout {timeout}s"
+    except Exception as e:  # a baseline that cannot start is not a green one
+        return 127, str(e)
 
 
 class TaskAssignmentManager:
@@ -987,6 +1041,97 @@ class TaskAssignmentManager:
         except OSError:
             pass
 
+    def _baseline_base_tree(self, metadata):
+        """Local checkout of the seeded base tree for the baseline run: a
+        shallow clone of the product mirror. Greenfield tasks have no base
+        tree, and a clone that cannot happen (no network, no mirror) returns
+        None - the baseline then reads as red and the task keeps the old,
+        task-scoped contract instead of being doomed by a full one."""
+        try:
+            mirror = self._product_mirror(metadata or {})
+            if not mirror:
+                return None
+            import subprocess
+            import shutil
+            work = tempfile.mkdtemp(prefix="qa-baseline-")
+            try:
+                r = subprocess.run(["git", "clone", "--depth", "1", "-q",
+                                    mirror, work],
+                                   capture_output=True, text=True, timeout=180)
+                if r.returncode != 0:
+                    shutil.rmtree(work, ignore_errors=True)
+                    return None
+                return work
+            except Exception:
+                shutil.rmtree(work, ignore_errors=True)
+                return None
+        except Exception:
+            return None
+
+    def _seed_baseline_pytest(self, task_id, metadata=None, tree=None, runner=None):
+        """Fast baseline: is the FULL pytest suite green on the seeded tree?
+
+        Runs at task seeding (web-service only; binary artifacts have no
+        meaningful suite) BEFORE the coder touches anything, so the contract
+        planner knows whether a full-suite gate is fair for this tree:
+        baseline_green=true -> run must cover the whole suite and ANY failing
+        test fails the gate; false/absent -> the old task-scoped contract.
+        Result lands in metadata (baseline_green + counts) and in a
+        qa_baseline activity event. `tree`/`runner` are injectable for tests."""
+        kind = self._md_value(metadata, "artifact_kind")
+        if not kind:
+            try:
+                kind = str((self._md_of(task_id)[1] or {}).get("artifact_kind") or "")
+            except Exception:
+                kind = ""
+        if (kind or "web-service") == "binary":
+            return None
+        own_tree = False
+        if tree is None:
+            tree = self._baseline_base_tree(metadata)
+            own_tree = bool(tree)
+        res = {"green": False, "passed": 0, "failed": 0, "errors": 0,
+               "skipped": 0, "seconds": 0.0, "exit": None, "reason": ""}
+        try:
+            if not tree:
+                res["reason"] = ("базовое дерево недоступно (greenfield или клон "
+                                 "зеркала не удался): скоуп контракта — тесты задачи")
+            else:
+                import sys as _sys
+                cmd = [_sys.executable, "-m", "pytest", "-q", "--no-header",
+                       "-p", "no:cacheprovider"]
+                run = runner or default_baseline_runner
+                t0 = time.time()
+                exit_code, out = run(cmd, tree, baseline_pytest_timeout())
+                res["exit"] = exit_code
+                res["seconds"] = round(time.time() - t0, 1)
+                counts = parse_pytest_counts(out)
+                res.update(counts)
+                res["green"] = (exit_code == 0 and counts["passed"] > 0
+                                and counts["failed"] == 0 and counts["errors"] == 0)
+                if not res["green"] and not res["reason"]:
+                    res["reason"] = ((out or "").strip().splitlines() or [""])[-1][:200]
+        except Exception as e:
+            res["reason"] = f"baseline-прогон не состоялся: {str(e)[:160]}"
+        finally:
+            if own_tree:
+                import shutil
+                shutil.rmtree(tree, ignore_errors=True)
+        patch = {"baseline_green": res["green"],
+                 "baseline_passed": res["passed"],
+                 "baseline_failed": res["failed"],
+                 "baseline_errors": res["errors"],
+                 "baseline_seconds": res["seconds"]}
+        if res.get("reason"):
+            patch["baseline_reason"] = res["reason"][:300]
+        try:
+            self._merge_metadata(task_id, patch)
+        except Exception:
+            pass
+        self._log_activity(task_id, "qa_baseline", agent="it-lead",
+                           detail=json.dumps(patch, ensure_ascii=False))
+        return res
+
     def _contract_preflight(self, qa_info, file_manifest=None, root=None, runner=None):
         """Trial-build the contract a QA gate just returned, before it is allowed
         to blame the coder (see the run-contract gate at the top of this module).
@@ -1022,6 +1167,11 @@ class TaskAssignmentManager:
                        f"последняя строка ошибки: {last[:200] or 'нет'}")
             print(f"♻️ {task_id}: contract bug ({reason}) -> replan {replans}/{limit}",
                   flush=True)
+            _bl = False
+            try:
+                _bl = bool((self._md_of(task_id)[1] or {}).get("baseline_green"))
+            except Exception:
+                _bl = False
             hint = ((answers_text + "\n\n") if answers_text else "") + (
                 "ПРОШЛЫЙ КОНТРАКТ БЫЛ НЕВАЛИДЕН (баг контракта, а не кода): " + reason
                 + ("\nПоследняя строка ошибки: " + last if last else "")
@@ -1029,7 +1179,7 @@ class TaskAssignmentManager:
                   "относительно корня артефакта, обязательно с каталогом; голые "
                   "имена файлов недопустимы. install обязан поставить всё, что "
                   "импортируют запускаемые тесты."
-                + "\n" + contract_scope_hint(file_manifest))
+                + "\n" + contract_scope_hint(file_manifest, baseline_green=_bl))
             qa_ok, qa_info = self._run_qa_gate(task_id, git_url, task_id,
                                                answers_text=hint,
                                                file_manifest=file_manifest)
@@ -3559,6 +3709,19 @@ class TaskAssignmentManager:
             self._log_activity(task_id, "prereq_pending", agent="it-lead",
                                detail="пока не done: " + ", ".join(pending))
             return
+        # Baseline at seeding (web-service, не binary): is the FULL pytest suite
+        # green on the base tree BEFORE the coder touches it? Green -> the QA
+        # contract must cover the whole suite, so a cross-task regression
+        # (#44 ломает тесты #42/#43) cannot slip through a task-scoped gate;
+        # red/absent -> the old task-scoped contract, so legacy trees that fail
+        # on the environment do not strangle every task.
+        baseline_green = False
+        if not prebuilt_git_url:
+            try:
+                _bl = self._seed_baseline_pytest(task_id, metadata)
+                baseline_green = bool(_bl and _bl.get("green"))
+            except Exception as e:
+                print(f"⚠️ baseline pytest failed for {task_id}: {e}", flush=True)
         # Sample passport: if the requestor attached images, extract their
         # metadata deterministically (no LLM) BEFORE anything reasons about
         # the task - the spec writer, the coder and QA all get the same
@@ -3731,10 +3894,11 @@ class TaskAssignmentManager:
                      "\"python -m pytest -q <каталог тестов из дерева>\". Не "
                      "запускать серверы и не делать HTTP-healthcheck: приёмка "
                      "такой задачи - её собственный pytest.")
-        # Scope the planner on THIS task's tests: pointed at a whole legacy
-        # directory, the contract judges the coder on suites the task never
-        # touched, and their old failures read like a phantom rework.
-        _scope = contract_scope_hint(file_manifest)
+        # Scope the planner: with a GREEN baseline the contract must cover the
+        # whole suite (any failing test = gate failure); otherwise it aims at
+        # THIS task's tests only - a whole legacy directory would judge the
+        # coder on suites the task never touched.
+        _scope = contract_scope_hint(file_manifest, baseline_green=baseline_green)
         _hint = f"{_hint}\n{_scope}" if _hint else _scope
         qa_ok, qa_info = self._run_qa_gate(task_id, git_url, task_id,
                                            answers_text=_hint,

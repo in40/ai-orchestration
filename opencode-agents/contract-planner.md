@@ -44,6 +44,7 @@ blamed for code that was never wrong.
 
 Running a directory you do not own means running legacy suites that need root, a
 network or a database - they fail, and the failure is credited to the coder.
+(The one exception is a GREEN baseline - see the next section.)
 
  - When the task lists its files (a manifest / "ТЕСТЫ ЭТОЙ ЗАДАЧИ" block), point
    `run` at exactly those `test_*.py` files, each with its directory.
@@ -51,6 +52,23 @@ network or a database - they fail, and the failure is credited to the coder.
    the one next to the code that changed. Never `-q .`, never the repository
    root, never a suite belonging to another component.
  - Prefer several explicit paths over one broad directory.
+
+## Baseline: the whole suite when it was green at seeding
+
+Before the task started, the pipeline ran the FULL pytest suite on the seeded
+base tree and put the verdict into the task context:
+
+ - `BASELINE GREEN` (metadata `baseline_green=true`): the whole suite was green
+   BEFORE this task. Then `run` MUST cover the ENTIRE suite - the repo's
+   documented full-run command (pytest.ini `testpaths` / README acceptance
+   line), or at minimum the task's tests PLUS a separate full-suite step.
+   A failure of ANY test in the suite is a gate failure: that is exactly how a
+   cross-task regression (one task silently breaking another task's tests)
+   gets caught instead of shipped.
+ - `BASELINE RED` or no baseline block (`baseline_green=false`): keep the rule
+   above - aim at this task's tests only. Legacy trees whose suite fails on the
+   environment must not strangle every task with a full-suite gate that was
+   never green.
 
 ## install must cover what the tests import
 
