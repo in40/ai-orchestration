@@ -300,7 +300,13 @@ def run_path_tokens(run):
 
 
 def _path_known(rel, root=None, files=None):
-    """Does `rel` exist in the artifact tree (on disk, or in the known set)?"""
+    """Does `rel` exist in the artifact tree (on disk, or in the known set)?
+
+    Bug #34: without a USABLE root the manifest is only a partial listing, so
+    the static check must not be stricter than the sandbox probe: a path with
+    a directory ('pkg/tests') fails open - the collect-only probe inside the
+    QA sandbox decides. A bare file name is the original defect the check was
+    written for: outside the manifest it stays unknown."""
     rel = str(rel or "").lstrip("./").rstrip("/")
     if not rel:
         return True
@@ -310,15 +316,14 @@ def _path_known(rel, root=None, files=None):
         pref = rel + "/"
         if any(str(f).startswith(pref) for f in files):
             return True
-    if root:
+    if root and os.path.isdir(root):
         try:
-            if os.path.exists(os.path.join(root, rel)):
-                return True
+            return os.path.exists(os.path.join(root, rel))
         except OSError:
             return False
-    if files is None and not root:
+    if files is None:
         return True  # nothing to check against: fail open, the probe decides
-    return False
+    return "/" in rel
 
 
 def validate_contract_paths(contract, root=None, files=None):
@@ -1181,7 +1186,19 @@ class TaskAssignmentManager:
         if isinstance(planned, dict) and planned and not planned.get("need_info"):
             known = {str(e.get("path")) for e in (file_manifest or [])
                      if isinstance(e, dict) and e.get("path")} or None
-            verdict = validate_run_contract(planned, root=root, files=known)
+            if root is None:
+                # bug #34: the local build workspace IS the artifact tree when
+                # it is on this host - check against it; otherwise the static
+                # path check fails open and the sandbox probe decides.
+                try:
+                    root = self._artifact_tree_dir(async_task_id or task_id)
+                except Exception:
+                    root = None
+            # the trial collect belongs to the QA sandbox (smoke_run runs it
+            # there with the real tree); running it here was the other half of
+            # the #34 false rejection
+            verdict = validate_run_contract(planned, root=root, files=known,
+                                            probe=False)
             self._log_activity(
                 task_id, "contract_precheck", agent="it-lead",
                 detail=("годен" if verdict.get("valid")
@@ -1846,7 +1863,7 @@ class TaskAssignmentManager:
             if not url:
                 return None
             pd.remember_deployment(self.task_storage.connection, pid, container,
-                                   port, dep_tid, pd.alias_for(name))
+                                   port, dep_tid, pd.alias_for(name), url=url)
             old = (prev or {}).get("container")
             if old and old != container:
                 if pd.is_test_container(old):

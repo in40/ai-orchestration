@@ -274,16 +274,30 @@ def previous_deployment(conn, product_id):
     return {"container": row[0], "port": row[1], "task_id": row[2]}
 
 
-def remember_deployment(conn, product_id, container_name, host_port, task_id, alias):
+def remember_deployment(conn, product_id, container_name, host_port, task_id, alias,
+                        url=None):
     """Record the container that now serves the product (before the previous
-    one is retired), so the next redeploy knows exactly what to stop."""
+    one is retired), so the next redeploy knows exactly what to stop.
+
+    When the stable alias URL is known it lands in the SAME UPDATE as the
+    container/port (#42): deploy_url must never lag behind the container it
+    belongs to, or the Продукты tab shows N/A for a working alias. Callers
+    that do not know the URL keep the old statement."""
     try:
         ensure_schema(conn)
         cur = conn.cursor()
-        cur.execute("UPDATE products SET deploy_container=%s, deploy_port=%s, "
-                    "deploy_task_id=%s, deploy_alias=%s WHERE id=%s",
-                    (str(container_name or ""), int(host_port or 0),
-                     str(task_id or ""), str(alias or ""), int(product_id)))
+        if url:
+            cur.execute("UPDATE products SET deploy_container=%s, deploy_port=%s, "
+                        "deploy_task_id=%s, deploy_alias=%s, deploy_url=%s "
+                        "WHERE id=%s",
+                        (str(container_name or ""), int(host_port or 0),
+                         str(task_id or ""), str(alias or ""), str(url),
+                         int(product_id)))
+        else:
+            cur.execute("UPDATE products SET deploy_container=%s, deploy_port=%s, "
+                        "deploy_task_id=%s, deploy_alias=%s WHERE id=%s",
+                        (str(container_name or ""), int(host_port or 0),
+                         str(task_id or ""), str(alias or ""), int(product_id)))
         conn.commit()
         cur.close()
         # .187 is the backup mirror: after a deploy the pipeline pushes the

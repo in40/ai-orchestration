@@ -205,7 +205,7 @@ def _patch_product(monkeypatch, prev=None):
     monkeypatch.setattr(pd, "previous_deployment", lambda conn, pid: state["prev"])
     monkeypatch.setattr(pd, "apply_alias", fake_apply)
     monkeypatch.setattr(pd, "remember_deployment",
-                        lambda conn, pid, c, p, t, a: state.update(remembered=(c, p, t, a)))
+                        lambda conn, pid, c, p, t, a, url=None: state.update(remembered=(c, p, t, a)))
     monkeypatch.setattr(pd, "retire_container",
                         lambda c: state["retired"].append(c) or True)
     return state
