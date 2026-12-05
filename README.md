@@ -387,3 +387,7 @@ baseline → контракт полный; red → скоуп задачи; bin
   ставятся `deploy/install.sh`); `deploy/provision.sh` — bootstrap хоста;
   `*-mcp-server/` — агенты; `it-lead-mcp-server/web-ui/` — дашборд;
   `scripts/promote_service.py` — превращение deliverable в ставящийся сервис.
+
+## Дым
+
+[docs/smoke-opencode-245.md](docs/smoke-opencode-245.md)
