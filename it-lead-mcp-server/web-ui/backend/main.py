@@ -1203,13 +1203,20 @@ async def get_product_runtime(pid: int):
 
 
 @app.post("/api/products/{pid}/runtime/{action}")
-async def control_product_runtime(pid: int, action: str):
-    """docker start/stop/restart of the product's container (IT Lead side)."""
+async def control_product_runtime(pid: int, action: str, body: dict = None):
+    """docker start/stop/restart of the product's container (IT Lead side).
+
+    Body may carry {"force_new_port": true} - the «Переехать на свободный
+    порт» button: the container is recreated on the nearest free port of
+    PORT_POOL even when the saved one looks usable."""
     if action not in ("start", "stop", "restart"):
         raise HTTPException(status_code=400,
                             detail="действие должно быть start, stop или restart")
-    res = await _it_lead_tool("control_product_runtime",
-                              {"id": pid, "action": action})
+    force_new_port = bool((body or {}).get("force_new_port"))
+    args = {"id": pid, "action": action}
+    if force_new_port:
+        args["force_new_port"] = True
+    res = await _it_lead_tool("control_product_runtime", args)
     if isinstance(res, dict) and res.get("success") is False:
         raise HTTPException(status_code=502,
                             detail=res.get("error") or "docker-команда не выполнена")

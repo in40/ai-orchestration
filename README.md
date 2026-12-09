@@ -239,10 +239,14 @@ deploy-стадий для binary; очистка при удалении зад
 - Web-ui backend (прокси к IT Lead, docker вызывается только на его стороне):
   - `GET /api/products/runtimes` — строки секции «Продукты» (после backfill;
     у продукта с незавершённой задачей-деплоем стоит `deploy_pending`);
-  - `GET /api/products/{id}/runtime` — `{container, status(running/exited/none), url, port}`;
+  - `GET /api/products/{id}/runtime` — `{container, status(running/degraded/
+    exited/none), url, port}`, у `degraded` есть `reason` — текстовая причина
+    для тултипа;
   - `POST /api/products/{id}/runtime/{start|stop|restart}` — docker
     start/stop/restart контейнера продукта (таймаут 90s, ошибки — понятным
-    текстом, HTTP 502);
+    текстом, HTTP 502). Тело `{"force_new_port": true}` — переехать на
+    ближайший свободный порт пула, даже если сохранённый выглядит рабочим
+    (кнопка «Переехать на свободный порт»); ответ содержит `port` и `rebound`;
   - `POST /api/products/{id}/deploy` — «Задеплоить»: 400 `в репозитории нет
     кода`, если в mirror_url нет коммитов; 409 `продукт уже задеплоен,
     используйте start/restart` при запущенном контейнере; идемпотентно — при
@@ -261,9 +265,42 @@ deploy-стадий для binary; очистка при удалении зад
   запущенные `deploy-task-*`, не перечисленные в `products.deploy_container`;
   `test-*` не трогает; в обеих секциях task_id — ссылка на карточку задачи
   (`TaskDetails.jsx`) с тултипом-заголовком.
+- **Честный статус и переезд на свободный порт** (живой случай flux2-image-studio:
+  внешний процесс занял :5001, `docker restart` поднял контейнер БЕЗ
+  `PortBindings`, nginx-алиас отдавал 404 чужого процесса, UI показывал
+  «running»):
+  - `product_deploy.port_free(port, ignore=())` — порт свободен, только если на
+    `127.0.0.1:port` никто не принимает TCP (`port_is_listening`, socket
+    connect) **и** ни один running-контейнер docker его не публикует
+    (`docker ps --format {{.Names}}\t{{.Ports}}`, `docker_published_ports`).
+    Вызывается перед `docker start`/`docker run` продукта; `ignore` — собственный
+    контейнер продукта (его порт при рестарте переезжать не нужно).
+  - `PORT_POOL` env — пул хостовых портов для продуктов, включительно
+    `lo-hi`, дефолт `5010-5099` (`DEFAULT_PORT_POOL`); синтаксис
+    `5010-5099` или `5010,5020-5030` (`port_pool`, `pool_ports`,
+    `pool_description`).
+  - `rebind_product_port(conn, product_id, log_activity=None, force=False)` —
+    занятый порт: `pick_free_port` берёт ближайший свободный из пула,
+    `recreate_container_on_port` делает `docker rm -f` + `docker run -d` тем же
+    образом с `-p 127.0.0.1:<новый>:<контейнерный>` и `--env-file` продукта,
+    `apply_alias` перегенерирует nginx-алиас, `remember_deployment` обновляет
+    `products.deploy_port/deploy_url/deploy_alias`, в activity задачи пишется
+    событие `port_rebound`. Весь пул занят — `{"success": false, "error":
+    "весь пул 5010-5099 занят - освободите порт или расширьте PORT_POOL"}`.
+  - `runtime_status(container, port, state)` — `running` только при трёх
+    условиях: контейнер running, `HostConfig.PortBindings` непуст и порт
+    отвечает TCP; иначе `degraded` (с `reason` от `degraded_reason` — «порт не
+    привязан» / «порт не отвечает»). Ложного `running` больше нет.
+  - UI: для `degraded` — жёлтый чип с подсказкой в `title` (текст `reason`) и
+    кнопка «Переехать на свободный порт» → `POST /api/products/{id}/runtime/start`
+    с `{"force_new_port": true}`.
 - Тесты: `it-lead-mcp-server/tests/test_product_runtime.py` (backfill по
-  фиктивному `docker ps`, runtime-эндпоинты с моками, join title).
-  Прогон: `python -m pytest it-lead-mcp-server/tests -q`.
+  фиктивному `docker ps`, runtime-эндпоинты с моками, join title, port_free по
+  сокету и docker-публикациям, переезд на следующий свободный порт с
+  `port_rebound`, `degraded` при пустом `PortBindings` и при неотвечающем
+  порте, занятый весь пул — текст ошибки, парсинг `PORT_POOL`, проброс
+  `force_new_port` через эндпоинт и MCP-инструмент; docker и `ss`/сокеты
+  мокаются полностью). Прогон: `python -m pytest it-lead-mcp-server/tests -q`.
 
 ## Продукты: github как источник правды, .187 — резервное зеркало
 
