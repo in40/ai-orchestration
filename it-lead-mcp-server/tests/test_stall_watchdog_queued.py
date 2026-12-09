@@ -34,6 +34,12 @@ def _ev(*names):
     return [{"ts": time.time(), "event": n, "agent": "it-lead"} for n in names]
 
 
+def _ev_ago(mins, *names):
+    """Same, but every entry is `mins` minutes old (a run that went quiet)."""
+    ts = time.time() - mins * M
+    return [{"ts": ts, "event": n, "agent": "it-lead"} for n in names]
+
+
 def _dec(activity, status="in_progress", md=None, steps_min_ago=60,
          ws_min_ago=None, now=None):
     """Decision with an activity log; steps_min_ago/ws_min_ago as in the
@@ -189,10 +195,29 @@ def test_stall_act_below_queue_interval_is_silent():
 
 
 def test_stall_act_still_kills_started_build():
-    # end-to-end regression #29 on the DB side: started build + silence -> kill
-    m = _ActMgr(_ev("task_assigned", "queued_slot", "build_project"))
-    m._stall_act("t1", "in_progress", 2000)
+    # end-to-end regression #29 on the DB side: started build + silence -> kill.
+    # The silence is the agent_step gap, NOT the heartbeat: idle_s=0 here means
+    # the pipeline thread is alive (stuck in a long HTTP call) and must not
+    # save the dead build - that was the flux2 blind spot.
+    m = _ActMgr(_ev_ago(30, "task_assigned", "queued_slot", "build_project",
+                        "agent_step"))
+    m._stall_act("t1", "in_progress", 0)
     assert "pipeline_stalled" in m.events
     assert "watchdog_kill" in m.events
     assert "slot_waiting" not in m.events
     assert m.merged.get("watchdog_kills") == 1
+
+
+def test_stall_act_ignores_a_live_heartbeat_with_no_steps_this_run():
+    # flux2: build started 15 min ago, coder never emitted a step, workspace
+    # untouched since the start, heartbeat perfectly alive -> kill anyway
+    m = _ActMgr(_ev_ago(15, "task_assigned", "build_project"))
+    m._stall_act("t1", "in_progress", 0)
+    assert "watchdog_kill" in m.events
+
+
+def test_stall_act_spares_a_fresh_run_without_steps_yet():
+    # build started 2 min ago and has not reached a step: not a hang yet
+    m = _ActMgr(_ev_ago(2, "task_assigned", "build_project"))
+    m._stall_act("t1", "in_progress", 0)
+    assert m.events == []

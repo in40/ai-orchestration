@@ -380,6 +380,46 @@ ssh-зеркало `.187`.
 `it-lead-mcp-server/tests/test_stall_watchdog_kill.py` (регресс #29).
 Прогон: `python -m pytest it-lead-mcp-server/tests -q`.
 
+## Живой поток на мёртвой сборке: watchdog больше не смотрит на heartbeat
+
+Слепая зона #29/#41: flux2 (галерея) — coder-сессия зависла в 16:26 (0 шагов,
+0 правок файлов), pipeline-поток при этом жив (сидит в HTTP-вызове build с
+таймаутом 3600 с) и обновляет `last_beat`. `_stall_watch` брал кандидатов по
+`last_beat < now() - STALL_KILL_MINUTES`, то есть живой heartbeat означал
+«задача здорова», а тишина шагов и воркспейса вообще не анализировалась;
+`build_silent` от impl-eng стучал в 16:41 и 16:51, watchdog молчал, слот
+освободился сам только через 25 мин. Лечится руками оператора — поэтому чиним.
+
+1. **Кандидаты — все `in_progress`/`rework_in_progress`** (`_stall_watch`):
+   фильтр по `last_beat` из запроса убран (`LIMIT 100`), heartbeat остаётся
+   только как `idle_s` для наблюдаемости очереди (`slot_waiting`).
+2. **Сигнал шагов — из activity, не из heartbeat** (`_stall_act` →
+   `_stall_signals`): `last_step_ts` = самый свежий `agent_step` текущего
+   запуска; если шагов в этом запуске не было вовсе, тишина считается от
+   события, открывшего запуск (`build_project`/`build_resumed`/`rework_*`
+   после последнего `restarted`/`assigned`, см. `_run_started_ts`) — иначе
+   сборка, не выдавшая ни одного шага, выглядела бы вечно живой.
+3. **Оба сигнала заземлены на старт текущего запуска**: файлы и шаги
+   предыдущей попытки не считаются; перезапущенную минуту назад задачу
+   watchdog не режет за тишину прошлой сборки.
+4. **Пороги разделены (AND, как и было):** `kill` только если И шагов нет
+   `>= STALL_KILL_MINUTES`, И воркспейс молчит столько же
+   (`min(step_idle, ws_idle)` в `_stall_kill_decision`), чтобы не резать
+   долгие легитимные LLM-ходы без правок файлов.
+5. **Гарды сохранены:** `awaiting_input`, pending-clarifications,
+   `pending_permission`, «сборка не начиналась» (`_build_not_started`) — не
+   трогаются; лимит 2 авто-килла на задачу (`give_up` → `needs_revision` +
+   `watchdog_gave_up`) не менялся.
+
+Тесты: `it-lead-mcp-server/tests/test_stall_watchdog_live_beat.py` (живой
+heartbeat + 15 мин тишины шагов/воркспейса → `kill`; живой heartbeat +
+свежие правки файлов → `None`; queued без `build_project` + живой heartbeat →
+`None` (регресс #41); `awaiting_input` → `None`; плюс виток свипа без
+фильтра по `last_beat`) и обновлённый
+`it-lead-mcp-server/tests/test_stall_watchdog_queued.py`
+(`test_stall_act_still_kills_started_build` теперь молчит по `agent_step`, а
+не по heartbeat). Прогон: `python -m pytest it-lead-mcp-server/tests -q`.
+
 ## Baseline полного набора pytest при посеве задачи (`baseline_green`)
 
 Свежий пропуск регресса: #44 сломал тесты #42/#43, а гейт этого не увидел —
