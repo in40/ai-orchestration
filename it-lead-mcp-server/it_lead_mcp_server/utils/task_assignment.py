@@ -124,6 +124,70 @@ def _build_not_started(md, last_step_ts, ws_newest_ts):
     return True
 
 
+def _last_agent_step_ts(acts):
+    """Newest 'agent_step' timestamp of the activity log, or None when the
+    coder never passed a step. This - not the pipeline heartbeat - is the step
+    liveness signal: a build thread stuck in a long HTTP call keeps last_beat
+    fresh while the coder is dead (flux2: 0 steps, watchdog silent)."""
+    newest = None
+    for a in acts or []:
+        if not isinstance(a, dict) or a.get("event") != "agent_step":
+            continue
+        try:
+            ts = float(a.get("ts"))
+        except (TypeError, ValueError):
+            continue
+        if newest is None or ts > newest:
+            newest = ts
+    return newest
+
+
+def _run_started_ts(acts):
+    """Timestamp of the build/rework event that opened the CURRENT run (the
+    last one after the last restart/assign), or None when the run has not
+    reached the build stage. Used to floor the liveness signals: entries and
+    workspace files left by an earlier attempt say nothing about this one, so
+    a task restarted a minute ago must not be cut for the old silence."""
+    reset_at = -1
+    for i, a in enumerate(acts or []):
+        ev = a.get("event") if isinstance(a, dict) else str(a)
+        if ev in BUILD_RESET_EVENTS:
+            reset_at = i
+    start = None
+    for a in list(acts or [])[reset_at + 1:]:
+        if not isinstance(a, dict) or a.get("event") not in BUILD_STARTED_EVENTS:
+            continue
+        try:
+            ts = float(a.get("ts"))
+        except (TypeError, ValueError):
+            continue
+        if start is None or ts > start:
+            start = ts
+    return start
+
+
+def _stall_signals(md, ws_newest_ts):
+    """The two liveness signals the watchdog decides on, derived from the
+    activity log and the workspace - the heartbeat is deliberately ignored.
+
+    * last_step_ts: newest agent_step of the current run; when the run has
+      produced no step at all, the moment it started. 'No steps ever' is not
+      'just now': measuring it from now would make a build that never emitted
+      a step look permanently alive (exactly the flux2 blind spot).
+    * ws_newest_ts: newest workspace mtime, floored at the run start.
+    """
+    acts = md.get("activity") if isinstance(md, dict) else None
+    if not isinstance(acts, list):
+        acts = []
+    run_start = _run_started_ts(acts)
+    step_ts = _last_agent_step_ts(acts)
+    if run_start:
+        step_ts = run_start if step_ts is None else max(step_ts, run_start)
+        if ws_newest_ts:
+            ws_newest_ts = max(float(ws_newest_ts), run_start)
+    return step_ts, ws_newest_ts
+
+
 def _slot_work_started(mgr, task_id):
     """True if the task already had a build/rework step: work was in
     progress and hung, so the starved timer applies to its slot wait.
@@ -699,14 +763,20 @@ class TaskAssignmentManager:
         hand (abort_build + needs_revision + restart from_step=build) - the
         pipeline now does it itself, max 2 auto-kills per task, then parks
         the task honestly and raises watchdog_gave_up. Tasks waiting on a
-        human are never touched."""
+        human are never touched.
+
+        Candidates are EVERY in_progress/rework_in_progress task, not only the
+        ones with a stale last_beat: the heartbeat says the pipeline THREAD is
+        alive, not that the BUILD is. A coder session hung inside a 3600 s
+        HTTP call keeps last_beat fresh forever (flux2, 16:26: 0 steps, 0 file
+        edits, watchdog silent for 25 min) - so the heartbeat is not a filter
+        any more, _stall_act decides on step and workspace silence alone."""
         import time as _t
         while True:
             _t.sleep(300)
             try:
                 if not self.task_storage:
                     continue
-                kill_min = _stall_kill_minutes()
                 cur = self.task_storage.connection.cursor()
                 cur.execute(
                     "SELECT task_id, status, EXTRACT(EPOCH FROM (now()-last_beat))::int FROM ("
@@ -715,9 +785,7 @@ class TaskAssignmentManager:
                     "    FROM jsonb_array_elements(COALESCE(activity,'[]'::jsonb)) a"
                     "    WHERE (a->>'ts') ~ '^[0-9]'), to_timestamp(0))) AS last_beat, status"
                     "  FROM task_registry) x "
-                    "WHERE status IN ('in_progress','rework_in_progress') "
-                    "AND last_beat < now() - (%s * interval '1 minute') LIMIT 20",
-                    (kill_min,))
+                    "WHERE status IN ('in_progress','rework_in_progress') LIMIT 100")
                 rows = cur.fetchall()
                 self.task_storage.connection.commit()
                 cur.close()
@@ -803,8 +871,12 @@ class TaskAssignmentManager:
                               if self.task_storage else [])
         except Exception:
             md["activity"] = []
+        # liveness signal 1: newest agent_step of the current run. idle_s is
+        # the heartbeat gap - the pipeline thread can be alive while the build
+        # is dead, so it must not enter the decision (flux2 blind spot).
+        last_step_ts, ws_newest = _stall_signals(md, ws_newest)
         verdict = self._stall_kill_decision(status, md, now,
-                                            now - idle_s, ws_newest)
+                                            last_step_ts, ws_newest)
         if not verdict:
             self._slot_wait_visible(task_id, md, now, idle_s, ws_newest)
             return
