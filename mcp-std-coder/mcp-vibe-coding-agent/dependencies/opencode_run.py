@@ -51,8 +51,91 @@ def abort_session(sid: str) -> bool:
         return False
 
 
+# A reasoning turn can end with no text part at all (the reasoning ate the output
+# budget) or with a failed provider outcome, while the serve session stays alive
+# and holds every step of the work done so far. Returning an error in those cases
+# sends the caller into the CLI fallback: a blind full restart with no step
+# streaming. So retry inside the same session first.
+FOLLOWUP_NO_TEXT = ("Твой последний ход не завершился текстовым отчётом. "
+                    "Продолжай с текущего состояния и в финале ОБЯЗАТЕЛЬНО "
+                    "верни текстовый отчёт (JSON-контракт задачи).")
+MAX_TEXT_RETRIES = 2
+
+
+def _content_parts(msg):
+    """Content-part types of an assistant message, e.g. ['reasoning']."""
+    return [c.get("type") or "?" for c in ((msg or {}).get("content") or [])]
+
+
+def _msg_count(url, auth, sid):
+    """Current message count of a session, or -1 when it cannot be read."""
+    try:
+        return len(requests.get(url + f"/api/session/{sid}/message",
+                                auth=auth, timeout=15).json().get("data", []))
+    except Exception:
+        return -1
+
+
+def _poll_turn(url, auth, sid, pre_n, prompt_ts, deadline, timeout):
+    """Poll one prompt turn of a live session until it goes idle.
+
+    Returns (status, payload):
+      ("text", text)       - the turn ended with a text report
+      ("incomplete", info) - outcome != succeeded or no text part; the session
+                             is alive and a follow-up prompt may rescue it
+      ("error", err)       - the assistant message carries a provider error
+      ("dead", err)        - transport death: session gone or poll timeout
+    """
+    last_n, stalled = -1, 0
+    while time.time() < deadline:
+        time.sleep(5)
+        try:
+            msgs = requests.get(url + f"/api/session/{sid}/message",
+                                auth=auth, timeout=15).json().get("data", [])
+        except Exception:
+            continue
+        # stall guard: session vanished from active list and no new messages
+        if len(msgs) == last_n:
+            stalled += 1
+            if stalled >= 24:  # ~2 min without progress
+                try:
+                    act = requests.get(url + "/api/session/active", auth=auth,
+                                       timeout=10).json().get("data", {})
+                    if sid not in act:
+                        return "dead", "session died (not active, no new messages)"
+                except Exception:
+                    pass
+        else:
+            stalled = 0
+        last_n = len(msgs)
+        fresh = [m for m in msgs if (m.get("time") or {}).get("created", 0) >= prompt_ts]
+        if len(msgs) <= pre_n and not fresh:
+            continue
+        idles = [m for m in fresh if m.get("type") == "idle"]
+        if not idles:
+            continue
+        outcome = idles[-1].get("outcome")
+        asst = [m for m in fresh if m.get("type") == "assistant"]
+        if outcome != "succeeded" or not asst:
+            return "incomplete", {"outcome": outcome or "unknown",
+                                  "parts": _content_parts(asst[-1] if asst else None),
+                                  "n": len(msgs)}
+        last = asst[-1]
+        if last.get("error"):
+            return "error", "agent error: " + _json.dumps(last["error"])[:200]
+        text = "\n".join(c.get("text", "") for c in last.get("content", [])
+                         if c.get("type") == "text").strip()
+        if not text:
+            return "incomplete", {"outcome": "succeeded",
+                                  "parts": _content_parts(last), "n": len(msgs)}
+        return "text", text
+    return "dead", f"serve timeout after {timeout}s"
+
+
 def _via_serve(agent, workdir, prompt, session, timeout, model):
-    """Returns (text, err)."""
+    """Returns (text, err, transport_dead). transport_dead is True only when the
+    HTTP transport itself died (serve unreachable, session gone, poll timeout)
+    - the only case the caller may answer with a blind CLI restart."""
     url, pw = _serve_cfg()
     auth = ("opencode", pw)
     prov, _, mid = (model or os.environ.get("OPENCODE_MODEL",
@@ -70,7 +153,7 @@ def _via_serve(agent, workdir, prompt, session, timeout, model):
         if r.status_code >= 400:
             g = requests.get(url + f"/api/session/{sid}", auth=auth, timeout=10)
             if g.status_code != 200:
-                return None, f"session create rc={r.status_code}: {r.text[:150]}"
+                return None, f"session create rc={r.status_code}: {r.text[:150]}", True
             # heal sessions bound to a different directory
             loc = ((g.json().get("data") or {}).get("location") or {}).get("directory")
             if loc and os.path.abspath(loc) != workdir:
@@ -78,56 +161,58 @@ def _via_serve(agent, workdir, prompt, session, timeout, model):
                 r = requests.post(url + "/api/session", auth=auth, headers=hdr,
                                   timeout=15, data=_json.dumps(body))
                 if r.status_code >= 400:
-                    return None, f"session recreate rc={r.status_code}"
-        pre_n = len(requests.get(url + f"/api/session/{sid}/message",
-                                 auth=auth, timeout=15).json().get("data", []))
-        prompt_ts = time.time() * 1000 - 2000
-        r = requests.post(url + f"/api/session/{sid}/prompt", auth=auth, headers=hdr,
-                          timeout=30, data=_json.dumps({"text": prompt}))
-        if r.status_code >= 400:
-            return None, f"prompt rc={r.status_code}: {r.text[:150]}"
+                    return None, f"session recreate rc={r.status_code}", True
+        pre_n = _msg_count(url, auth, sid)
         deadline = time.time() + timeout
-        last_n, stalled = -1, 0
+        pending = prompt          # text to post at the start of this round
+        turn_ts = 0.0             # created-ms floor for "messages of this turn"
+        retries = 0
+        lost = None               # last "turn ended without a text report"
         while time.time() < deadline:
-            time.sleep(5)
-            try:
-                msgs = requests.get(url + f"/api/session/{sid}/message",
-                                    auth=auth, timeout=15).json().get("data", [])
-            except Exception:
+            if pending is not None:
+                turn_ts = time.time() * 1000 - 2000
+                r = requests.post(url + f"/api/session/{sid}/prompt", auth=auth,
+                                  headers=hdr, timeout=30,
+                                  data=_json.dumps({"text": pending}))
+                if r.status_code >= 400:
+                    return None, f"prompt rc={r.status_code}: {r.text[:150]}", True
+                pending = None
+            status, payload = _poll_turn(url, auth, sid, pre_n, turn_ts,
+                                         deadline, timeout)
+            if status == "text":
+                return payload, None, False
+            if status == "error":
+                return None, payload, False
+            if status == "dead" and lost is None:
+                return None, payload, True
+            if status == "incomplete":
+                if lost is None:
+                    # observability: which parts did the model actually emit
+                    # (parts=['reasoning'] = output budget eaten,
+                    #  parts=['tool-call'] = it stopped on a tool call)
+                    print(f"⚠️ opencode {agent} {sid}: turn ended with no text "
+                          f"report (outcome={payload['outcome']}, "
+                          f"parts={payload['parts']})", flush=True)
+                lost = payload
+                if retries >= MAX_TEXT_RETRIES:
+                    break
+                if _msg_count(url, auth, sid) > payload["n"]:
+                    # the agent resumed work on its own: wait it out rather than
+                    # making it redo the same steps
+                    continue
+                retries += 1
+                print(f"⚠️ opencode {agent} {sid}: follow-up {retries}/"
+                      f"{MAX_TEXT_RETRIES} in the same session", flush=True)
+                pending = FOLLOWUP_NO_TEXT
                 continue
-            # stall guard: session vanished from active list and no new messages
-            if len(msgs) == last_n:
-                stalled += 1
-                if stalled >= 24:  # ~2 min without progress
-                    try:
-                        act = requests.get(url + "/api/session/active", auth=auth,
-                                           timeout=10).json().get("data", {})
-                        if sid not in act:
-                            return None, "session died (not active, no new messages)"
-                    except Exception:
-                        pass
-            else:
-                stalled = 0
-            last_n = len(msgs)
-            fresh = [m for m in msgs if (m.get("time") or {}).get("created", 0) >= prompt_ts]
-            if len(msgs) <= pre_n and not fresh:
-                continue
-            idles = [m for m in fresh if m.get("type") == "idle"]
-            if not idles:
-                continue
-            outcome = idles[-1].get("outcome")
-            asst = [m for m in fresh if m.get("type") == "assistant"]
-            if outcome != "succeeded" or not asst:
-                return None, f"agent finished: {outcome or 'unknown'}"
-            last = asst[-1]
-            if last.get("error"):
-                return None, "agent error: " + _json.dumps(last["error"])[:200]
-            text = "\n".join(c.get("text", "") for c in last.get("content", [])
-                             if c.get("type") == "text").strip()
-            return (text, None) if text else (None, "agent returned empty text")
-        return None, f"serve timeout after {timeout}s"
+            break                 # dead after an incomplete turn: report that
+        if lost is not None:
+            return None, (f"agent finished without a text report "
+                          f"(outcome={lost['outcome']}, parts={lost['parts']}, "
+                          f"follow-ups={retries})"), False
+        return None, f"serve timeout after {timeout}s", True
     except Exception as e:
-        return None, f"serve error: {str(e)[:200]}"
+        return None, f"serve error: {str(e)[:200]}", True
 
 
 def _via_cli(agent, workdir, prompt, session, timeout, model):
@@ -174,12 +259,17 @@ def opencode_agent(agent, workdir, prompt, session=None, timeout=420, model=None
     in the UI while it is actually working."""
     serve_note = ""
     if _serve_up():
-        text, err = _via_serve(agent, workdir, prompt, session, timeout, model)
+        text, err, dead = _via_serve(agent, workdir, prompt, session, timeout, model)
         if text is not None:
             return True, text, ""
+        if not dead:
+            # The serve session is alive and holds the work done so far (empty
+            # text / failed outcome after the follow-up retries): restarting
+            # through the CLI would throw all of that away.
+            return False, "", f"serve: {err}"
         if os.environ.get("OPENCODE_FALLBACK", "1") == "0":
             return False, "", f"serve: {err}"
-        # HTTP failed -> CLI fallback below
+        # transport died -> CLI fallback below
         serve_note = f"cli-fallback (serve: {str(err)[:120]})"
     else:
         serve_note = "cli (serve not up)"

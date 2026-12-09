@@ -448,6 +448,29 @@ QA-контракт (решение #34) прицелен только на те
 baseline → контракт полный; red → скоуп задачи; binary — мимо; счётчики;
 дефолтный контракт QA). Прогон: `python -m pytest it-lead-mcp-server/tests -q`.
 
+## Спасение «хода без текстового отчёта» (opencode_run)
+
+Ход reasoning-модели может закончиться без text-части (рассуждения съели
+output-бюджет) либо с `outcome != succeeded`, при живой сессии serve. Раньше
+это означало ошибку → CLI-фолбэк → слепой перезапуск сборки. Теперь `_via_serve`
+шлёт в ту же сессию follow-up (`FOLLOWUP_NO_TEXT`, до `MAX_TEXT_RETRIES = 2`) с
+тем же поллингом; CLI-фолбэк остаётся только на смерть транспорта (`_serve_up`
+None, сессия выпала из active и новых сообщений нет, таймаут поллинга). При
+первом empty text в лог пишется `parts=[...]` (типы content-частей последнего
+assistant-сообщения) — он же попадает в `detail` события `build_failed`, если
+ретраи не помогли. Follow-up не дублирует работу: если с момента idle-события
+добавились сообщения, ждём дальше.
+
+Копии синхронны: `mcp-std-coder/mcp-vibe-coding-agent/dependencies/opencode_run.py`
+и `it-lead-mcp-server/it_lead_mcp_server/utils/opencode_run.py`.
+
+Прогон тестов (`requests` замокан, сети нет):
+
+```
+python -m pytest it-lead-mcp-server/tests -q
+python -m pytest mcp-std-coder/mcp-vibe-coding-agent/tests/test_opencode_followup.py -q
+```
+
 ## Visual assets
 
 Изображения не генерировались: заказчик запретил AI-арт. Иконки блока
