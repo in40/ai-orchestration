@@ -35,6 +35,12 @@ DEFAULT_EDGE_PORT = "3080"
 DEFAULT_NGINX_BIN = "/usr/sbin/nginx"
 DEFAULT_EDGE_CONF_DIR = "/etc/nginx/mcp-deployments"
 DEFAULT_PRODUCT_ENV_DIR = "/var/lib/mcp-deploy/product-env"
+# Host ports the pipeline may bind product containers to, when the saved one is
+# taken by a foreign process (PORT_POOL env overrides; '5010-5099' syntax).
+DEFAULT_PORT_POOL = (5010, 5099)
+# Container-side port to publish when a container has neither PortBindings nor
+# ExposedPorts (defensive: recreating it on a new host port still needs one).
+DEFAULT_CONTAINER_PORT = 8080
 
 
 def edge_port():
@@ -122,6 +128,19 @@ def write_env_file(product_name, env_map, dest_dir=None):
     except OSError:
         pass
     return path
+
+
+def product_env_file(product_name, dest_dir=None):
+    """The product's docker --env-file path, materialized from the host .env.
+    None when the product declares no runtime env - then the container runs
+    without --env-file, exactly as it did at deploy time."""
+    env = product_env(product_name)
+    if not env:
+        return None
+    try:
+        return write_env_file(product_name, env, dest_dir)
+    except OSError:
+        return None
 
 
 def render_alias_location(alias, host_port):
@@ -372,6 +391,177 @@ def port_is_listening(port, host="127.0.0.1"):
         return False
 
 
+def container_image(container):
+    """Image name the container was created from, '' when docker doesn't know
+    it. Needed to recreate the container on another port (same image)."""
+    return (_docker(["inspect", "-f", "{{.Config.Image}}", str(container)])
+            or "").strip()
+
+
+def container_port_bindings(container):
+    """[(container_port, host_port)] from HostConfig.PortBindings.
+
+    [] is the incident signature: docker could not bind the requested host
+    port, the container came up anyway and NetworkSettings/PortBindings stayed
+    empty - so the alias proxied to a stranger. Empty bindings must never be
+    reported as a healthy deployment."""
+    out = (_docker(["inspect", "-f",
+                    "{{range $p, $b := .HostConfig.PortBindings}}"
+                    "{{if $b}}{{$p}}={{(index $b 0).HostPort}} {{end}}{{end}}",
+                    str(container)]) or "").strip()
+    pairs = []
+    for chunk in out.split():
+        cport, _, hport = chunk.partition("=")
+        cport = cport.split("/")[0]
+        if cport.isdigit() and hport.isdigit():
+            pairs.append((int(cport), int(hport)))
+    return pairs
+
+
+def container_exposed_ports(container):
+    """Container-side ports the image EXPOSEs, e.g. [8080]. Fallback for the
+    private port when HostConfig.PortBindings came back empty (the incident:
+    docker could not bind the host port, so nothing was recorded there)."""
+    out = (_docker(["inspect", "-f",
+                    "{{range $p, $_ := .Config.ExposedPorts}}{{$p}} {{end}}",
+                    str(container)]) or "").strip()
+    ports = []
+    for chunk in out.split():
+        cport = chunk.split("/")[0]
+        if cport.isdigit() and int(cport) not in ports:
+            ports.append(int(cport))
+    return ports
+
+
+def docker_published_ports():
+    """{host_port: {container_name}} over every RUNNING container, from
+    `docker ps --format {{.Names}}\\t{{.Ports}}`. {} when docker is
+    unavailable. A port published by docker is not free for a new container,
+    even when the socket probe is inconclusive."""
+    out = _docker(["ps", "--format", "{{.Names}}\t{{.Ports}}"])
+    pubs = {}
+    for line in (out or "").splitlines():
+        name, _, ports = line.partition("\t")
+        name = name.strip()
+        if not name:
+            continue
+        for m in re.finditer(r":(\d+)->", ports or ""):
+            pubs.setdefault(int(m.group(1)), set()).add(name)
+    return pubs
+
+
+def port_free(port, ignore=()):
+    """True when 127.0.0.1:port can be bound by a product container: nobody
+    accepts TCP there AND no docker container publishes it.
+
+    `ignore` names containers whose claim on the port does not count - the
+    product's own container, which legitimately holds its port while being
+    restarted. Use before docker start/run of a product: the flux2-image-studio
+    incident was a foreign process on :5001, so `docker restart` came up
+    without PortBindings and the alias served the stranger's 404."""
+    try:
+        p = int(port)
+    except (TypeError, ValueError):
+        return False
+    if p <= 0 or p > 65535:
+        return False
+    ignored = {str(i) for i in (ignore or ()) if i}
+    pubs = docker_published_ports()
+    for name in pubs.get(p, ()):
+        if name not in ignored:
+            return False
+    if p in pubs:
+        # only the product's own container publishes it: restarting that
+        # container re-binds the same port, so there is nothing to move
+        return True
+    return not port_is_listening(p)
+
+
+def port_pool():
+    """Inclusive [lo, hi] range of host ports the pipeline may bind products
+    to. PORT_POOL env: '5010-5099', '5010,5020-5030'. Default 5010-5099."""
+    raw = (os.environ.get("PORT_POOL") or "").strip()
+    ranges = []
+    if raw:
+        for part in raw.replace(";", ",").split(","):
+            part = part.strip()
+            if not part:
+                continue
+            lo, sep, hi = part.partition("-")
+            try:
+                a = int(lo)
+                b = int(hi) if sep and hi.strip() else a
+            except ValueError:
+                continue
+            if sep and not hi.strip():
+                continue
+            if a > b:
+                a, b = b, a
+            ranges.append((max(1, a), min(65535, b)))
+    if not ranges:
+        ranges = [DEFAULT_PORT_POOL]
+    return ranges
+
+
+def pool_ports():
+    """Every candidate port of PORT_POOL, ascending, deduplicated."""
+    seen = []
+    for lo, hi in port_pool():
+        for p in range(lo, hi + 1):
+            if p not in seen:
+                seen.append(p)
+    return sorted(seen)
+
+
+def pick_free_port(current=None, ignore=(), exclude=()):
+    """Nearest free port to `current` inside PORT_POOL (`current` itself is
+    tried first). None when the whole pool is occupied.
+
+    `exclude` lists ports that must not be offered even when they look free -
+    a forced move («Переехать на свободный порт») has to land on a port other
+    than the port it is leaving, and the product's own container makes its
+    current port look free via `ignore`."""
+    skip = {int(e) for e in exclude if e}
+    base = int(current) if current else pool_ports()[0]
+    cands = [base] + sorted(pool_ports(), key=lambda p: (abs(p - base), p))
+    tried = set()
+    for p in cands:
+        if p in tried or p in skip:
+            continue
+        tried.add(p)
+        if port_free(p, ignore=ignore):
+            return p
+    return None
+
+
+def pool_description():
+    """Human-readable PORT_POOL for error messages, e.g. '5010-5099'."""
+    return ",".join(f"{lo}-{hi}" if lo != hi else str(lo)
+                    for lo, hi in port_pool())
+
+
+def runtime_status(container, port=None, state=None):
+    """Honest runtime status of a product container.
+
+    'running' requires ALL THREE: docker says running, the container really has
+    a published host port (PortBindings non-empty) and that port answers TCP.
+    A running container whose port is not bound or does not answer is
+    'degraded' - the misleading 'running' of the incident is exactly this.
+    'exited' when the container exists but is stopped, 'none' when it is gone."""
+    st = state if state is not None else container_state(container)
+    st = (st or "").strip().lower()
+    if not container or not st:
+        return "none"
+    if st != "running":
+        return "exited"
+    bindings = container_port_bindings(container)
+    if not bindings:
+        return "degraded"
+    if port is None:
+        port = bindings[0][1]
+    return "running" if port_is_listening(port) else "degraded"
+
+
 def list_deploy_containers():
     """Every deploy-task-* / deploy-test-* container (running or not):
     [{container, task_id, state}]. [] when docker is unavailable. test-* rows
@@ -544,7 +734,9 @@ def adopt_existing_deployments(conn, log_activity=None):
 
 
 def get_product_runtime(conn, product_id):
-    """{container, status (running/exited/none), url, port} of one product."""
+    """{container, status (running/degraded/exited/none), url, port} of one
+    product. 'running' is only reported when the container is up AND its host
+    port is really bound and answering - see runtime_status."""
     ensure_schema(conn)
     cur = conn.cursor()
     cur.execute("SELECT deploy_container, deploy_port, deploy_url FROM products "
@@ -555,15 +747,148 @@ def get_product_runtime(conn, product_id):
     if not row or not row[0]:
         return {"container": None, "status": "none", "url": None, "port": None}
     container, port, url = row[0], row[1], row[2]
-    state = container_state(container)
-    status = "running" if state == "running" else ("exited" if state else "none")
-    return {"container": container, "status": status,
-            "url": url, "port": int(port) if port else None}
+    port = int(port) if port else None
+    status = runtime_status(container, port)
+    rt = {"container": container, "status": status,
+          "url": url, "port": port}
+    if status == "degraded":
+        rt["reason"] = degraded_reason(container, port)
+    return rt
 
 
-def control_product_runtime(conn, product_id, action):
+def degraded_reason(container, port=None):
+    """Plain-text explanation of a 'degraded' status, for the UI tooltip."""
+    if not container_port_bindings(container):
+        return (f"контейнер {container} запущен, но порт :{port or '?'} к нему "
+                "не привязан (PortBindings пуст) - алиас отдаёт чужое")
+    return f"контейнер {container} запущен, но порт :{port} не отвечает"
+
+
+def product_runtime_row(conn, product_id):
+    """{name, container, port, task_id, url} of a product's deploy state.
+    None when the product or its container record is missing."""
+    try:
+        ensure_schema(conn)
+        cur = conn.cursor()
+        cur.execute("SELECT name, deploy_container, deploy_port, "
+                    "deploy_task_id, deploy_url FROM products WHERE id=%s",
+                    (int(product_id),))
+        row = cur.fetchone()
+        conn.commit()
+        cur.close()
+    except Exception:
+        return None
+    if not row or not row[1]:
+        return None
+    return {"name": row[0], "container": row[1],
+            "port": int(row[2]) if row[2] else None,
+            "task_id": row[3], "url": row[4]}
+
+
+def recreate_container_on_port(row, new_port, env_file=None):
+    """docker rm -f + docker run of the SAME image, publishing `new_port`
+    instead of the bound one (plus the product's --env-file). Returns
+    (True, '') or (False, <plain text error>)."""
+    container, image = row["container"], row.get("image") or ""
+    bindings = row.get("bindings") or []
+    if not image:
+        return False, f"docker inspect {container}: образ не определён"
+    cports = [c for c, _h in bindings] or container_exposed_ports(container) \
+        or [DEFAULT_CONTAINER_PORT]
+    try:
+        subprocess.run(["docker", "rm", "-f", str(container)],
+                       capture_output=True, text=True, timeout=90)
+        cmd = ["docker", "run", "-d", "--name", str(container),
+               "--restart", "unless-stopped"]
+        for cp in cports:
+            # bind loopback: the :3080 edge proxies to 127.0.0.1:<port> and
+            # port_free probes the same address
+            cmd += ["-p", f"127.0.0.1:{int(new_port)}:{cp}"]
+        if env_file:
+            cmd += ["--env-file", str(env_file)]
+        cmd.append(image)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired:
+        return False, f"docker run {container}: таймаут"
+    except Exception as e:
+        return False, f"docker run {container}: {e}"
+    if getattr(r, "returncode", 1) != 0:
+        err = ((getattr(r, "stderr", "") or "") or
+               (getattr(r, "stdout", "") or "")).strip()
+        return False, f"docker run {container}: {err or 'контейнер не создан'}"
+    return True, ""
+
+
+def rebind_product_port(conn, product_id, log_activity=None, force=False):
+    """Move the product's container to the nearest free port of PORT_POOL.
+
+    Live case (flux2-image-studio): a foreign process took :5001, the operator
+    pressed «Перезапустить продукт», docker came up WITHOUT PortBindings, the
+    nginx alias started serving the stranger's 404 and the UI still said
+    'running'. Here the saved port is checked before anything is started, the
+    container is recreated on a free port with the same image and the product's
+    --env-file, products.deploy_port is updated, the alias is regenerated and a
+    port_rebound activity event is written.
+
+    force=True rebinds even when the saved port looks free (the UI's «Переехать
+    на свободный порт» button). Returns {"success", "port", "container", "url"}
+    or {"success": False, "error": <plain text>} - never a traceback."""
+    row = product_runtime_row(conn, product_id)
+    if not row:
+        return {"success": False,
+                "error": "у продукта ещё нет задеплоенного контейнера"}
+    container, old_port = row["container"], row["port"]
+    if not force and port_free(old_port, ignore=[container]):
+        return {"success": True, "port": old_port, "container": container,
+                "url": row["url"], "rebound": False}
+    image = container_image(container)
+    if not image:
+        return {"success": False,
+                "error": f"docker inspect {container}: контейнер не найден, "
+                         "пересоздание на новый порт невозможно"}
+    new_port = pick_free_port(old_port, ignore=[container],
+                              exclude=[old_port] if force else ())
+    if not new_port:
+        return {"success": False,
+                "error": (
+                    f"весь пул {pool_description()} занят - освободите порт "
+                    "или расширьте PORT_POOL" if force else
+                    f"порт :{old_port} занят и весь пул "
+                    f"{pool_description()} тоже - освободите порт или "
+                    "расширьте PORT_POOL")}
+    bindings = container_port_bindings(container)
+    env_file = product_env_file(row["name"])
+    ok, err = recreate_container_on_port(
+        {"container": container, "image": image, "bindings": bindings},
+        new_port, env_file)
+    if not ok:
+        return {"success": False, "error": err}
+    alias = alias_for(row["name"])
+    url = apply_alias(row["name"], row["task_id"], new_port) or row["url"]
+    remember_deployment(conn, product_id, container, new_port,
+                        row["task_id"], alias, url)
+    if log_activity and row["task_id"]:
+        try:
+            log_activity(row["task_id"], "port_rebound", agent="it-lead",
+                         detail=f"порт :{old_port} был занят - контейнер "
+                                f"{container} пересоздан на :{new_port}, "
+                                f"алиас /{alias}/ обновлён"
+                                + (" (принудительно)" if force else ""))
+        except Exception:
+            pass
+    return {"success": True, "port": new_port, "container": container,
+            "url": url, "rebound": True, "old_port": old_port}
+
+
+def control_product_runtime(conn, product_id, action, force_new_port=False,
+                            log_activity=None):
     """docker start/stop/restart of the product's own container. Any failure
-    comes back as {"success": False, "error": <plain text>} - never a traceback."""
+    comes back as {"success": False, "error": <plain text>} - never a traceback.
+
+    start/restart first check that the saved deploy_port is still free for this
+    product (port_free); when it is held by a foreign process or docker
+    container - or force_new_port is set - the container is recreated on the
+    nearest free port of PORT_POOL instead of coming up without PortBindings."""
     action = str(action or "").strip().lower()
     if action not in RUNTIME_ACTIONS:
         return {"success": False,
@@ -574,6 +899,17 @@ def control_product_runtime(conn, product_id, action):
     if not container:
         return {"success": False,
                 "error": "у продукта ещё нет задеплоенного контейнера"}
+    if action in ("start", "restart"):
+        if force_new_port or not port_free(rt.get("port"), ignore=[container]):
+            res = rebind_product_port(conn, product_id,
+                                      log_activity=log_activity,
+                                      force=bool(force_new_port))
+            if not res.get("success"):
+                return res
+            rt = get_product_runtime(conn, product_id)
+            return {"success": True, "action": action, "container": container,
+                    "status": rt.get("status"), "url": rt.get("url"),
+                    "port": res.get("port"), "rebound": res.get("rebound", True)}
     try:
         r = subprocess.run(["docker", action, str(container)],
                            capture_output=True, text=True, timeout=90)
@@ -607,16 +943,17 @@ def list_product_runtimes(conn):
     pending = deploy_pending_map(conn)
     out = []
     for pid, name, container, port, url, task_id in rows:
-        state = container_state(container) if container else ""
-        status = ("running" if state == "running" else
-                  "exited" if state else "none")
+        port = int(port) if port else None
+        status = runtime_status(container, port) if container else "none"
         row = {"product_id": pid, "name": name,
                "container": container or None,
-               "port": int(port) if port else None,
+               "port": port,
                "url": url or None,
                "status": status,
                "task_id": task_id or None,
                "title": titles.get(task_id, "") if task_id else ""}
+        if status == "degraded":
+            row["reason"] = degraded_reason(container, port)
         # 'deploy pending' chip: an unfinished deploy task exists for this
         # product - the section is not broken, the pipeline is still working
         if pid in pending:

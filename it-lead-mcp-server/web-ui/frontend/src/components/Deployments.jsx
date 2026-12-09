@@ -46,7 +46,8 @@ import {
   Science as TestIcon,
   RestartAlt as RestartIcon,
   Inventory as ProductIcon,
-  RocketLaunch as RocketIcon
+  RocketLaunch as RocketIcon,
+  SwapHoriz as MoveIcon
 } from '@mui/icons-material';
 import axios from 'axios';
 import DeploymentTester from './DeploymentTester';
@@ -142,14 +143,25 @@ const Deployments = () => {
 
   // ------------------------------------------------ product runtime controls
 
-  const handleProductAction = async (product, action) => {
+  // action 'start' with forceNewPort = «Переехать на свободный порт»: the IT
+  // Lead backend recreates the container on the nearest free PORT_POOL port
+  // instead of coming up without PortBindings next to a foreign listener.
+  const handleProductAction = async (product, action, forceNewPort = false) => {
     if (action === 'stop' &&
         !window.confirm(`Остановить продукт «${product.name}» (контейнер ${product.container})? Это продакшн: URL перестанет отвечать.`)) {
       return;
     }
+    if (forceNewPort &&
+        !window.confirm(
+          `Переехать на свободный порт для «${product.name}»? ` +
+          `Контейнер ${product.container} будет пересоздан на порту из пула ` +
+          'PORT_POOL, адрес продукта изменится.')) {
+      return;
+    }
     setProductBusy(product.product_id);
     try {
-      await axios.post(`/api/products/${product.product_id}/runtime/${action}`);
+      await axios.post(`/api/products/${product.product_id}/runtime/${action}`,
+                       forceNewPort ? { force_new_port: true } : {});
       fetchProducts();
     } catch (err) {
       console.error(`Error ${action}ning product:`, err);
@@ -188,10 +200,18 @@ const Deployments = () => {
     }
   };
 
+  // a container that exists and is up: 'degraded' counts - stop/restart must
+  // stay available, the incident was exactly a restart of a degraded product
+  const isLive = (status) => status === 'running' || status === 'degraded';
+
   const productStatusMeta = (status) => {
     switch (status) {
       case 'running':
         return { label: 'running', color: 'success' };
+      case 'degraded':
+        // container is up but its port is not bound / does not answer:
+        // never shown as the false 'running'
+        return { label: 'degraded', color: 'warning' };
       case 'exited':
         return { label: 'exited', color: 'error' };
       default:
@@ -381,13 +401,20 @@ const Deployments = () => {
                     </TableCell>
                     <TableCell>
                       <Box sx={{ display: 'flex', gap: 0.5, alignItems: 'center' }}>
-                        <Chip
-                          icon={p.status === 'running' ? <CheckCircleIcon />
-                            : p.deploy_pending ? <WarningIcon /> : <ErrorIcon />}
-                          label={meta.label}
-                          color={p.status !== 'running' && p.deploy_pending ? 'warning' : meta.color}
-                          size="small"
-                        />
+                        <Tooltip title={p.status === 'degraded'
+                          ? (p.reason || 'контейнер запущен, но порт не отвечает')
+                          : ''}>
+                          <span>
+                            <Chip
+                              icon={p.status === 'running' ? <CheckCircleIcon />
+                                : p.status === 'degraded' ? <WarningIcon />
+                                : p.deploy_pending ? <WarningIcon /> : <ErrorIcon />}
+                              label={meta.label}
+                              color={p.status !== 'running' && p.deploy_pending ? 'warning' : meta.color}
+                              size="small"
+                            />
+                          </span>
+                        </Tooltip>
                         {p.deploy_pending && (
                           <Chip label="deploy pending" size="small" color="info"
                             variant="outlined" />
@@ -443,7 +470,7 @@ const Deployments = () => {
                         <IconButton
                           size="small"
                           color="warning"
-                          disabled={busy || p.status !== 'running'}
+                          disabled={busy || !isLive(p.status) || !p.container}
                           onClick={() => handleProductAction(p, 'stop')}
                           title="Остановить продукт"
                         >
@@ -452,12 +479,26 @@ const Deployments = () => {
                         <IconButton
                           size="small"
                           color="primary"
-                          disabled={busy || p.status !== 'running'}
+                          disabled={busy || !isLive(p.status) || !p.container}
                           onClick={() => handleProductAction(p, 'restart')}
-                          title="Перезапустить продукт"
+                          title="Перезапустить продукт (занятый порт переезжает сам)"
                         >
                           <RestartIcon />
                         </IconButton>
+                        {p.status === 'degraded' && (
+                          <Button
+                            size="small"
+                            variant="outlined"
+                            color="warning"
+                            startIcon={busy ? <CircularProgress size={14} /> : <MoveIcon />}
+                            disabled={busy}
+                            onClick={() => handleProductAction(p, 'start', true)}
+                            title={p.reason
+                              || 'контейнер запущен, но порт не привязан / не отвечает'}
+                          >
+                            Переехать на свободный порт
+                          </Button>
+                        )}
                       </Box>
                     </TableCell>
                   </TableRow>
