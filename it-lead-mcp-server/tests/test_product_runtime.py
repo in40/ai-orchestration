@@ -21,6 +21,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # it-lead-mc
 sys.path.insert(0, ROOT)
 
 from it_lead_mcp_server.utils import product_deploy as pd  # noqa: E402
+from it_lead_mcp_server.utils import products  # noqa: E402
 
 
 # ------------------------------------------------------------- fake DB plumbing
@@ -52,6 +53,8 @@ class FakeCursor:
             self._rows = d.get("titles", [])
         elif s.startswith("SELECT deploy_container, deploy_port, deploy_url"):
             self._rows = d.get("one_product", [])
+        elif s.startswith("SELECT name, deploy_container"):
+            self._rows = d.get("row5", [])
         else:
             self._rows = []
 
@@ -77,10 +80,19 @@ class FakeConn:
         pass
 
 
-def fake_docker(states=None, ports=None, ps_lines=None, fail=False):
-    """Stand in for subprocess.run on docker CLI calls. Returns (calls, run)."""
+def fake_docker(states=None, ports=None, ps_lines=None, fail=False, bindings=None,
+                exposed=None, images=None):
+    """Stand in for subprocess.run on docker CLI calls. Returns (calls, run).
+
+    `ports` answers the single-host-port inspect (container_host_port);
+    `bindings` answers the full PortBindings dump (container_port_bindings)
+    with strings like '8080/tcp=5005'; `exposed` answers ExposedPorts,
+    `images` answers Config.Image; `ps_lines` is `docker ps --format`."""
     states = states or {}
     ports = ports or {}
+    bindings = bindings or {}
+    exposed = exposed or {}
+    images = images or {}
     calls = []
 
     def run(cmd, *a, **kw):
@@ -99,7 +111,14 @@ def fake_docker(states=None, ports=None, ps_lines=None, fail=False):
                 return types.SimpleNamespace(returncode=1, stdout="",
                                              stderr="Error: No such object")
         elif "PortBindings" in joined:
-            out = str(ports.get(cmd[-1], ""))
+            if "={{(index" in joined:
+                out = str(bindings.get(cmd[-1], ""))
+            else:
+                out = str(ports.get(cmd[-1], ""))
+        elif "Config.ExposedPorts" in joined:
+            out = str(exposed.get(cmd[-1], ""))
+        elif "Config.Image" in joined:
+            out = str(images.get(cmd[-1], ""))
         return types.SimpleNamespace(returncode=0, stdout=out, stderr="")
 
     return calls, run
@@ -288,7 +307,10 @@ def test_adopt_survives_docker_down(monkeypatch):
 
 def test_get_product_runtime_states(monkeypatch):
     conn = FakeConn({"one_product": [("deploy-task-9", 5005, "http://h:3080/f/")]})
-    _, run = fake_docker(states={"deploy-task-9": "running"})
+    # 'running' now requires a bound AND answering port, not just State.Status
+    _listening(monkeypatch, [5005])
+    _, run = fake_docker(states={"deploy-task-9": "running"},
+                         bindings={"deploy-task-9": "8080/tcp=5005"})
     monkeypatch.setattr(pd.subprocess, "run", run)
     rt = pd.get_product_runtime(conn, 2)
     assert rt == {"container": "deploy-task-9", "status": "running",
@@ -320,11 +342,15 @@ def test_get_product_runtime_checks_docker_not_columns(monkeypatch):
 
 def test_control_product_runtime_start_stop(monkeypatch):
     conn = FakeConn({"one_product": [("deploy-task-9", 5005, "http://h:3080/f/")]})
-    calls, run = fake_docker(states={"deploy-task-9": "running"})
+    _listening(monkeypatch, [5005])
+    calls, run = fake_docker(states={"deploy-task-9": "running"},
+                             bindings={"deploy-task-9": "8080/tcp=5005"},
+                             ps_lines=["deploy-task-9\t127.0.0.1:5005->8080/tcp"])
     monkeypatch.setattr(pd.subprocess, "run", run)
 
     res = pd.control_product_runtime(conn, 2, "start")
     assert res["success"] is True and res["status"] == "running"
+    assert not res.get("rebound")
     docker_calls = [c for c in calls if c[:2] == ["docker", "start"]]
     assert docker_calls and docker_calls[0][2] == "deploy-task-9"
 
@@ -375,6 +401,188 @@ def test_list_product_runtimes_rows(monkeypatch):
                      "url": "http://h:3080/flux2-image-studio/",
                      "status": "exited", "task_id": "task-9",
                      "title": "Задеплоить flux2-image-studio"}]
+
+
+# ------------------------------------------- port pool / rebind (rework) ------
+
+def _rebind_scenario(pool="5010-5015"):
+    """flux2-image-studio: container runs, its saved port :5001 was taken by a
+    FOREIGN process, so docker came up without PortBindings."""
+    return FakeConn({
+        "row5": [("flux2-image-studio", "deploy-task-9", 5001,
+                  "task-9", "http://h:3080/flux2-image-studio/")],
+        # same products row, as read by get_product_runtime (control endpoint)
+        "one_product": [("deploy-task-9", 5001,
+                         "http://h:3080/flux2-image-studio/")],
+    }), pool
+
+
+def test_port_free_checks_socket_and_docker(monkeypatch):
+    """port_free = nothing listens on 127.0.0.1:port AND no docker container
+    publishes it. Either alone is enough to call the port busy."""
+    _, run = fake_docker(ps_lines=["other\t127.0.0.1:5050->8080/tcp"])
+    monkeypatch.setattr(pd.subprocess, "run", run)
+    _listening(monkeypatch, [])
+    assert pd.port_free(5040) is True            # nothing there at all
+    assert pd.port_free(5050) is False           # a container publishes it
+    _listening(monkeypatch, [5040])
+    assert pd.port_free(5040) is False           # a foreign process listens
+    assert pd.port_free(5050, ignore=["other"]) is True   # our own port is ours
+
+
+def test_rebind_moves_container_to_next_free_port(monkeypatch):
+    """Acceptance (1): saved port occupied -> nearest free port of PORT_POOL,
+    container recreated, products.deploy_port updated, port_rebound logged."""
+    monkeypatch.setenv("PORT_POOL", "5010-5015")
+    conn, _pool = _rebind_scenario()
+    _listening(monkeypatch, [5001])          # the foreign process on :5001
+    calls, run = fake_docker(
+        states={"deploy-task-9": "running"},
+        images={"deploy-task-9": "deploy-task-9:latest"},
+        bindings={},                          # PortBindings empty: the incident
+        exposed={"deploy-task-9": "8080/tcp"})
+    monkeypatch.setattr(pd.subprocess, "run", run)
+    monkeypatch.setattr(pd, "product_env_file", lambda name, dest_dir=None: "/env/f.env")
+    urls = []
+    monkeypatch.setattr(pd, "apply_alias",
+                        lambda name, task_id, port: urls.append((name, task_id, port))
+                        or f"http://h:3080/{pd.alias_for(name)}/")
+    events = []
+    monkeypatch.setattr(products, "sync_backup_mirror", lambda *a, **k: None)
+
+    res = pd.rebind_product_port(conn, 2, log_activity=lambda *a, **k: events.append((a, k)))
+
+    assert res["success"] is True and res["port"] == 5010 and res["rebound"] is True
+    runs = [c for c in calls if c[:2] == ["docker", "run"]]
+    assert any(c[:2] == ["docker", "rm"] for c in calls)
+    assert runs and runs[0][0] == "docker"
+    assert "127.0.0.1:5010:8080" in runs[0]
+    assert "--env-file" in runs[0] and "/env/f.env" in runs[0]
+    assert "deploy-task-9:latest" in runs[0]
+    assert urls == [("flux2-image-studio", "task-9", 5010)]
+    upd = conn.data["updates"][-1]
+    assert 5010 in upd and upd[-1] == 2          # deploy_port updated for product 2
+    assert events and events[0][0][1] == "port_rebound"
+    assert "5001" in events[0][1]["detail"] and "5010" in events[0][1]["detail"]
+
+
+def test_rebind_keeps_port_when_it_is_free(monkeypatch):
+    """No conflict, no move: rebind without force is a no-op on a free port."""
+    monkeypatch.setenv("PORT_POOL", "5010-5015")
+    conn, _ = _rebind_scenario()
+    _listening(monkeypatch, [])
+    calls, run = fake_docker(states={"deploy-task-9": "running"},
+                             images={"deploy-task-9": "img"})
+    monkeypatch.setattr(pd.subprocess, "run", run)
+    res = pd.rebind_product_port(conn, 2)
+    assert res["success"] is True and res["rebound"] is False and res["port"] == 5001
+    assert not [c for c in calls if c[:2] == ["docker", "run"]]
+
+
+def test_rebind_whole_pool_busy_is_a_plain_text_error(monkeypatch):
+    """Acceptance (3): every port of PORT_POOL occupied -> clear error, the
+    container is left alone (no rm/run, no alias rewrite)."""
+    monkeypatch.setenv("PORT_POOL", "5010-5011")
+    conn, _ = _rebind_scenario()
+    _listening(monkeypatch, [5001, 5010, 5011])
+    calls, run = fake_docker(states={"deploy-task-9": "running"},
+                             images={"deploy-task-9": "img"})
+    monkeypatch.setattr(pd.subprocess, "run", run)
+    res = pd.rebind_product_port(conn, 2)
+    assert res["success"] is False
+    assert "5010-5011" in res["error"] and "PORT_POOL" in res["error"]
+    assert not [c for c in calls if c[:2] in (["docker", "run"], ["docker", "rm"])]
+    assert "updates" not in conn.data
+
+
+def test_control_runtime_rebinds_on_start_when_port_taken(monkeypatch):
+    """«Перезапустить продукт» with :5001 taken must rebind, not restart into a
+    container without PortBindings."""
+    monkeypatch.setenv("PORT_POOL", "5010-5015")
+    conn, _ = _rebind_scenario()
+    _listening(monkeypatch, [5001])
+    calls, run = fake_docker(states={"deploy-task-9": "running"},
+                             images={"deploy-task-9": "img:1"},
+                             exposed={"deploy-task-9": "8080/tcp"})
+    monkeypatch.setattr(pd.subprocess, "run", run)
+    monkeypatch.setattr(pd, "product_env_file", lambda name, dest_dir=None: None)
+    monkeypatch.setattr(pd, "apply_alias", lambda *a: "http://h:3080/flux2-image-studio/")
+    monkeypatch.setattr(products, "sync_backup_mirror", lambda *a, **k: None)
+    events = []
+    res = pd.control_product_runtime(conn, 2, "restart",
+                                     log_activity=lambda *a, **k: events.append(a))
+    assert res["success"] is True and res["rebound"] is True and res["port"] == 5010
+    assert not [c for c in calls if c[:2] == ["docker", "restart"]]
+    assert [c for c in calls if c[:2] == ["docker", "run"]]
+    assert events and events[0][1] == "port_rebound"
+
+
+def test_control_runtime_force_new_port(monkeypatch):
+    """«Переехать на свободный порт»: force_new_port moves even a live product."""
+    monkeypatch.setenv("PORT_POOL", "5010-5015")
+    conn, _ = _rebind_scenario()
+    _listening(monkeypatch, [5001])
+    calls, run = fake_docker(states={"deploy-task-9": "running"},
+                             images={"deploy-task-9": "img:1"},
+                             exposed={"deploy-task-9": "8080/tcp"},
+                             ps_lines=["deploy-task-9\t127.0.0.1:5001->8080/tcp"])
+    monkeypatch.setattr(pd.subprocess, "run", run)
+    monkeypatch.setattr(pd, "product_env_file", lambda name, dest_dir=None: None)
+    monkeypatch.setattr(pd, "apply_alias", lambda *a: "http://h:3080/flux2-image-studio/")
+    monkeypatch.setattr(products, "sync_backup_mirror", lambda *a, **k: None)
+    res = pd.control_product_runtime(conn, 2, "start", force_new_port=True)
+    assert res["success"] is True and res["port"] == 5010
+    assert [c for c in calls if c[:2] == ["docker", "run"]]
+
+
+def test_running_without_port_bindings_is_degraded(monkeypatch):
+    """Acceptance (2): State.Status=running but PortBindings empty -> the UI
+    must see 'degraded', never the false 'running'."""
+    conn = FakeConn({"one_product": [("deploy-task-9", 5001,
+                                      "http://h:3080/flux2-image-studio/")]})
+    _listening(monkeypatch, [5001])   # a FOREIGN process answers on :5001
+    _, run = fake_docker(states={"deploy-task-9": "running"}, bindings={})
+    monkeypatch.setattr(pd.subprocess, "run", run)
+    rt = pd.get_product_runtime(conn, 2)
+    assert rt["status"] == "degraded"
+    assert "не привязан" in rt["reason"]
+    assert pd.runtime_status("deploy-task-9", 5001) == "degraded"
+
+
+def test_running_with_unanswered_port_is_degraded(monkeypatch):
+    """Bound port that does not answer is degraded too (not 'running')."""
+    conn = FakeConn({"one_product": [("deploy-task-9", 5005, "http://h:3080/f/")]})
+    _listening(monkeypatch, [])
+    _, run = fake_docker(states={"deploy-task-9": "running"},
+                         bindings={"deploy-task-9": "8080/tcp=5005"})
+    monkeypatch.setattr(pd.subprocess, "run", run)
+    rt = pd.get_product_runtime(conn, 2)
+    assert rt["status"] == "degraded" and "не отвечает" in rt["reason"]
+
+
+def test_list_product_runtimes_marks_degraded(monkeypatch):
+    """The Deployments list carries the same honest status + tooltip reason."""
+    conn = FakeConn({
+        "products_full": [(2, "flux2-image-studio", "deploy-task-9", 5001,
+                           "http://h:3080/flux2-image-studio/", "task-9")],
+        "titles": [],
+    })
+    _listening(monkeypatch, [5001])
+    _, run = fake_docker(states={"deploy-task-9": "running"}, bindings={})
+    monkeypatch.setattr(pd.subprocess, "run", run)
+    rows = pd.list_product_runtimes(conn)
+    assert rows[0]["status"] == "degraded" and "reason" in rows[0]
+
+
+def test_port_pool_parsing(monkeypatch):
+    """PORT_POOL accepts 'lo-hi' and lists; default is 5010-5099."""
+    monkeypatch.delenv("PORT_POOL", raising=False)
+    assert pd.port_pool() == [(5010, 5099)]
+    monkeypatch.setenv("PORT_POOL", "5010-5012,5020")
+    assert pd.port_pool() == [(5010, 5012), (5020, 5020)]
+    assert pd.pool_description() == "5010-5012,5020"
+    monkeypatch.setenv("PORT_POOL", "junk")
+    assert pd.port_pool() == [(5010, 5099)]
 
 
 # ------------------------------------------------------- web-ui backend routes
@@ -448,6 +656,48 @@ def test_products_runtime_error_surfaces_as_text(webui_main, monkeypatch):
     r = client.post("/api/products/2/runtime/stop")
     assert r.status_code == 502
     assert "Error response from daemon" in r.json()["detail"]
+
+
+def test_control_runtime_endpoint_forwards_force_new_port(webui_main, monkeypatch):
+    """«Переехать на свободный порт» reaches the tool as force_new_port=true;
+    a plain start does not carry the flag at all."""
+    def impl(name, args):
+        return {"success": True, "action": args.get("action"),
+                "port": 5010, "rebound": bool(args.get("force_new_port"))}
+
+    client, calls = _client(webui_main, monkeypatch, tool_impl=impl)
+
+    r = client.post("/api/products/2/runtime/start", json={"force_new_port": True})
+    assert r.status_code == 200 and r.json()["rebound"] is True
+    assert ("control_product_runtime",
+            {"id": 2, "action": "start", "force_new_port": True}) in calls
+
+    r = client.post("/api/products/2/runtime/start")
+    assert r.status_code == 200
+    assert ("control_product_runtime", {"id": 2, "action": "start"}) in calls
+
+
+def test_mcp_tool_forwards_force_new_port(monkeypatch):
+    """The IT Lead MCP tool must not drop force_new_port on its way from the
+    web-ui endpoint down to product_deploy.control_product_runtime."""
+    from it_lead_mcp_server.handlers.human_interface_handlers import (
+        HumanInterfaceHandlers)
+
+    seen = {}
+
+    def fake_control(conn, pid, action, force_new_port=False, log_activity=None):
+        seen.update({"pid": pid, "action": action, "force": force_new_port})
+        return {"success": True, "port": 5010, "rebound": force_new_port}
+
+    monkeypatch.setattr(pd, "control_product_runtime", fake_control)
+    stub = types.SimpleNamespace(
+        task_storage=types.SimpleNamespace(connection=object()),
+        task_assignment_manager=None)
+    res = HumanInterfaceHandlers._execute_tool(
+        stub, {"name": "control_product_runtime"},
+        {"id": 2, "action": "start", "force_new_port": True})
+    assert res["success"] is True
+    assert seen == {"pid": 2, "action": "start", "force": True}
 
 
 def test_products_runtimes_backfills_first(webui_main, monkeypatch):

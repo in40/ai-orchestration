@@ -348,12 +348,18 @@ class HumanInterfaceHandlers:
             {
                 "name": "control_product_runtime",
                 "description": "docker start/stop/restart of the product's own "
-                               "container. Errors come back as plain text.",
+                               "container. A start/restart whose saved port is "
+                               "taken rebinds to the nearest free PORT_POOL "
+                               "port. force_new_port=true moves it even when "
+                               "the saved port looks free. Errors come back "
+                               "as plain text.",
                 "inputSchema": {"type": "object",
                                 "properties": {"id": {"type": "integer"},
                                                "action": {"type": "string",
                                                           "enum": ["start", "stop",
-                                                                   "restart"]}},
+                                                                   "restart"]},
+                                               "force_new_port": {
+                                                   "type": "boolean"}},
                                 "required": ["id", "action"]}
             },
             {
@@ -551,7 +557,8 @@ class HumanInterfaceHandlers:
             try:
                 return product_deploy.control_product_runtime(
                     self.task_storage.connection, int(arguments.get("id", 0)),
-                    arguments.get("action", ""))
+                    arguments.get("action", ""),
+                    force_new_port=bool(arguments.get("force_new_port")))
             except Exception as e:
                 return {"success": False, "error": str(e)[:300]}
         elif tool_name == "get_task_titles":
