@@ -1,0 +1,5 @@
+// Root build file for the OpenVPN 3 core spike AAR.
+// Spike only: proves the openvpn3 core cross-compiles to arm64 via NDK + gradle.
+plugins {
+    id 'com.android.library' version '8.5.2' apply false
+}

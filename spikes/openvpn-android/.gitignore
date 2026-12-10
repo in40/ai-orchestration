@@ -1,0 +1,29 @@
+# Spike build products -- none of these belong in the repo.
+work/
+build/
+
+# The redacted captures in logs/ ARE the evidence for REPORT.md, so they ship;
+# the unredacted capture never does (03_connect_dacha.sh deletes it, this is the
+# belt to those braces).
+logs/*.raw.log
+
+# NEVER commit client configs or key material (the spike reads them by host path).
+*.ovpn
+*.key
+*.p12
+*.pfx
+*.pem
+*.crt
+
+# Gradle / Android
+.gradle/
+android/.gradle/
+android/**/build/
+local.properties
+captures/
+*.aar
+*.so
+
+# Python
+__pycache__/
+*.pyc

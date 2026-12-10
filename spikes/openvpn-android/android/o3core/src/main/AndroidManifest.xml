@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Spike library module: no components, no permissions.
+     A product build would declare the VpnService here. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" />

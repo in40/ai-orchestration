@@ -1,0 +1,52 @@
+plugins {
+    id 'com.android.library'
+}
+
+// openvpn3 core source tree (cloned by 02_build_openvpn3_linux.sh) and the
+// arm64 dep prefix from 04a_build_android_deps.sh -- both passed by
+// 04_build_android_aar.sh on the gradle command line.
+def openvpn3Core = file(project.findProperty('openvpn3CoreDir') ?: '../work/openvpn3').absolutePath
+def opensslArm64 = (project.findProperty('opensslArm64Dir') ?: '').toString()
+
+android {
+    namespace 'org.openvpn.o3core'
+    compileSdk 34
+    ndkVersion '26.1.10909125'
+
+    defaultConfig {
+        minSdk 24
+        externalNativeBuild {
+            cmake {
+                arguments "-DOPENVPN3_CORE_DIR=$openvpn3Core",
+                          "-DOPENSSL_ROOT_DIR=$opensslArm64",
+                          // Findasio.cmake is a bare find_path(asio.hpp); the
+                          // cross-built include prefix must be named explicitly.
+                          "-DASIO_INCLUDE_DIR=$opensslArm64/include"
+                abiFilters 'arm64-v8a'
+                targets 'o3core'
+                cFlags ''
+                cppFlags '-Wno-unused-parameter'
+            }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path 'src/main/cpp/CMakeLists.txt'
+            version '3.31.6'
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+        }
+    }
+
+    lint { abortOnError = false }
+}
