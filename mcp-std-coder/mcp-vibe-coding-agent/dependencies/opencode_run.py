@@ -51,6 +51,37 @@ def abort_session(sid: str) -> bool:
         return False
 
 
+def session_progress(sid: str):
+    """(steps_count, last_step) of a serve session; (None, '') if unreachable.
+
+    steps_count is how many tool calls the agent has made, last_step a short
+    description of the newest one. This is what lets a caller tell a slow build
+    from a wedged one without touching the workspace; (None, '') means 'no
+    serve' (CLI fallback) and the caller falls back to file mtimes.
+    """
+    url, pw = _serve_cfg()
+    if not url:
+        return None, ""
+    try:
+        msgs = requests.get(url + f"/api/session/{sid}/message",
+                            auth=("opencode", pw),
+                            timeout=15).json().get("data", [])
+    except Exception:
+        return None, ""
+    steps, last = 0, ""
+    for m in msgs:
+        for c in (m.get("content") or []):
+            if c.get("type") != "tool":
+                continue
+            steps += 1
+            inp = c.get("input") or {}
+            arg = str(inp.get("path") or inp.get("command")
+                     or inp.get("description") or "")[:60]
+            name = str(c.get("tool") or c.get("name") or "?")
+            last = f"{name}: {arg}".strip(": ")
+    return steps, last[:120]
+
+
 # A reasoning turn can end with no text part at all (the reasoning ate the output
 # budget) or with a failed provider outcome, while the serve session stays alive
 # and holds every step of the work done so far. Returning an error in those cases

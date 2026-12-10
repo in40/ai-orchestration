@@ -331,7 +331,10 @@ RESUME_AFTER_GLITCH = (
 def _opencode_coder_build(ws, tid, prompt):
     """opencode_agent for the build session + transient-glitch retries."""
     from .opencode_run import opencode_agent
-    timeout = int(os.environ.get("OPENCODE_BUILD_TIMEOUT", "2400"))
+    from .build_jobs import build_max_seconds
+    # BUILD_MAX_SECONDS (default 4 h) is the internal build limit: a legitimate
+    # C++/NDK compile is slow, not wedged, and must not be killed at 40 min.
+    timeout = build_max_seconds()
     ok, text, err = opencode_agent("coder", ws, prompt,
                                    session=f"ses-build-{tid}", timeout=timeout)
     for retry in range(2):
@@ -1099,8 +1102,14 @@ import threading
 # Global thread pool executor for async operations
 executor = ThreadPoolExecutor(max_workers=10)
 
-def register_vibe_coding_tool(server_handlers):
-    """Register the vibe coding tools with the server handlers."""
+def register_vibe_coding_tool(server_handlers, app=None):
+    """Register the vibe coding tools with the server handlers.
+
+    app: optional FastAPI instance of the HTTP transport. When given, the
+    build-job status is also exposed as a plain `GET /build/{job_id}` so an
+    operator (or a generic HTTP tester) can poll a build without speaking
+    JSON-RPC.
+    """
     # Import the task manager (could be in-memory or PostgreSQL-based)
     from .postgres_task_manager import create_task_manager, TaskStatus
 
@@ -1330,6 +1339,20 @@ def register_vibe_coding_tool(server_handlers):
                 "required": ["task_id"],
             },
         })
+    if not any(t["name"] == "build_status" for t in server_handlers.tools):
+        server_handlers.tools.append({
+            "name": "build_status",
+            "description": "Poll a build_project job started in job mode (the default): "
+                           "status running|done|failed|cancelled plus progress (steps_count, "
+                           "last_step, files_changed, mtime_newest) so a slow build is never "
+                           "mistaken for a dead one. Equivalent to GET /build/{job_id}.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"job_id": {"type": "string",
+                                          "description": "job_id returned by build_project"}},
+                "required": ["job_id"],
+            },
+        })
 
     # Notify that tools have changed
     if hasattr(server_handlers, 'notification_manager') and server_handlers.notification_manager:
@@ -1338,7 +1361,39 @@ def register_vibe_coding_tool(server_handlers):
     # Add the tool execution logic to the _execute_tool method by extending it
     original_execute_tool = server_handlers._execute_tool
 
+    def _build_project_worker(arguments, job=None):
+        """Job-thread entry point: re-enter this handler in sync mode.
+
+        The build body lives below in the plain `build_project` branch of the
+        same handler, so a background job and a legacy synchronous call run one
+        implementation - no drift between the two paths.
+        """
+        if job is not None and not job.get("ws"):
+            job["ws"] = str(Path(tempfile.gettempdir()) / "oc-builds"
+                            / str(arguments.get("task_id") or "unassigned"))
+        return enhanced_execute_tool({"name": "build_project"},
+                                     dict(arguments, sync=True))
+
     def enhanced_execute_tool(tool, arguments):
+        if tool["name"] == "build_project" and not arguments.get("sync"):
+            # Job mode (the default): answer with a job id right away and keep
+            # compiling in a background thread. Blocking the HTTP call for an
+            # hour was the bug - the caller's read timeout killed live-but-slow
+            # builds (task-1796909889496: a 89-step C++/NDK compile).
+            from .build_jobs import start_build_job
+            ws = Path(tempfile.gettempdir()) / "oc-builds" / str(
+                arguments.get("task_id") or "unassigned")
+            return start_build_job(arguments, _build_project_worker, workspace=ws)
+
+        if tool["name"] == "build_status":
+            from .build_jobs import build_job_status
+            jid = str(arguments.get("job_id") or "")
+            st = build_job_status(jid)
+            if st is None:
+                return {"job_id": jid, "status": "unknown",
+                        "error": f"unknown build job: {jid}"}
+            return st
+
         if tool["name"] == "generate_file":
             path = arguments.get("path", "")
             base = path.rsplit("/", 1)[-1]
@@ -1625,12 +1680,17 @@ Overall project goal:
 
         if tool["name"] == "abort_build":
             # operator cancellation: kill the serve session so the blocked
-            # build/resume call unwinds promptly instead of running to timeout
+            # build/resume call unwinds promptly instead of running to timeout,
+            # and cancel the background job (its thread, its build children) so
+            # a job-mode build does not keep compiling behind the cancellation.
             tid = arguments.get("task_id", "unassigned")
             try:
                 from .opencode_run import abort_session
+                from .build_jobs import abort_build_jobs_for_task
+                cancelled = abort_build_jobs_for_task(tid)
                 ok = abort_session(f"ses-build-{tid}")
-                return {"success": bool(ok), "session": f"ses-build-{tid}"}
+                return {"success": bool(ok) or cancelled > 0,
+                        "session": f"ses-build-{tid}", "jobs_cancelled": cancelled}
             except Exception as e:
                 return {"success": False, "error": str(e)[:200]}
 
@@ -1806,3 +1866,28 @@ Overall project goal:
             return original_execute_tool(tool, arguments)
 
     server_handlers._execute_tool = enhanced_execute_tool
+
+    if app is not None:
+        _register_build_http_routes(app)
+
+
+def _register_build_http_routes(app):
+    """Expose the build-job status over plain HTTP: GET /build/{job_id}.
+
+    build_project is a JSON-RPC tool (that is how it-lead calls it), but the
+    status of a long build must be readable by anything: curl, a browser, a
+    monitoring probe. Same payload as the build_status tool.
+    """
+    def _status(job_id: str):
+        from .build_jobs import build_job_status
+        st = build_job_status(str(job_id))
+        if st is None:
+            return {"job_id": str(job_id), "status": "unknown",
+                    "error": f"unknown build job: {job_id}"}
+        return st
+
+    try:
+        app.add_api_route(f"/build/{{job_id}}", _status, methods=["GET"],
+                          name="build_job_status", tags=["build"])
+    except Exception as e:  # a transport without routing must not break startup
+        print(f"⚠️ GET /build/{{job_id}} not exposed: {e}", flush=True)

@@ -38,6 +38,35 @@ _PIPELINE_SEM = threading.BoundedSemaphore(PIPELINE_SLOTS)
 # call time so tests and ops can tune them.
 SLOT_STARVE_SECONDS = float(os.environ.get("SLOT_STARVE_SECONDS", "900") or 900)
 SLOT_WAIT_LOG_SECONDS = float(os.environ.get("SLOT_WAIT_LOG_SECONDS", "1800") or 1800)
+
+# Build transport knobs, read at call time so ops (and tests) can retune them
+# without a restart. A build is a JOB now, not a blocking HTTP call: the coder
+# returns a job_id and the pipeline polls, so the only real limit is how long a
+# legitimate compile may take (BUILD_MAX_SECONDS, default 4 h) - not the read
+# timeout of one request that used to kill live work at the hour mark.
+_BUILD_JOB_CAPS = {}      # coder endpoint -> supports build_status?
+
+
+def _build_poll_seconds():
+    try:
+        return max(1.0, float(os.environ.get("BUILD_POLL_SECONDS", "30") or 30))
+    except ValueError:
+        return 30.0
+
+
+def _build_quiet_log_seconds():
+    try:
+        return max(30.0, float(os.environ.get("BUILD_QUIET_LOG_SECONDS", "300") or 300))
+    except ValueError:
+        return 300.0
+
+
+def _build_max_seconds():
+    try:
+        raw = os.environ.get("BUILD_MAX_SECONDS") or os.environ.get("OPENCODE_BUILD_TIMEOUT")
+        return max(60, int(float(raw or 4 * 3600)))
+    except (TypeError, ValueError):
+        return 4 * 3600
 SLOT_POLL_SECONDS = float(os.environ.get("SLOT_POLL_SECONDS", "60") or 60)
 
 
@@ -2608,6 +2637,134 @@ class TaskAssignmentManager:
         except Exception:
             return ""
 
+    # ------------------------------------------------------------------
+    # build_project transport: job mode (default) + legacy synchronous fallback.
+    #
+    # The old code made ONE blocking requests call with read timeout 3600; a
+    # legitimate C++/NDK compile that ran past the hour killed a live task at
+    # step 89 with 'Read timed out'. The coder now hands back a job_id and
+    # compiles in its own thread, and we poll its status. A coder without job
+    # support keeps the old blocking path (back-compat: resume_build et al.).
+    # ------------------------------------------------------------------
+    BUILD_JOB_MISS_LIMIT = 3
+
+    def _coder_tool_call(self, coder_endpoint, name, arguments, timeout, rid=None):
+        """One JSON-RPC tools/call to the coder; returns the unwrapped result."""
+        r = requests.post(coder_endpoint, json={
+            "jsonrpc": "2.0", "id": rid or f"{name}-{int(time.time() * 1000)}",
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}}, timeout=timeout)
+        out = r.json().get("result", {})
+        if isinstance(out, dict) and isinstance(out.get("result"), dict):
+            out = out["result"]
+        return out
+
+    def _coder_supports_build_jobs(self, coder_endpoint):
+        """Does this implementation-engineer expose build_status? Probed once
+        per endpoint via tools/list and cached: an older coder must keep the
+        old blocking call rather than fail on an unknown tool."""
+        cached = _BUILD_JOB_CAPS.get(coder_endpoint)
+        if cached is not None:
+            return cached
+        ok = False
+        try:
+            r = requests.post(coder_endpoint, json={"jsonrpc": "2.0", "id": "tools-list",
+                                                    "method": "tools/list", "params": {}},
+                              timeout=20)
+            tools = (r.json().get("result") or {}).get("tools") or []
+            ok = any(isinstance(t, dict) and t.get("name") == "build_status" for t in tools)
+        except Exception as e:
+            print(f"⚠️ build_status probe failed for {coder_endpoint}: {e}", flush=True)
+        _BUILD_JOB_CAPS[coder_endpoint] = ok
+        return ok
+
+    def _coder_build_project(self, task_id, coder_endpoint, build_args, stop):
+        """Run build_project over the coder endpoint; returns its result dict."""
+        if not self._coder_supports_build_jobs(coder_endpoint):
+            return self._coder_tool_call(coder_endpoint, "build_project",
+                                         dict(build_args, sync=True), 3600,
+                                         rid=f"build-{task_id}")
+        started = self._coder_tool_call(coder_endpoint, "build_project",
+                                        dict(build_args, sync=False), 120,
+                                        rid=f"build-{task_id}")
+        jid = started.get("job_id") if isinstance(started, dict) else None
+        if not jid:
+            # the coder answered without a job id: whatever it returned IS the
+            # result (an intermediate build that knows `sync` but not jobs)
+            return started if isinstance(started, dict) else {"error": str(started)[:400]}
+        self._log_activity(task_id, "build_job_started", agent="implementation-engineer",
+                           detail=f"job {jid}; poll {int(_build_poll_seconds())}s, "
+                                  f"лимит {_build_max_seconds()}s")
+        return self._poll_build_job(task_id, coder_endpoint, jid, stop)
+
+    def _poll_build_job(self, task_id, coder_endpoint, job_id, stop):
+        """Poll a build job to a terminal state; returns the build result dict.
+
+        Never loops forever: a job that vanishes (implementation-engineer was
+        restarted mid-build) or a coder that stops answering status polls turns
+        into a plain error the pipeline can report, not a silent spin.
+        """
+        limit = _build_max_seconds()
+        deadline = time.time() + limit + 600
+        misses, last_quiet, prev = 0, time.time(), None
+        while True:
+            if stop.wait(_build_poll_seconds()):
+                return {"error": "build cancelled while waiting for the job"}
+            if time.time() > deadline:
+                return {"error": f"build job {job_id} exceeded BUILD_MAX_SECONDS ({limit}s)"}
+            try:
+                st = self._coder_tool_call(coder_endpoint, "build_status",
+                                           {"job_id": job_id}, 30,
+                                           rid=f"build-status-{task_id}")
+            except Exception as e:
+                misses += 1
+                if misses >= self.BUILD_JOB_MISS_LIMIT:
+                    return {"error": f"build job {job_id} unreachable after {misses} polls: "
+                                     f"{str(e)[:150]} (implementation-engineer restarted?)"}
+                continue
+            if not isinstance(st, dict) or st.get("status") in (None, "unknown"):
+                misses += 1
+                if misses >= self.BUILD_JOB_MISS_LIMIT:
+                    return {"error": f"build job {job_id} is gone on the coder "
+                                     f"(implementation-engineer restarted?) - resume needed"}
+                continue
+            misses = 0
+            status = st.get("status")
+            if status == "running":
+                now = time.time()
+                if now - last_quiet >= _build_quiet_log_seconds():
+                    self._log_build_quiet(task_id, st, prev)
+                    last_quiet = now
+                prev = st
+                continue
+            res = st.get("result") if isinstance(st.get("result"), dict) else None
+            if status == "done":
+                return res if res is not None else {"error": "build job finished without a result"}
+            if status == "cancelled":
+                return res or {"error": st.get("error") or "build cancelled"}
+            # failed: prefer the coder's own payload (it may carry need_info or
+            # the validation error the synchronous response used to return)
+            return res or {"error": st.get("error") or "build job failed"}
+
+    def _log_build_quiet(self, task_id, st, prev):
+        """The periodic 'the build is still alive' line, sourced from the job's
+        own progress fields (steps/files/mtime) and not only from the SSE
+        activity stream, which goes silent in the opencode CLI fallback."""
+        moved = (not prev
+                 or int(st.get("steps_count") or 0) > int(prev.get("steps_count") or 0)
+                 or int(st.get("files_changed") or 0) > int(prev.get("files_changed") or 0)
+                 or float(st.get("mtime_newest") or 0) > float(prev.get("mtime_newest") or 0))
+        detail = (f"шагов {st.get('steps_count', 0)}, изменено файлов "
+                  f"{st.get('files_changed', 0)}, последний шаг: "
+                  f"{str(st.get('last_step') or '')[:90]}")
+        if moved:
+            self._log_activity(task_id, "build_quiet_progress",
+                               agent="implementation-engineer", detail=detail)
+        else:
+            self._log_activity(task_id, "build_silent", agent="implementation-engineer",
+                               detail=f"нет движения "
+                                      f"{int(_build_quiet_log_seconds() // 60)} мин: {detail}")
+
     def _build_via_opencode(self, task_id, task_description, file_manifest,
                             coder_endpoint, metadata, base_tree=None):
         """Phase A: one opencode coder session for the whole manifest.
@@ -2639,8 +2796,13 @@ class TaskAssignmentManager:
                                   args=(task_id, sid, stop),
                                   kwargs={"beat": beat}, daemon=True)
             watcher.start()
-            _thr.Thread(target=self._silence_watchdog, args=(task_id, stop, beat),
-                        daemon=True).start()
+            # In job mode the poll loop itself reports quiet progress from the
+            # job's status fields, so the SSE-based silence watchdog would only
+            # duplicate it. Without job support nothing else is watching.
+            job_mode = self._coder_supports_build_jobs(coder_endpoint)
+            if not job_mode:
+                _thr.Thread(target=self._silence_watchdog, args=(task_id, stop, beat),
+                            daemon=True).start()
             _thr.Event().wait(3)  # let the SSE stream connect before the session starts
             # native attachments (photos shipped with the task): the web-ui
             # backend stores them on THIS host; the coder copies them into
@@ -2651,26 +2813,21 @@ class TaskAssignmentManager:
             except Exception:
                 has_att = False
             try:
-                r = requests.post(coder_endpoint, json={
-                    "jsonrpc": "2.0", "id": f"build-{task_id}", "method": "tools/call",
-                    "params": {"name": "build_project", "arguments": {
-                        "task_id": task_id, "manifest": manifest_str,
-                        "project_description": task_description,
-                        "spec_context": (metadata or {}).get("spec_context", ""),
-                        "conventions": self._retro_conventions_text(),
-                        **({"visual_assets": self._md_value(metadata, "visual_assets")}
-                           if self._md_value(metadata, "visual_assets") else {}),
-                        **({"mockup_html": (metadata or {}).get("mockup_html")}
-                           if (metadata or {}).get("mockup_html") else {}),
-                        **({"attachments_dir": att_dir} if has_att else {}),
-                        **({"base_tree": base_tree,
-                            "fix_instructions": task_description} if base_tree else {})}}},
-                    timeout=3600)
+                out = self._coder_build_project(task_id, coder_endpoint, {
+                    "task_id": task_id, "manifest": manifest_str,
+                    "project_description": task_description,
+                    "spec_context": (metadata or {}).get("spec_context", ""),
+                    "conventions": self._retro_conventions_text(),
+                    **({"visual_assets": self._md_value(metadata, "visual_assets")}
+                       if self._md_value(metadata, "visual_assets") else {}),
+                    **({"mockup_html": (metadata or {}).get("mockup_html")}
+                       if (metadata or {}).get("mockup_html") else {}),
+                    **({"attachments_dir": att_dir} if has_att else {}),
+                    **({"base_tree": base_tree,
+                        "fix_instructions": task_description} if base_tree else {}),
+                }, stop)
             finally:
                 stop.set()
-            out = r.json().get("result", {})
-            if isinstance(out, dict) and isinstance(out.get("result"), dict):
-                out = out["result"]
             # V2: coder paused mid-build on unguessable values. Ask the
             # requestor, then resume the SAME session - its context (files
             # already written, reasoning) survives the pause.
