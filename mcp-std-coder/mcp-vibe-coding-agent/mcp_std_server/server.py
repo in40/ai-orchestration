@@ -273,7 +273,10 @@ class McpServer:
 
     def _register_vibe_coding_tool(self):
         """Register the vibe coding tool with the server handlers"""
-        register_vibe_coding_tool(self.server_handlers)
+        # the transport's FastAPI app is passed through so a build job's status
+        # is also reachable as a plain GET /build/{job_id}
+        register_vibe_coding_tool(self.server_handlers,
+                                  app=getattr(self.transport, "app", None))
         # Also register the implementation engineer tools
         register_implementation_engineer_tools(self.server_handlers)
 

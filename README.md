@@ -469,7 +469,52 @@ assistant-сообщения) — он же попадает в `detail` соб�
 ```
 python -m pytest it-lead-mcp-server/tests -q
 python -m pytest mcp-std-coder/mcp-vibe-coding-agent/tests/test_opencode_followup.py -q
+python -m pytest mcp-std-coder/mcp-vibe-coding-agent/tests/test_build_jobs.py -q
+python -m pytest it-lead-mcp-server/tests/test_build_job_poll.py -q
 ```
+
+## Сборка как job (`build_project`)
+
+Раньше `build_project` был блокирующим HTTP-вызовом: it-лид держал один
+`requests`-запрос к implementation-engineer (порт 3060) с read timeout 3600, и
+легитимная долгая компиляция (NDK/boost/openvpn3 — час и больше) рвала задачу
+на живом шаге с `Read timed out`. Теперь сборка — это job, а не таймаут.
+
+Сервер сборки (`mcp-std-coder/mcp-vibe-coding-agent`, реестр jobs —
+`dependencies/build_jobs.py`):
+
+- `build_project` по умолчанию отвечает сразу: `{"job_id", "status": "started",
+  "task_id"}`; сама сборка крутится в фоновом потоке сервиса.
+- Статус: JSON-RPC-тул `build_status` (`{"job_id": ...}`) или plain
+  `GET /build/{job_id}` на том же HTTP-транспорте. Ответ:
+  `{status: running|done|failed|cancelled, steps_count, last_step,
+  files_changed, mtime_newest, error?, result?}` — `result` отдаётся и при
+  `failed`, чтобы не потерять `need_info` висячей сборки.
+- Внутренний лимит — `BUILD_MAX_SECONDS` из `.env` (дефолт 14400 = 4 часа),
+  а не жёсткий час. Превышение job помечает `failed` с явной причиной, сессию
+  opencode он убивает.
+- `abort_build` (`{"task_id": ...}`) теперь реально останавливает job: снимает
+  serve-сессию, убивает дочерние процессы сборки (командная строка которых
+  содержит путь воркспейса) и помечает job `cancelled`; ответ содержит
+  `jobs_cancelled`.
+- Обратная совместимость: `build_project` с `sync: true` выполняется ровно как
+  раньше, блокирующим вызовом — `resume_build` и прочие существующие callers
+  менять не нужно.
+
+Вызывающая сторона (`it-lead-mcp-server`, `utils/task_assignment.py`):
+
+- `_coder_supports_build_jobs` один раз на эндпоинт смотрит `tools/list`: есть
+  `build_status` — работаем job-режимом, нет — прежнее блокирующее обращение с
+  `timeout=3600`.
+- `_poll_build_job` опрашивает статус каждые `BUILD_POLL_SECONDS` (дефолт 30);
+  каждые `BUILD_QUIET_LOG_SECONDS` (дефолт 300) пишет `build_quiet_progress`,
+  если шаги/файлы/mtime двигаются, иначе `build_silent` — источник прогресса
+  теперь поля статуса job, а не только SSE-активность (в CLI-фолбэке stream
+  молчит).
+- Цикл не может крутиться вечно: `done`/`failed`/`cancelled` обрабатываются
+  штатно, три неудачных опроса подряд (или `status: unknown`, то есть
+  implementation-engineer перезапустился и реестр job'ов потерял) дают понятную
+  ошибку, а дедлайн `BUILD_MAX_SECONDS + 600` страхует от вечно `running`.
 
 ## Visual assets
 
