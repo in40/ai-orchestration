@@ -2,7 +2,7 @@
 description: Implements a complete multi-file project from MANIFEST.md, self-verifying
 mode: primary
 model: hallogen/qwen3.8-next
-steps: 40
+steps: 120
 permissions:
   - action: question
     resource: "*"
