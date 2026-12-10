@@ -1,0 +1,14 @@
+# dependencies (stdlib only)
+#
+# The OpenVPN-3 spike's Python tooling (scripts/redact_log.py,
+# scripts/check_secrets.py and spikes/openvpn-android/tests/) imports only the
+# Python standard library, so nothing is installed here.
+#
+# Everything the spike actually needs is a *build-time* system toolchain, not a
+# Python package -- see spikes/openvpn-android/scripts/env.sh (OVPN3_BUILD_DEPS)
+# and spikes/openvpn-android/README.md:
+#   cmake g++ ninja-build pkg-config git curl iproute2
+#   libasio-dev libcap-dev libfmt-dev liblz4-dev libjsoncpp-dev libssl-dev
+#   libxxhash-dev libnl-genl-3-dev
+# plus the Android SDK/NDK delivered by sdkmanager (NDK r26, CMake 3.31.6).
+# None of these are product dependencies.
