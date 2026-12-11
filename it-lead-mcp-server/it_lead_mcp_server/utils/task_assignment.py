@@ -2712,6 +2712,23 @@ class TaskAssignmentManager:
                 return {"error": "build cancelled while waiting for the job"}
             if time.time() > deadline:
                 return {"error": f"build job {job_id} exceeded BUILD_MAX_SECONDS ({limit}s)"}
+            # a finished job persists its terminal state (.build-result.json);
+            # a lost/degraded/timed-out status route must not orphan it
+            try:
+                rf = Path(tempfile.gettempdir()) / "oc-builds" / str(task_id) \
+                    / ".build-result.json"
+                if rf.exists():
+                    data = json.loads(rf.read_text(encoding="utf-8"))
+                    if data.get("job_id") == job_id and \
+                            data.get("status") in ("done", "failed", "cancelled"):
+                        res = data.get("result") if isinstance(data.get("result"), dict) else None
+                        if data["status"] == "done":
+                            return res or {"error": "build job finished without a result"}
+                        if data["status"] == "cancelled":
+                            return res or {"error": data.get("error") or "build cancelled"}
+                        return res or {"error": data.get("error") or "build job failed"}
+            except Exception:
+                pass
             try:
                 st = self._coder_tool_call(coder_endpoint, "build_status",
                                            {"job_id": job_id}, 30,
