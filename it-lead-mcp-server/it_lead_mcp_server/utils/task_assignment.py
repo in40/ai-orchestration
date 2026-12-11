@@ -4670,6 +4670,25 @@ class TaskAssignmentManager:
                                 "перебазировали на актуальный main; гейты "
                                 "перепроверены на ребейзнутом дереве.\n")
 
+                # unconditional sync with main before push (operator fix
+                # 2026-12-11): the coder commits the whole seeded tree, so any
+                # file main moved ahead of shows up in the PR as a silent
+                # revert - the detector above only catches file intersections.
+                # A clean merge makes the PR diff exactly the task's own work;
+                # a conflict is parked honestly instead of merged by hand.
+                mrg = run("git", "merge", "-q", "origin/main", "-m",
+                          f"merge main before PR ({task_id})")
+                if mrg.returncode != 0:
+                    run("git", "merge", "--abort")
+                    self._update_task_status(
+                        task_id, "needs_revision",
+                        "main разошёлся с файлами задачи — слияние с конфликтом; "
+                        "нужен пересев задачи на актуальную базу", force=True)
+                    self._log_activity(task_id, "pr_merge_conflict", agent="it-lead",
+                                       detail="git merge origin/main: конфликт — "
+                                              "PR не открыт")
+                    return
+
                 push_url = _prod.auth_push_url(work_repo) or work_repo
                 p = run("git", "push", "--force", push_url,
                         f"HEAD:refs/heads/{branch}")
@@ -4678,7 +4697,7 @@ class TaskAssignmentManager:
                                        detail=f"push failed: "
                                               f"{_prod.redact(p.stderr)[:140]}")
                     return
-                st = run("git", "diff", "--shortstat", "HEAD~1", "HEAD")
+                st = run("git", "diff", "--shortstat", "origin/main", "HEAD")
                 m = re.search(r"(\d+) insertions?.*?(\d+) deletions?",
                               (st.stdout or ""))
                 if m and int(m.group(2)) > 500 and int(m.group(2)) > 2 * int(m.group(1)):
