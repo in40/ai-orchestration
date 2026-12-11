@@ -9,6 +9,10 @@ import json
 
 # Add parent directory to path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# The it_lead_mcp_server package lives under it-lead-mcp-server/
+_IT_LEAD_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "it-lead-mcp-server")
+if _IT_LEAD_DIR not in sys.path:
+    sys.path.insert(0, _IT_LEAD_DIR)
 
 def test_git_storage():
     """Test Git storage module"""

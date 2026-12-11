@@ -318,7 +318,7 @@ class GitResultStorage:
         
         # Commit to Git
         commit_sha = self._git_commit(
-            f"Task {task_id}: {metadata.get('agent', 'agent')} generated code",
+            f"Task {task_id}: {(metadata or {}).get('agent', 'agent')} generated code",
             [str(code_file), str(meta_file)]
         )
         
@@ -387,7 +387,7 @@ class GitResultStorage:
         
         # Commit to Git
         commit_sha = self._git_commit(
-            f"Task {task_id}: {metadata.get('agent', 'agent')} generated document",
+            f"Task {task_id}: {(metadata or {}).get('agent', 'agent')} generated document",
             [str(doc_file), str(meta_file)]
         )
         
@@ -465,7 +465,7 @@ class GitResultStorage:
         
         # Commit to Git
         commit_sha = self._git_commit(
-            f"Task {task_id}: {metadata.get('agent', 'agent')} generated config",
+            f"Task {task_id}: {(metadata or {}).get('agent', 'agent')} generated config",
             [str(config_file), str(meta_file)]
         )
         
