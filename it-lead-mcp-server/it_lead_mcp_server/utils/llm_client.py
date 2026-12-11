@@ -2,6 +2,7 @@
 Mock LLM Client for IT Lead MCP Server
 Provides LLM functionality for enhanced capabilities
 """
+import os
 import requests
 import json
 from typing import Dict, Any, Optional
@@ -32,7 +33,10 @@ class MockLlmClient:
                 "messages": [
                     {"role": "user", "content": prompt}
                 ],
-                "temperature": temperature
+                "temperature": temperature,
+                # explicit: the server default (8192) is tiny for reasoning
+                # models — reasoning eats the budget and the text comes out empty
+                "max_tokens": int(os.environ.get("LLM_MAX_TOKENS", "65536"))
             }
 
             print(f"🔍 Calling LLM with timeout={timeout}s, model={self.llm_model}")

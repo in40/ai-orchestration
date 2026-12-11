@@ -1452,7 +1452,7 @@ Rules:
 Overall project goal:
 {arguments.get('project_description', '')}""",
                 arguments.get("vibe_level", 3), server_handlers,
-                    max_tokens=16384,
+                    max_tokens=int(os.environ.get("LLM_MAX_TOKENS", "65536")),
                     reasoning_effort="low",
                     allow_continuations=base.endswith((".py", ".js", ".ts", ".html", ".htm", ".css")),
                     return_partial_on_cap=not base.endswith((".py", ".js", ".ts", ".html", ".htm", ".css")))
@@ -1744,7 +1744,7 @@ Overall project goal:
                         "file content, no fences or commentary.\n\nFile path: " + path +
                         "\nReported error:\n" + str(arguments.get("error", ""))[-2000:] +
                         "\n\nCurrent file:\n" + original,
-                        2, server_handlers, max_tokens=16384, reasoning_effort="low"))
+                        2, server_handlers, max_tokens=int(os.environ.get("LLM_MAX_TOKENS", "65536")), reasoning_effort="low"))
                     if not fixed.strip():
                         return {"error": "patch_file produced empty output"}
                     if path.endswith(".py"):
