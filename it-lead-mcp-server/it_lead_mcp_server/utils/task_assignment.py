@@ -3116,6 +3116,34 @@ class TaskAssignmentManager:
             pass
         return []
 
+    def _llm_autoanswer(self, task_id, field, question, why=""):
+        """autoclari: LLM stage of auto-answering. IT Lead answers from the
+        task text itself when the answer is derivable or a safe default;
+        anything uncertain returns None and the human is paged as before.
+        Disable with AUTOCLARIFY=0."""
+        if os.environ.get("AUTOCLARIFY", "1").strip().lower() in ("0", "false", "off"):
+            return None
+        try:
+            desc, _md = self._md_of(task_id)
+            desc = (desc or "")[:4000]
+            prompt = (
+                "Ты — IT Lead. Исполнитель задачи задал уточняющий вопрос. "
+                "Ответь ОДНОЙ короткой строкой, только если ответ однозначно "
+                "выводится из текста задачи или это безопасное стандартное "
+                "значение (путь, имя, режим по умолчанию). Если ответа в тексте "
+                "нет и угадать нельзя — ответь ровно NO.\n"
+                f"ЗАДАЧА:\n{desc}\n"
+                f"ВОПРОС: {question}\n"
+                f"ПОЧЕМУ НУЖНО: {why}\n"
+                "Ответ (или NO):")
+            raw = self.llm_client.call_llm(prompt, temperature=0.1, timeout=90)
+            ans = (raw or "").strip().strip('"')
+            if not ans or ans.upper().startswith("NO") and len(ans) < 6:
+                return None
+            return (ans, False)
+        except Exception:
+            return None
+
     @classmethod
     def _context_autoanswer(cls, field, question="", has_product=False,
                             has_attachments=False):
@@ -3199,6 +3227,10 @@ class TaskAssignmentManager:
                 auto = self._context_autoanswer(field, question,
                                                 has_product, has_attachments)
                 src = "task_context"
+            if not auto:
+                auto = self._llm_autoanswer(task_id, field, question,
+                                            str(it.get("why") or ""))
+                src = "llm_auto"
             if auto:
                 text, is_secret = auto if isinstance(auto, tuple) else (auto, False)
                 entry = {"id": f"clr-{int(time.time())}-{i}", "field": field,
