@@ -409,7 +409,7 @@ class QaEngineerServerHandlers(McpServerHandlers):
             r = _rq.post(url, json={
                 "model": model,
                 "messages": [{"role": "user", "content": prompt}],
-                "temperature": 0.2, "max_tokens": 2048,
+                "temperature": 0.2, "max_tokens": int(os.environ.get("LLM_MAX_TOKENS", "65536")),
                 "reasoning_effort": "low"}, timeout=240)
             txt = r.json()["choices"][0]["message"]["content"]
             s, t = txt.find("{"), txt.rfind("}")
@@ -463,7 +463,7 @@ When unsure, verdict=pass and put the doubt into issues.
             prompt = self.VISUAL_RUBRIC.replace("{desc}",
                                                  (arguments.get("task_description") or "")[:3000])
             r = _rq.post(url, json={
-                "model": model, "temperature": 0.1, "max_tokens": 2048,
+                "model": model, "temperature": 0.1, "max_tokens": int(os.environ.get("LLM_MAX_TOKENS", "65536")),
                 "reasoning_effort": "low",
                 "messages": [{"role": "user", "content": [
                     {"type": "text", "text": prompt},

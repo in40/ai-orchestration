@@ -36,7 +36,10 @@ class MockLlmClient:
                 "temperature": temperature,
                 # explicit: the server default (8192) is tiny for reasoning
                 # models — reasoning eats the budget and the text comes out empty
-                "max_tokens": int(os.environ.get("LLM_MAX_TOKENS", "65536"))
+                "max_tokens": int(os.environ.get("LLM_MAX_TOKENS", "65536")),
+                # usually low; a reasoning model on low effort is enough for
+                # planning calls — escalation to high happens on empty output
+                "reasoning_effort": os.environ.get("LLM_REASONING_EFFORT", "low"),
             }
 
             print(f"🔍 Calling LLM with timeout={timeout}s, model={self.llm_model}")
@@ -47,7 +50,21 @@ class MockLlmClient:
                 result = response.json()
                 # Extract the content from the response
                 if "choices" in result and len(result["choices"]) > 0:
-                    return result["choices"][0]["message"]["content"]
+                    content = result["choices"][0]["message"]["content"]
+                    if not (content or "").strip():
+                        # empty content from a reasoning model: escalate the
+                        # effort once and retry before giving up
+                        print("⚠️ LLM returned empty content — retrying with "
+                              "reasoning_effort=high")
+                        data["reasoning_effort"] = "high"
+                        response = requests.post(self.llm_provider_url,
+                                                 headers=headers, json=data,
+                                                 timeout=timeout)
+                        if response.status_code == 200:
+                            result = response.json()
+                            if "choices" in result and len(result["choices"]) > 0:
+                                return result["choices"][0]["message"]["content"]
+                    return content
                 else:
                     return "LLM response format not recognized"
             else:
