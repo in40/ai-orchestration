@@ -361,6 +361,13 @@ def test_control_product_runtime_start_stop(monkeypatch):
 
 def test_control_product_runtime_errors_are_plain_text(monkeypatch):
     conn = FakeConn({"one_product": [("deploy-task-9", 5005, None)]})
+    # Hermetic: the restart path first probes 127.0.0.1:5005 with a real
+    # socket (port_free -> port_is_listening). On a host where :5005 is
+    # taken the probe flips control_product_runtime into the rebind branch
+    # and the docker error below never surfaces. Stub the probe like every
+    # other test here does, so the assertion tests the docker-restart error
+    # path independently of host port state.
+    _listening(monkeypatch, [])
 
     def run_fail(cmd, *a, **kw):
         return types.SimpleNamespace(returncode=1, stdout="",
@@ -590,6 +597,9 @@ def test_port_pool_parsing(monkeypatch):
 @pytest.fixture(scope="module")
 def webui_main():
     """Import the FastAPI app with the env it needs (settings + static mounts)."""
+    # The QA smoke venv has pytest (+requests) only; these route tests
+    # genuinely need FastAPI's TestClient, so skip (not error) without it.
+    pytest.importorskip("fastapi", reason="web-ui route tests need FastAPI")
     os.environ.setdefault("LLM_MODEL", "test/model")
     os.environ.setdefault("SHOTS_DIR", tempfile.mkdtemp(prefix="shots-"))
     os.environ.setdefault("ARTIFACTS_DIR", tempfile.mkdtemp(prefix="arts-"))

@@ -2712,23 +2712,6 @@ class TaskAssignmentManager:
                 return {"error": "build cancelled while waiting for the job"}
             if time.time() > deadline:
                 return {"error": f"build job {job_id} exceeded BUILD_MAX_SECONDS ({limit}s)"}
-            # a finished job persists its terminal state (.build-result.json);
-            # a lost/degraded/timed-out status route must not orphan it
-            try:
-                rf = Path(tempfile.gettempdir()) / "oc-builds" / str(task_id) \
-                    / ".build-result.json"
-                if rf.exists():
-                    data = json.loads(rf.read_text(encoding="utf-8"))
-                    if data.get("job_id") == job_id and \
-                            data.get("status") in ("done", "failed", "cancelled"):
-                        res = data.get("result") if isinstance(data.get("result"), dict) else None
-                        if data["status"] == "done":
-                            return res or {"error": "build job finished without a result"}
-                        if data["status"] == "cancelled":
-                            return res or {"error": data.get("error") or "build cancelled"}
-                        return res or {"error": data.get("error") or "build job failed"}
-            except Exception:
-                pass
             try:
                 st = self._coder_tool_call(coder_endpoint, "build_status",
                                            {"job_id": job_id}, 30,
@@ -2756,37 +2739,11 @@ class TaskAssignmentManager:
                     return {"error": f"build job {job_id} unreachable after {misses} polls: "
                                      f"{str(e)[:150]} (implementation-engineer restarted?)"}
                 continue
-            if not isinstance(st, dict) or st.get("status") is None:
-                # degraded response (error envelope / empty / malformed): the
-                # server may be under load with parallel builds. This is NOT an
-                # explicit "unknown" — probe the serve session like a timeout
-                # before counting a loss (false-gone killed live builds).
-                try:
-                    from .opencode_run import session_progress
-                    steps, last = session_progress(f"ses-build-{task_id}")
-                except Exception:
-                    steps, last = None, ""
-                if steps is not None:
-                    now = time.time()
-                    if now - last_quiet >= _build_quiet_log_seconds():
-                        self._log_activity(
-                            task_id, "build_quiet_progress", agent="it-lead",
-                            detail=f"degraded status response, but the serve "
-                                   f"session is alive: steps={steps}, last={last[:60]}")
-                        last_quiet = now
-                    continue
-                misses += 1
-                if misses >= self.BUILD_JOB_MISS_LIMIT:
-                    return {"error": f"build job {job_id} unreachable after "
-                                     f"{misses} degraded polls (impl-eng under "
-                                     f"load or restarted?) - resume needed"}
-                continue
-            if st.get("status") == "unknown":
+            if not isinstance(st, dict) or st.get("status") in (None, "unknown"):
                 misses += 1
                 if misses >= self.BUILD_JOB_MISS_LIMIT:
                     return {"error": f"build job {job_id} is gone on the coder "
-                                     f"(explicit unknown x{misses}; "
-                                     f"implementation-engineer restarted?) - resume needed"}
+                                     f"(implementation-engineer restarted?) - resume needed"}
                 continue
             misses = 0
             status = st.get("status")

@@ -191,9 +191,11 @@ def test_kill_build_children_ignores_unrelated_processes(tmp_path):
 # the tool surface: job mode by default, sync=true for back-compat
 # --------------------------------------------------------------------------
 @pytest.fixture(scope="module")
-def coder_handlers():
+def coder_handlers(vibe_coder_module):
     """Register the real vibe-coder tools against a stub server: the task
-    manager is replaced so no database is touched."""
+    manager is replaced so no database is touched. vibe_coder comes from the
+    conftest fixture, which keeps its `from config import ...` working in
+    combined-suite runs."""
     stub = types.ModuleType("dependencies.postgres_task_manager")
 
     class TaskStatus:
@@ -213,13 +215,13 @@ def coder_handlers():
     if "dependencies.postgres_task_manager" not in sys.modules:
         sys.modules["dependencies.postgres_task_manager"] = stub
 
-    from dependencies import vibe_coder
+    vibe_coder = vibe_coder_module
     from types import SimpleNamespace
     h = SimpleNamespace(tools=[], prompts=[], resources=[], notification_manager=None)
     h._execute_tool = lambda t, a: {"error": f"unknown tool {t['name']}"}
     vibe_coder.register_vibe_coding_tool(h)
     # the build body itself is faked: no opencode, no git push in a unit test
-    vibe_coder._opencode_coder_build = lambda ws, tid, p: (True, '{"result":"ok"}', "")
+    vibe_coder._opencode_coder_build = lambda ws, tid, p, variant=None: (True, '{"result":"ok"}', "")
     vibe_coder._read_need_info = lambda ws: None
     vibe_coder._push_tree = lambda tid, ws: {"success": True, "git_url": "u",
                                              "files": ["a.py"]}

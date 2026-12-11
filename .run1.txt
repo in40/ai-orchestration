@@ -1,0 +1,44 @@
+=== it-lead
+it-lead-mcp-server/tests/test_host.py:31: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+recipe = Recipe(toolchain_dir=PosixPath('/tmp/pytest-of-root/pytest-385/test_ok_recipe_passes0/toolchain'), components={'androi...': '8.7', 'path': 'gradle/${version}', 'sha256': '544c35d6bd849ae8a5ed0bcea39ba677dc40f49df7d1835561582da2009b961d'}}})
+
+    def check_host_requirements(recipe) -> None:
+        """Raise NeedsRevisionError with an honest reason if the host can't comply.
+    
+        Checks, in order: emulator requirement (disabled for gates), components
+        the host does not provide, free space at the toolchain root, write access.
+        """
+        if recipe.emulator_enabled:
+            if not constants.EMULATOR_ENABLED:
+                raise NeedsRevisionError(constants.EMULATOR_DISABLED_REASON)
+            if not has_kvm():
+                raise NeedsRevisionError(
+                    "recipe requires the emulator but /dev/kvm is unavailable on this host"
+                )
+    
+        # gradle is provided by the installer itself, not by the Android SDK
+        _provided = set(constants.ANDROID_SDK_COMPONENTS) | {"gradle"}
+        missing = [c for c in recipe.components if c not in _provided]
+        if missing:
+            raise NeedsRevisionError(
+                "host does not provide required toolchain components: %s" % ", ".join(missing)
+            )
+    
+        toolchain_dir = recipe.effective_toolchain_dir
+        free = free_space_mb(toolchain_dir)
+        if free < constants.MIN_FREE_MB:
+>           raise NeedsRevisionError(
+                "only %.0f MB free at toolchain root %s; need at least %d MB"
+                % (free, toolchain_dir, constants.MIN_FREE_MB)
+            )
+E           build_environment.exceptions.NeedsRevisionError: only 979 MB free at toolchain root /tmp/pytest-of-root/pytest-385/test_ok_recipe_passes0/toolchain; need at least 1024 MB
+
+it-lead-mcp-server/build_environment/host.py:83: NeedsRevisionError
+=========================== short test summary info ============================
+FAILED it-lead-mcp-server/tests/test_host.py::test_ok_recipe_passes - build_e...
+1 failed, 356 passed in 11.50s
+=== vibe
+...................................                                      [100%]
+35 passed in 0.53s

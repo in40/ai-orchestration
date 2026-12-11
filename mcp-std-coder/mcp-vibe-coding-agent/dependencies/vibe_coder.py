@@ -353,22 +353,31 @@ RESUME_AFTER_GLITCH = (
     "arguments.")
 
 
-def _opencode_coder_build(ws, tid, prompt):
-    """opencode_agent for the build session + transient-glitch retries."""
+def _opencode_coder_build(ws, tid, prompt, variant=None):
+    """opencode_agent for the build session + transient-glitch retries.
+
+    variant: opencode model variant for the coder session ("low" for a first
+    build, "high" for a rework of a failed tree - policy is computed in
+    build_project and the mechanism is documented at _via_serve in
+    opencode_run.py). None (resume_build / transient retries of a resumed
+    session) leaves the session's already-chosen variant untouched: serve
+    keeps a session's model/variant across re-creates."""
     from .opencode_run import opencode_agent
     from .build_jobs import build_max_seconds
     # BUILD_MAX_SECONDS (default 4 h) is the internal build limit: a legitimate
     # C++/NDK compile is slow, not wedged, and must not be killed at 40 min.
     timeout = build_max_seconds()
     ok, text, err = opencode_agent("coder", ws, prompt,
-                                   session=f"ses-build-{tid}", timeout=timeout)
+                                   session=f"ses-build-{tid}", timeout=timeout,
+                                   variant=variant)
     for retry in range(2):
         if ok or not _is_transient_llm_err(err):
             break
         print(f"⚠️ build {tid}: transient provider error, resuming session "
               f"(retry {retry + 1}/2): {str(err)[:150]}", flush=True)
         ok, text, err = opencode_agent("coder", ws, RESUME_AFTER_GLITCH,
-                                       session=f"ses-build-{tid}", timeout=timeout)
+                                       session=f"ses-build-{tid}", timeout=timeout,
+                                       variant=variant)
     return ok, text, err
 
 
@@ -1646,7 +1655,18 @@ Overall project goal:
                                if base_tree else
                                "Read MANIFEST.md and AGENTS.md, implement every file, then "
                                "verify and fix until green.")
-                ok, text, err = _opencode_coder_build(ws, tid, instruction)
+                # Reasoning-effort policy (operator): the first build of a task
+                # runs the coder at variant low (cheap); a REWORK - this task
+                # was rebuilt after a failure (needs_revision/rework, base_tree
+                # given, the it-lead rework path seeds the existing tree) -
+                # escalates to high: the problem already proved hard once.
+                # The variant rides the serve session-create body (model.
+                # variant); the mechanism and the flat-variant-payload
+                # requirement are documented at _via_serve / opencode_agent
+                # in dependencies/opencode_run.py.
+                variant = "high" if base_tree else "low"
+                ok, text, err = _opencode_coder_build(ws, tid, instruction,
+                                                       variant=variant)
                 if not ok:
                     return {"error": f"build_project agent failed: {err[:300]}"}
                 need = _read_need_info(ws)
