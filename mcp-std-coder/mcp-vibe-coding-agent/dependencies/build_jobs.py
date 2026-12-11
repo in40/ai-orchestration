@@ -23,6 +23,7 @@ through the functions below, which is what makes the module unit-testable.
 """
 import os
 import signal
+import subprocess
 import threading
 import time
 import uuid
@@ -110,12 +111,39 @@ def _prune_locked(now):
         _JOBS.pop(jid, None)
 
 
+def _kill_orphan_coder_procs(max_age_s: int = 1800):
+    """Kill orphaned opencode-pty processes (ppid==1) older than max_age_s.
+
+    CLI-fallback orphans outlive the session that spawned them and keep
+    holding GPU/LLM connections and memory (three were squatting during the
+    hangs); a fresh job start sweeps them."""
+    try:
+        out = subprocess.run(["ps", "-eo", "pid,ppid,etimes,args"],
+                             capture_output=True, text=True, timeout=10).stdout
+    except Exception:
+        return []
+    killed = []
+    for line in out.splitlines()[1:]:
+        parts = line.split(None, 3)
+        if len(parts) < 4:
+            continue
+        pid, ppid, etimes, args = parts
+        if "opencode-pty" in args and ppid == "1" and int(etimes) > max_age_s:
+            try:
+                os.kill(int(pid), 15)
+                killed.append(pid)
+            except Exception:
+                pass
+    return killed
+
+
 def start_build_job(arguments, worker, workspace=None):
     """Register a job and run `worker(arguments, job)` in a daemon thread.
 
     Returns the immediate response: {"job_id", "status": "started", "task_id"}.
     """
     arguments = dict(arguments or {})
+    _kill_orphan_coder_procs()
     tid = str(arguments.get("task_id") or "unassigned")
     jid = f"build-{tid}-{uuid.uuid4().hex[:8]}"
     job = {

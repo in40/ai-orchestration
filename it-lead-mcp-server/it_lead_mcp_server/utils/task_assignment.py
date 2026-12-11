@@ -823,6 +823,14 @@ class TaskAssignmentManager:
                         self._stall_act(tid, status, float(idle or 0))
                     except Exception:
                         pass
+                # periodic stale-submitted recovery: a restart orphans the
+                # planning thread of a 'submitted' task and startup-only
+                # recovery never picks it up again
+                try:
+                    from .stale_task_recovery import requeue_stale_submitted
+                    requeue_stale_submitted(self, self.task_storage)
+                except Exception:
+                    pass
             except Exception:
                 pass
 
