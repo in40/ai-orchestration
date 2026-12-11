@@ -76,9 +76,11 @@ def session_progress(sid: str):
 # sends the caller into the CLI fallback: a blind full restart with no step
 # streaming. So retry inside the same session first.
 FOLLOWUP_NO_TEXT = ("Твой последний ход не завершился текстовым отчётом. "
-                    "Продолжай с текущего состояния и в финале ОБЯЗАТЕЛЬНО "
-                    "верни текстовый отчёт (JSON-контракт задачи).")
-MAX_TEXT_RETRIES = 2
+                    "Продолжай с текущего состояния. Рассуждения не должны "
+                    "съедать вывод: если работа закончена — НЕ вызывай "
+                    "инструменты, а сразу верни финальный текстовый отчёт "
+                    "(JSON-контракт задачи).")
+MAX_TEXT_RETRIES = 4
 
 
 def _content_parts(msg):
