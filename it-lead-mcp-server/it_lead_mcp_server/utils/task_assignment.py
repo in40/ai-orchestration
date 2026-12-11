@@ -5086,7 +5086,11 @@ class TaskAssignmentManager:
             except Exception as e:
                 print(f"⚠️ planner context block failed for {task_id}: {e}", flush=True)
             try:
-                llm_plan = self.llm_planner.plan_task_assignment(
+                # planning is LLM work too: on a batch-1 GPU it must queue
+                # behind the running build's slot instead of piling onto the
+                # same single LLM slot (operator note 2026-12-11)
+                with self._task_slot(task_id):
+                    llm_plan = self.llm_planner.plan_task_assignment(
                     task_description,
                     {
                         "llm_reason": routing_decision.llm_reason or "MANDATORY_PLANNING",
