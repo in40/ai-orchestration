@@ -27,3 +27,5 @@ For self-fix/M6 tasks, edit only files explicitly listed in the task, make minim
 - Если конвейер оборвался из-за рестарта сервиса и артефакт восстановлен, не меняй код при успешно собирающемся артефакте: только прогони верификатор, зафиксируй результат и передай дальше. task-1796306508144, task-1796304921384 (retro #19)
 
 - При FAIL qa_gate, даже если validate_artifact valid=true, открывай полный вывод и чини падающий stage: run/contract; при ошибках run (зависимости tqdm, tmp_path/monkeypatch) прогони точный верификатор в чистом окружении и исправь зависимости/тесты. task-1796103352021, task-1796129250634 (retro #18)
+
+- Если QA-контракт запускает pytest, объяви pytest в test-зависимостях задачи и перед сдачей проверь `python -m pytest --version` в чистом QA-venv из requirements; не полагайся на глобальный Python. task-1796901838845 task-1796835150225 (retro #23)
