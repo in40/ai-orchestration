@@ -4968,6 +4968,16 @@ class TaskAssignmentManager:
         print(f"🔥🔥🔥 assign_and_forward_task CALLED for {task_id} 🔥🔥🔥")
         print(f"   metadata received: {metadata}")
 
+        # Registry hygiene (operator rule): coders keep spawning smoke-test
+        # tasks (test-*) into the live registry; at concurrency 1 such an
+        # orphan steals a freed slot from real work. Smoke checks belong in
+        # /tmp, not here.
+        if str(task_id or "").lower().startswith("test-"):
+            return {"success": False,
+                    "error": "test-* task ids are not allowed in the live "
+                             "registry (operator hygiene rule): run smoke "
+                             "checks in a temp workspace instead"}
+
         # Secondary guard (defense in depth): by this point a legitimate fresh
         # assignment has stored itself as 'submitted'; active states still mean
         # a concurrent pipeline owns this task. 'queued' counts too: the task
