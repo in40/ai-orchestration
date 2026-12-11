@@ -21,10 +21,8 @@ killed) and marked failed, so a wedged build still cannot run forever.
 No network and no threads are started at import time; everything is opt-in
 through the functions below, which is what makes the module unit-testable.
 """
-import json
 import os
 import signal
-import subprocess
 import threading
 import time
 import uuid
@@ -105,31 +103,6 @@ def session_progress(sid):
 # --------------------------------------------------------------------------
 # job lifecycle
 # --------------------------------------------------------------------------
-def _kill_orphan_coder_procs(max_age_s: int = 1800):
-    """Kill orphaned opencode-pty processes (ppid==1) older than max_age_s.
-
-    CLI-fallback orphans outlive the session that spawned them and keep
-    holding GPU/LLM connections and memory; a fresh job start sweeps them."""
-    try:
-        out = subprocess.run(["ps", "-eo", "pid,ppid,etimes,args"],
-                             capture_output=True, text=True, timeout=10).stdout
-    except Exception:
-        return []
-    killed = []
-    for line in out.splitlines()[1:]:
-        parts = line.split(None, 3)
-        if len(parts) < 4:
-            continue
-        pid, ppid, etimes, args = parts
-        if "opencode-pty" in args and ppid == "1" and int(etimes) > max_age_s:
-            try:
-                os.kill(int(pid), 15)
-                killed.append(pid)
-            except Exception:
-                pass
-    return killed
-
-
 def _prune_locked(now):
     stale = [jid for jid, j in _JOBS.items()
              if j["status"] != "running" and (now - (j["finished"] or j["started"])) > JOB_RETENTION_SECONDS]
@@ -184,19 +157,6 @@ def _set_final(job, status, error=None, result=None):
         if result is not None:
             job["result"] = result
         job["last_step"] = status
-    # persist the terminal state: a lost/degraded status response must not
-    # orphan a finished job (the poller fell back to the serve probe and
-    # waited on a session whose turn had already ended with need_info)
-    try:
-        ws = job.get("ws") or ""
-        if ws:
-            p = Path(ws) / ".build-result.json"
-            p.write_text(json.dumps({
-                "job_id": job["job_id"], "status": status,
-                "error": job.get("error"), "result": job.get("result"),
-                "finished": job["finished"]}), encoding="utf-8")
-    except Exception:
-        pass
     return True
 
 

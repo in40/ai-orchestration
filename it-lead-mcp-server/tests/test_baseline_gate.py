@@ -163,8 +163,23 @@ def test_parse_pytest_counts_various_summaries():
 def _qa_handlers():
     here = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     qa_dir = os.path.join(here, "qa-engineer-mcp-server")
-    if qa_dir not in sys.path:
-        sys.path.insert(0, qa_dir)
+    # Combined-run robustness: a sibling product's test suite (e.g. vibe-coder,
+    # which inserts its own package root at sys.path[0]) can put a DIFFERENT
+    # `mcp_std_server` package ahead of qa-engineer's, and sys.modules caches
+    # whichever imported first. Force qa-engineer's copy: move qa_dir to the
+    # front and drop any stale mcp_std_server* cache pointing elsewhere.
+    while qa_dir in sys.path:
+        sys.path.remove(qa_dir)
+    sys.path.insert(0, qa_dir)
+    for name in [n for n in list(sys.modules)
+                 if n == "mcp_std_server" or n.startswith("mcp_std_server.")]:
+        mod = sys.modules[name]
+        p = getattr(mod, "__path__", None)
+        loc = (p[0] if isinstance(p, (list, tuple)) and p
+               else p if isinstance(p, str)
+               else getattr(mod, "__file__", "") or "")
+        if not str(loc).startswith(qa_dir):
+            del sys.modules[name]
     from mcp_std_server.handlers.qa_engineer_handlers import QaEngineerServerHandlers
     return QaEngineerServerHandlers
 

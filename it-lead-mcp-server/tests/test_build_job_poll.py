@@ -82,6 +82,14 @@ def _fast_poll(monkeypatch):
     monkeypatch.setattr(ta, "_build_poll_seconds", lambda: 0.01)
     monkeypatch.setattr(ta, "_build_quiet_log_seconds", lambda: 0.05)
     monkeypatch.setattr(ta, "_build_max_seconds", lambda: 3600)
+    # session_progress (the OSError branch of _poll_build_job) reads
+    # OPENCODE_SERVE_URL from the environment and makes a REAL http call:
+    # a live serve answering with a JSON error parses as "session alive,
+    # 0 steps" (0 is not None), misses never accumulate and the poll loop
+    # spins forever. Unsetting the vars makes the probe answer "no serve"
+    # immediately, as this file's no-network promise requires.
+    monkeypatch.delenv("OPENCODE_SERVE_URL", raising=False)
+    monkeypatch.delenv("OPENCODE_SERVE_PASSWORD", raising=False)
     ta._BUILD_JOB_CAPS.clear()
     yield
     ta._BUILD_JOB_CAPS.clear()

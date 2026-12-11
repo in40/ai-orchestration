@@ -1,16 +1,7 @@
-import os
 import sys
-
-# Run against THIS workspace tree; never hardcode another machine's base path.
-_HERE = os.path.dirname(os.path.abspath(__file__))
-_IT_LEAD = os.path.join(_HERE, "it-lead-mcp-server")
-if _IT_LEAD not in sys.path:
-    sys.path.insert(0, _IT_LEAD)
-
-# Import as a proper package module: task_assignment.py uses relative imports
-# (e.g. `from ..utils.titles import ...`) that break when `utils` is imported
-# as a top-level package.
-from it_lead_mcp_server.utils.task_assignment import TaskAssignmentManager as T
+sys.path.insert(0, "/root/qwen/base/it-lead-mcp-server")
+sys.path.insert(0, "/root/qwen/base/it-lead-mcp-server/it_lead_mcp_server")
+from utils.task_assignment import TaskAssignmentManager as T
 
 parse = T._parse_manifest_lines
 

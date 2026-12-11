@@ -29,43 +29,6 @@ def _age_seconds(updated_at) -> Optional[float]:
     return (now - updated_at).total_seconds()
 
 
-def requeue_stale_submitted(assignment_manager, task_storage,
-                            max_age_seconds: int = 1800) -> dict:
-    """Periodic variant of requeue_stale_tasks restricted to 'submitted'.
-
-    A restart orphans the planning thread of a 'submitted' task and nothing
-    else ever picks it up (startup-only recovery left the pool task stuck in
-    'submitted' for 31 min). Only 'submitted': in_progress is stall-watch
-    territory, requeueing a live build there would double-compile."""
-    requeued, skipped, failed = [], [], []
-    try:
-        tasks = task_storage.get_tasks_by_status("submitted")
-    except Exception as e:
-        print(f"⚠️ stale-submitted recovery: cannot list submitted: {e}")
-        return {"requeued": requeued, "skipped": skipped, "failed": failed}
-    for task in tasks:
-        task_id = task.get("task_id")
-        age = _age_seconds(task.get("updated_at"))
-        if age is None or age < max_age_seconds:
-            skipped.append(task_id)
-            continue
-        print(f"♻️ Requeuing stale submitted task {task_id} (age={int(age)}s)")
-        try:
-            assignment_manager.assign_and_forward_task(
-                task_id=task_id,
-                task_description=task.get("description", ""),
-                assignee=task.get("assigned_to"),
-                priority=task.get("priority", "medium"),
-                metadata={"requeued_after_restart": True,
-                          "source": "stale_submitted_recovery"},
-            )
-            requeued.append(task_id)
-        except Exception as e:
-            print(f"❌ Requeue failed for {task_id}: {e}")
-            failed.append(task_id)
-    return {"requeued": requeued, "skipped": skipped, "failed": failed}
-
-
 def requeue_stale_tasks(assignment_manager, task_storage,
                         max_age_seconds: int = DEFAULT_MAX_AGE_SECONDS,
                         abandon_after: int = DEFAULT_ABANDON_AFTER_SECONDS) -> dict:
