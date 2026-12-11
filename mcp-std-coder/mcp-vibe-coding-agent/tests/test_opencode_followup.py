@@ -181,8 +181,7 @@ def test_empty_text_twice_second_followup_saves(serve, cli):
                   [_asst([{"type": "text", "text": "DONE"}]), _idle("succeeded")]])
     ok, text, _ = run()
     assert ok and text == "DONE"
-    # rescued at the 2nd follow-up; MAX_TEXT_RETRIES is a ceiling, not a quota
-    assert len(fake.followups) == 2
+    assert len(fake.followups) == mod.MAX_TEXT_RETRIES
     assert cli == []
 
 

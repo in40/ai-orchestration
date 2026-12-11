@@ -152,19 +152,23 @@ class FileResultStorage:
         
         if self.storage_backend == "ssh":
             # Store on remote server
-            return self._store_ssh(task_id, file_content, unique_filename, metadata)
+            return self._store_ssh(task_id, file_content, unique_filename, content_type, checksum, metadata)
         else:
             # Store locally
-            return self._store_local(task_id, file_content, unique_filename, metadata)
+            return self._store_local(task_id, file_content, unique_filename, content_type, checksum, metadata)
     
     def _store_local(
         self,
         task_id: str,
         file_content: bytes,
         filename: str,
+        content_type: str = "application/octet-stream",
+        checksum: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
         """Store file locally"""
+        if checksum is None:
+            checksum = self._calculate_checksum(file_content)
         # Create task directory
         task_dir = self.base_path / task_id
         task_dir.mkdir(parents=True, exist_ok=True)
@@ -203,11 +207,14 @@ class FileResultStorage:
         task_id: str,
         file_content: bytes,
         filename: str,
+        content_type: str = "application/octet-stream",
+        checksum: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
         """Store file on remote server via SSH/SCP"""
-        # Calculate checksum
-        checksum = self._calculate_checksum(file_content)
+        # Calculate checksum (or reuse the one computed by store_file)
+        if checksum is None:
+            checksum = self._calculate_checksum(file_content)
         
         # Create temporary file
         with tempfile.NamedTemporaryFile(mode='wb', delete=False, suffix=f"_{filename}") as tmp:
@@ -360,6 +367,7 @@ _file_storage = None
 
 def get_file_storage(
     base_path: Optional[str] = None,
+    storage_backend: Optional[str] = None,
     ssh_host: Optional[str] = None,
     ssh_user: Optional[str] = None,
     ssh_password: Optional[str] = None
@@ -372,7 +380,7 @@ def get_file_storage(
             "MCP_FILE_STORAGE_PATH",
             "/var/mcp-results/files"
         )
-        backend = os.environ.get("MCP_STORAGE_BACKEND", "local")
+        backend = storage_backend or os.environ.get("MCP_STORAGE_BACKEND", "local")
         max_size = int(os.environ.get("MCP_MAX_FILE_SIZE_MB", 100))
         
         _file_storage = FileResultStorage(

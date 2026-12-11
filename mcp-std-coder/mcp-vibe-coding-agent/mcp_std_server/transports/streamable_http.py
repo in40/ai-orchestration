@@ -5,10 +5,8 @@ that handles both POST and GET methods for bidirectional communication.
 """
 import json
 import asyncio
-import os
 import threading
 import uuid
-from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Optional, Dict, Any
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import Response
@@ -34,14 +32,6 @@ class StreamableHttpTransport:
         # For handling notifications in Streamable HTTP, we queue them to be sent
         # as part of the next response to a client request
         self.notification_queues: Dict[str, asyncio.Queue] = {}
-
-        # MCP tool calls run SYNCHRONOUSLY inside the request handler. On the
-        # event loop thread that froze the whole server (one blocking build
-        # stopped /health and every poll): offload to a bounded pool so the
-        # loop stays free for /health, /build/{id} and new requests.
-        self._rpc_exec = ThreadPoolExecutor(
-            max_workers=int(os.environ.get("MCP_POOL_WORKERS", "32")),
-            thread_name_prefix="rpc")
 
         self._setup_routes()
 
@@ -76,11 +66,8 @@ class StreamableHttpTransport:
                 response = None
                 if self.message_callback:
                     # For Streamable HTTP, we handle the message and return the response directly
-                    # Use sync handler for consistency, but OFF the event
-                    # loop: a blocking tool call must never freeze /health
-                    response = await asyncio.get_running_loop().run_in_executor(
-                        self._rpc_exec,
-                        self.rpc_handler.handle_message_sync, message)
+                    # Use sync handler for consistency
+                    response = self.rpc_handler.handle_message_sync(message)
 
                 # Check if there are any queued notifications for this session
                 notifications = []
