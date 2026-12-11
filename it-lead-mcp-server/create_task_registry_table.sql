@@ -18,15 +18,20 @@ CREATE TABLE IF NOT EXISTS task_registry (
     -- Status tracking
     status VARCHAR(50) NOT NULL DEFAULT 'received' CHECK (status IN (
         'received',
+        'submitted',
         'pending_assignment',
         'assigned',
         'requirements_collection',
         'in_progress',
+        'queued',
+        'awaiting_input',
         'blocked',
         'review',
         'done',
         'failed',
-        'cancelled'
+        'cancelled',
+        'needs_revision',
+        'rework_in_progress'
     )),
     status_reason TEXT,
     
