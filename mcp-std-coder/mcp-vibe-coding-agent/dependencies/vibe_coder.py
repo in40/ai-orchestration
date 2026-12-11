@@ -23,6 +23,31 @@ class CodingTask(BaseModel):
 # =============================================================================
 
 
+def _clone_repo_auth(repo: str, dest: str):
+    """Clone with auth fallback: anonymous first, then PAT (private repos).
+    Git's stderr is surfaced — a silent exit 128 burns a debug cycle."""
+    import shutil
+    urls = [repo]
+    tok = os.environ.get("GITHUB_PAT") or ""
+    if tok and "://" in repo:
+        scheme, rest = repo.split("://", 1)
+        urls.append(f"{scheme}://x-access-token:{tok}@{rest}")
+    last_err = ""
+    for u in urls:
+        try:
+            subprocess.run(["git", "clone", "--depth", "1", u, dest],
+                           check=True, capture_output=True, timeout=180)
+            return
+        except subprocess.CalledProcessError as e:
+            last_err = (e.stderr or b"").decode(errors="replace").strip()[-300:] or str(e)
+        except subprocess.TimeoutExpired:
+            last_err = "clone timeout 180s"
+        if tok:
+            last_err = last_err.replace(tok, "***")
+        shutil.rmtree(dest, ignore_errors=True)
+    raise RuntimeError(f"git clone failed ({repo}): {last_err}")
+
+
 def extract_code_from_llm_response(response: str, preferred_language: Optional[str] = None) -> str:
     """
     Extract code from LLM response.
@@ -1470,8 +1495,7 @@ Overall project goal:
                         sub = ""
                     tmp = Path(tempfile.gettempdir()) / f"rework-clone-{tid}"
                     _sh.rmtree(str(tmp), ignore_errors=True)
-                    subprocess.run(["git", "clone", "--depth", "1", repo, str(tmp)],
-                                   check=True, capture_output=True, timeout=180)
+                    _clone_repo_auth(repo, str(tmp))
                     src = (tmp / sub) if sub else tmp
                     if not src.is_dir():
                         raise FileNotFoundError(f"base_tree path missing: {sub}")
