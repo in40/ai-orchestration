@@ -366,6 +366,7 @@ const ClarificationBell = () => {
 
   return (
     <>
+      <LlmStatusWidget />
       <IconButton ref={bellRef} color="inherit" aria-label="clarification requests"
         onClick={(e) => { setAnchor(e.currentTarget); refresh(); }}>
         <Badge badgeContent={unread} color="error">
@@ -670,6 +671,47 @@ const ClarificationBell = () => {
     </>
   );
 };
+
+// compact LLM-server status chip (backend proxies /health+/cache with a
+// server-side TTL cache; the frontend polls the backend, never the GPU)
+function LlmStatusWidget() {
+  const [d, setD] = useState(null);
+  const [anchor, setAnchor] = useState(null);
+  const [err, setErr] = useState(false);
+  const load = () => fetch('/api/llm-status').then(r => r.json())
+    .then(x => { setD(x); setErr(false); }).catch(() => setErr(true));
+  useEffect(() => { load(); const t = setInterval(load, 60000); return () => clearInterval(t); }, []);
+  const h = (d && d.health) || {};
+  let color = 'success.main';
+  if (!d || d.configured === false || err || d.stale) color = 'error.main';
+  else if (h.busy || (h.queued || 0) > 0) color = 'warning.main';
+  const label = d && d.configured !== false
+    ? `GPU ${h.in_flight ?? '?'}/${h.slots ?? '?'} · q${h.queued ?? 0}` : 'GPU —';
+  return (
+    <>
+      <Tooltip title="Состояние LLM-сервера">
+        <Box component="button" onClick={(e) => { setAnchor(e.currentTarget); load(); }}
+          sx={{ background: 'none', border: 'none', color: 'inherit', cursor: 'pointer',
+                display: 'flex', alignItems: 'center', gap: 0.5, px: 1, fontSize: 13 }}>
+          <Box sx={{ width: 9, height: 9, borderRadius: '50%', bgcolor: color }} />
+          <span>{label}</span>
+        </Box>
+      </Tooltip>
+      <Menu anchorEl={anchor} open={!!anchor} onClose={() => setAnchor(null)}>
+        <MenuItem onClick={() => setAnchor(null)}
+          sx={{ display: 'block', maxWidth: 360, whiteSpace: 'pre-wrap', fontSize: 12 }}>
+          {d && d.configured !== false
+            ? `in_flight ${h.in_flight} · queued ${h.queued} · busy_for_s ${h.busy_for_s}\n` +
+              `probe: ${h.capability_probe} · model: ${h.model}\n` +
+              `slots ${h.slots} @ ${h.slot_ctx} · cap ${h.max_tokens_cap}\n` +
+              `cache hit ${(d.cache || {}).hit_rate} · stale ${(d.cache || {}).stale_s}\n` +
+              `данные: ${d.age_s}с${d.stale ? ' (STALE)' : ''}`
+            : 'LLM-сервер не настроен (LLM_PROVIDER_URL)'}
+        </MenuItem>
+      </Menu>
+    </>
+  );
+}
 
 const Navigation = ({ children }) => {
   const location = useLocation();
