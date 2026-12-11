@@ -808,6 +808,28 @@ class TaskAssignmentManager:
         while True:
             _t.sleep(300)
             try:
+                # zombie slot sweep: a pipeline thread killed by crash/restart
+                # never returns its permit; reclaim so the queue moves without
+                # an it-lead restart (the 'слот держит зомби' starvation)
+                try:
+                    for _tid, _h in list(getattr(self, "_slots", {}).items()):
+                        _th = _h.get("thread")
+                        if _th is not None and not _th.is_alive() and not _h.get("released"):
+                            self._reclaim_slot(_tid)
+                            self._log_activity(_tid, "slot_reclaimed_zombie",
+                                               agent="it-lead",
+                                               detail="поток-владелец слота мёртв — "
+                                                      "слот изъят, очередь разблокирована")
+                except Exception:
+                    pass
+                # periodic stale-submitted recovery: a restart orphans the
+                # planning thread of a 'submitted' task and startup-only
+                # recovery never picks it up again
+                try:
+                    from .stale_task_recovery import requeue_stale_submitted
+                    requeue_stale_submitted(self, self.task_storage)
+                except Exception:
+                    pass
                 if not self.task_storage:
                     continue
                 cur = self.task_storage.connection.cursor()
@@ -2716,6 +2738,23 @@ class TaskAssignmentManager:
                 return {"error": "build cancelled while waiting for the job"}
             if time.time() > deadline:
                 return {"error": f"build job {job_id} exceeded BUILD_MAX_SECONDS ({limit}s)"}
+            # a finished job persists its terminal state (.build-result.json);
+            # a lost/degraded/timed-out status route must not orphan it
+            try:
+                rf = Path(tempfile.gettempdir()) / "oc-builds" / str(task_id) \
+                    / ".build-result.json"
+                if rf.exists():
+                    data = json.loads(rf.read_text(encoding="utf-8"))
+                    if data.get("job_id") == job_id and \
+                            data.get("status") in ("done", "failed", "cancelled"):
+                        res = data.get("result") if isinstance(data.get("result"), dict) else None
+                        if data["status"] == "done":
+                            return res or {"error": "build job finished without a result"}
+                        if data["status"] == "cancelled":
+                            return res or {"error": data.get("error") or "build cancelled"}
+                        return res or {"error": data.get("error") or "build job failed"}
+            except Exception:
+                pass
             try:
                 st = self._coder_tool_call(coder_endpoint, "build_status",
                                            {"job_id": job_id}, 30,
@@ -2743,11 +2782,37 @@ class TaskAssignmentManager:
                     return {"error": f"build job {job_id} unreachable after {misses} polls: "
                                      f"{str(e)[:150]} (implementation-engineer restarted?)"}
                 continue
-            if not isinstance(st, dict) or st.get("status") in (None, "unknown"):
+            if not isinstance(st, dict) or st.get("status") is None:
+                # degraded response (error envelope / empty / malformed): the
+                # server may be under load with parallel builds. This is NOT an
+                # explicit "unknown" — probe the serve session like a timeout
+                # before counting a loss (false-gone killed live builds).
+                try:
+                    from .opencode_run import session_progress
+                    steps, last = session_progress(f"ses-build-{task_id}")
+                except Exception:
+                    steps, last = None, ""
+                if steps is not None:
+                    now = time.time()
+                    if now - last_quiet >= _build_quiet_log_seconds():
+                        self._log_activity(
+                            task_id, "build_quiet_progress", agent="it-lead",
+                            detail=f"degraded status response, but the serve "
+                                   f"session is alive: steps={steps}, last={last[:60]}")
+                        last_quiet = now
+                    continue
+                misses += 1
+                if misses >= self.BUILD_JOB_MISS_LIMIT:
+                    return {"error": f"build job {job_id} unreachable after "
+                                     f"{misses} degraded polls (impl-eng under "
+                                     f"load or restarted?) - resume needed"}
+                continue
+            if st.get("status") == "unknown":
                 misses += 1
                 if misses >= self.BUILD_JOB_MISS_LIMIT:
                     return {"error": f"build job {job_id} is gone on the coder "
-                                     f"(implementation-engineer restarted?) - resume needed"}
+                                     f"(explicit unknown x{misses}; "
+                                     f"implementation-engineer restarted?) - resume needed"}
                 continue
             misses = 0
             status = st.get("status")
@@ -3866,7 +3931,8 @@ class TaskAssignmentManager:
                 yield {"task_id": task_id, "released": True, "child": True}
             return
         cond = _slot_cond(self)
-        handle = {"task_id": task_id, "released": False, "t0": time.time()}
+        handle = {"task_id": task_id, "released": False, "t0": time.time(),
+                  "thread": threading.current_thread()}
         held.add(task_id)
         entry = None
         with cond:
@@ -3886,12 +3952,29 @@ class TaskAssignmentManager:
                 self._slot_q.append(entry)
                 cond.notify_all()  # a superseded head must wake and step aside
         if not granted:
+            # honest queue display: a task waiting for its turn is 'queued'
+            # with a reason, not 'in_progress' (operator rule 2026-12-11)
+            marked = False
+            try:
+                _tobj = self.task_storage.get_task(task_id) if self.task_storage else None
+                cur_status = (_tobj or {}).get("status", "")
+                if cur_status in ("submitted", "in_progress"):
+                    self._update_task_status(task_id, "queued", "ждёт слот", force=True)
+                    marked = True
+            except Exception:
+                pass
             try:
                 _slot_wait_for_turn(self, task_id, entry)
             except BaseException:
                 held.discard(task_id)
                 _slot_drop(self, entry)
                 raise
+            if marked:
+                try:
+                    self._update_task_status(task_id, "in_progress",
+                                             "слот получен", force=True)
+                except Exception:
+                    pass
             self._log_activity(task_id, "slot_granted", agent="it-lead",
                                detail="слот освобождён — продолжаю")
         slots[task_id] = handle
@@ -7167,8 +7250,8 @@ Please generate the complete, corrected code with proper {metadata.get('language
 
         def _run():
             try:
-                self._update_task_status(task_id, "in_progress",
-                                         f"restarted from {from_step}", force=True)
+                self._update_task_status(task_id, "queued",
+                                         f"ждёт слот (перезапуск: {from_step})", force=True)
                 if from_step == "build":
                     if ws.exists():
                         # a resumed workspace carries the tree cloned when the
