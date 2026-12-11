@@ -29,6 +29,22 @@ _ORIG_QUIET = ta._build_quiet_log_seconds
 _ORIG_MAX = ta._build_max_seconds
 
 
+@pytest.fixture(autouse=True)
+def _no_real_serve_probe(monkeypatch):
+    """Keep the poll loop hermetic.
+
+    `_poll_build_job` reports quiet progress through
+    `opencode_run.session_progress`, imported inside the function - so the
+    scripted `ta.requests` fake never covers it and every status poll reaches
+    for the real `opencode serve`. When that serve is slow or degraded each
+    probe burns its 15 s read timeout and the whole suite blows past the CI
+    budget. The probe is a progress line only: stub it to "no serve".
+    """
+    from it_lead_mcp_server.utils import opencode_run
+
+    monkeypatch.setattr(opencode_run, "session_progress", lambda sid: (None, ""))
+
+
 class _Clock:
     """A clock that burns `step` seconds per read: windows measured in minutes
     become testable in milliseconds without sleeping."""
