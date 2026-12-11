@@ -5,9 +5,16 @@ import {
   Dialog, DialogTitle, DialogContent, DialogActions, TextField,
   Checkbox, FormControlLabel, Chip, FormControl, InputLabel, Select
 } from '@mui/material';
-import { NotificationsNone as BellIcon, ContentCopy as CopyIcon } from '@mui/icons-material';
+import {
+  NotificationsNone as BellIcon, ContentCopy as CopyIcon,
+  Close as DismissIcon, DoneAll as ReadAllIcon,
+} from '@mui/icons-material';
 import { Link, useLocation } from 'react-router-dom';
 import axios from 'axios';
+import {
+  loadPrefs, savePrefs, notificationId, isDismissed, dismissEntry,
+  markAllRead, visibleNotifications, countUnread, digestId,
+} from '../notificationPrefs.mjs';
 
 // Requestor bell: the pipeline pauses with status awaiting_input when the
 // planner/QA lack critical details; pending questions come from IT Lead.
@@ -38,6 +45,11 @@ const ClarificationBell = () => {
   const seenIds = useRef(new Set());
   const seenNotes = useRef(null);
   const primed = useRef(false);
+  // local view state: which notifications the operator read/dismissed
+  // (localStorage, survives reloads) and the task statuses used to drop
+  // junk (cancelled/superseded) entries from the list.
+  const [prefs, setPrefs] = useState(() => loadPrefs());
+  const [statusById, setStatusById] = useState({});
 
   // short two-tone chirp via WebAudio (no audio assets needed)
   const beep = () => {
@@ -87,6 +99,15 @@ const ClarificationBell = () => {
       const a = await axios.get('/api/pipeline/alerts');
       setAlerts(a.data.alerts || []);
     } catch (e) { /* ignore */ }
+    try {
+      // task statuses: artifact notes of cancelled/superseded tasks are junk
+      const t = await axios.get('/api/tasks');
+      const map = {};
+      for (const task of (t.data || [])) {
+        if (task && task.task_id) map[String(task.task_id)] = String(task.status || '');
+      }
+      setStatusById(map);
+    } catch (e) { /* ignore: unknown status never hides an entry */ }
   }, []);
 
   useEffect(() => {
@@ -260,7 +281,8 @@ const ClarificationBell = () => {
 
   const byTask = {};
   items.forEach(i => { (byTask[i.task_id] = byTask[i.task_id] || []).push(i); });
-  const groups = Object.entries(byTask);
+  const groups = Object.entries(byTask).filter(([, qs]) =>
+    qs.some(q => !isDismissed(prefs, notificationId(q))));
 
   const openAnswer = (tid, qs) => {
     setAnchor(null);
@@ -305,21 +327,70 @@ const ClarificationBell = () => {
     } catch (e) { /* clipboard unavailable */ }
   };
 
+  // ---- local view state (dismiss / read) ------------------------------------
+  // Filters are pure (see notificationPrefs.mjs): dismissed entries, notes of
+  // cancelled/superseded tasks and anything older than 7 days never render;
+  // the badge counts only unread ones. Backend data is never deleted.
+  const visNotes = visibleNotifications(notes, { prefs, statusById });
+  const visEnvs = visibleNotifications(envs, { prefs, statusById });
+  const visAlerts = visibleNotifications(alerts, { prefs, statusById });
+  const visProposals = visibleNotifications(proposals, { prefs, statusById });
+  const visSelffix = visibleNotifications(selffix, { prefs, statusById });
+  const visItems = visibleNotifications(items, { prefs, statusById });
+  const digestVisible = !!digest && !isDismissed(prefs, digestId(digest.ts));
+  const visQuestions = groups.flatMap(([, qs]) =>
+    qs.filter(q => !isDismissed(prefs, notificationId(q))));
+
+  // everything currently on screen - feeds the badge and «Прочитать все».
+  // The digest participates under its per-day id.
+  const allVisible = [
+    ...(digestVisible ? [{ id: digestId(digest.ts) }] : []),
+    ...visAlerts, ...visNotes, ...visEnvs, ...visProposals, ...visSelffix,
+    ...visItems, ...visQuestions,
+  ];
+  const unread = countUnread(prefs, allVisible);
+
+  const applyPrefs = (next) => { setPrefs(next); savePrefs(next); };
+  const dismiss = (entry) => applyPrefs(dismissEntry(prefs, notificationId(entry)));
+  const markEverythingRead = () => applyPrefs(markAllRead(prefs, allVisible));
+
+  // one cross per entry: hides it locally, backend rows stay untouched
+  const DismissButton = ({ entry, title = 'Скрыть уведомление' }) => (
+    <Tooltip title={title}>
+      <IconButton size="small" aria-label={title} onClick={() => dismiss(entry)}
+        sx={{ flex: 'none' }}>
+        <DismissIcon fontSize="small" />
+      </IconButton>
+    </Tooltip>
+  );
+
   return (
     <>
+      <LlmStatusWidget />
       <IconButton ref={bellRef} color="inherit" aria-label="clarification requests"
         onClick={(e) => { setAnchor(e.currentTarget); refresh(); }}>
-        <Badge badgeContent={items.length + notes.length + envs.length
-                              + proposals.length + selffix.length} color="error">
+        <Badge badgeContent={unread} color="error">
           <BellIcon />
         </Badge>
       </IconButton>
       <Menu anchorEl={anchor} open={!!anchor} onClose={() => setAnchor(null)}
         PaperProps={{ sx: { maxWidth: 460 } }}>
-        {digest && (
-          <MenuItem disabled sx={{ whiteSpace: 'pre-wrap', py: 1, opacity: '1 !important',
-                                  bgcolor: 'grey.100', mb: 0.5 }}>
-            <Box>
+        {/* header: mark everything read in one click */}
+        <Box sx={{ px: 2, py: 0.75, display: 'flex', alignItems: 'center',
+                   justifyContent: 'space-between', borderBottom: '1px solid',
+                   borderColor: 'divider', bgcolor: 'grey.50' }}>
+          <Typography variant="caption" color="text.secondary">
+            Непрочитанных: {unread}
+          </Typography>
+          <Button size="small" startIcon={<ReadAllIcon />} onClick={markEverythingRead}
+            disabled={!unread} sx={{ fontSize: 12 }}>
+            Прочитать все
+          </Button>
+        </Box>
+        {digestVisible && (
+          <Box sx={{ px: 2, py: 1, bgcolor: 'grey.100', mb: 0.5,
+                    display: 'flex', alignItems: 'flex-start', gap: 0.5 }}>
+            <Box sx={{ minWidth: 0 }}>
               <Typography variant="subtitle2" color="primary">
                 📋 Retro · {new Date(digest.ts * 1000).toLocaleString('ru-RU')}
               </Typography>
@@ -327,7 +398,9 @@ const ClarificationBell = () => {
                 {digest.digest}
               </Typography>
             </Box>
-          </MenuItem>
+            <DismissButton entry={{ id: digestId(digest.ts) }}
+              title="Скрыть отчёт (до следующего дня)" />
+          </Box>
         )}
         {'Notification' in window && Notification.permission === 'default' && (
           <MenuItem onClick={() => { Notification.requestPermission(); setAnchor(null); }}
@@ -341,25 +414,30 @@ const ClarificationBell = () => {
             (на http браузер их запрещает всегда) и разрешите их в настройках сайта
           </MenuItem>
         )}
-        {alerts.length > 0 && (
+        {visAlerts.length > 0 && (
           <Box sx={{ px: 2, py: 1, borderBottom: '1px solid', borderColor: 'divider' }}>
             <Typography variant="subtitle2" color="warning.main">
-              ⚠️ Инциденты за 48ч: {alerts.length}
+              ⚠️ Инциденты за 48ч: {visAlerts.length}
             </Typography>
-            {alerts.slice(0, 6).map((a, i) => (
-              <Typography key={i} variant="caption" sx={{ display: 'block', color: 'text.secondary' }}>
-                <b>{a.event}</b> · <span style={{ fontFamily: 'monospace' }}>{a.task_id}</span>
-                {a.detail ? ` — ${String(a.detail).slice(0, 90)}` : ''}
-              </Typography>
+            {visAlerts.slice(0, 6).map(a => (
+              <Box key={notificationId(a)} sx={{ display: 'flex',
+                       alignItems: 'flex-start', gap: 0.5 }}>
+                <Typography variant="caption" sx={{ display: 'block', flex: 1,
+                                                    color: 'text.secondary' }}>
+                  <b>{a.event}</b> · <span style={{ fontFamily: 'monospace' }}>{a.task_id}</span>
+                  {a.detail ? ` — ${String(a.detail).slice(0, 90)}` : ''}
+                </Typography>
+                <DismissButton entry={a} title="Скрыть инцидент" />
+              </Box>
             ))}
           </Box>
         )}
-        {notes.length > 0 && (
+        {visNotes.length > 0 && (
           <Box sx={{ px: 2, py: 1, borderBottom: '1px solid', borderColor: 'divider' }}>
             <Typography variant="subtitle2" color="success.main">
-              ✅ Готово: {notes.length}
+              ✅ Готово: {visNotes.length}
             </Typography>
-            {notes.slice(0, 6).map(n => (
+            {visNotes.slice(0, 6).map(n => (
               <Box key={n.id} sx={{ display: 'flex', alignItems: 'flex-start', gap: 0.5, mb: 0.5 }}>
                 <Box sx={{ minWidth: 0 }}>
                   <Typography variant="body2" sx={{ whiteSpace: 'normal' }}>
@@ -377,22 +455,26 @@ const ClarificationBell = () => {
                     <CopyIcon fontSize="small" />
                   </IconButton>
                 </Tooltip>
+                <DismissButton entry={n} />
               </Box>
             ))}
           </Box>
         )}
-        {envs.length > 0 && (
+        {visEnvs.length > 0 && (
           <Box sx={{ px: 2, py: 1, borderBottom: '1px solid', borderColor: 'divider' }}>
             <Typography variant="subtitle2" color="primary">
-              ⚙️ Переменные продукта: {envs.length}
+              ⚙️ Переменные продукта: {visEnvs.length}
             </Typography>
-            {envs.slice(0, 4).map(n => (
+            {visEnvs.slice(0, 4).map(n => (
               <Box key={n.id} sx={{ mb: 1.25 }}>
-                <Typography variant="body2">
-                  <b>{n.product}</b>{' '}
-                  <span style={{ fontFamily: 'monospace', fontSize: 11,
-                                 color: 'text.secondary' }}>{n.task_id}</span>
-                </Typography>
+                <Box sx={{ display: 'flex', alignItems: 'flex-start', gap: 0.5 }}>
+                  <Typography variant="body2" sx={{ flex: 1 }}>
+                    <b>{n.product}</b>{' '}
+                    <span style={{ fontFamily: 'monospace', fontSize: 11,
+                                   color: 'text.secondary' }}>{n.task_id}</span>
+                  </Typography>
+                  <DismissButton entry={n} title="Скрыть предложение" />
+                </Box>
                 {(n.lines || []).map((l, i) => (
                   <Typography key={i} variant="caption" sx={{ display: 'block',
                            fontFamily: 'monospace', fontSize: 11.5, whiteSpace: 'normal' }}>
@@ -421,20 +503,24 @@ const ClarificationBell = () => {
             ))}
           </Box>
         )}
-        {groups.length === 0 && notes.length === 0 && envs.length === 0
-          && proposals.length === 0 && selffix.length === 0 &&
+        {groups.length === 0 && visNotes.length === 0 && visEnvs.length === 0
+          && visProposals.length === 0 && visSelffix.length === 0
+          && visAlerts.length === 0 && !digestVisible &&
           <MenuItem disabled>Нет активных вопросов</MenuItem>}
         <MenuItem onClick={() => { setAnchor(null); setFixDialog(true); }}
           sx={{ color: 'primary.main', fontSize: 13 }}>
           🔧 Заявить проблему платформе (self-fix)
         </MenuItem>
-        {selffix.map(p => (
+        {visSelffix.map(p => (
           <Box key={p.id} sx={{ px: 2, py: 1, borderBottom: '1px solid', borderColor: 'divider' }}>
-            <Typography variant="subtitle2">
-              <Chip label="self-fix" size="small" color="secondary"
-                sx={{ mr: 1, height: 20, fontSize: 11 }} />
-              {p.area}
-            </Typography>
+            <Box sx={{ display: 'flex', alignItems: 'flex-start', gap: 0.5 }}>
+              <Typography variant="subtitle2" sx={{ flex: 1 }}>
+                <Chip label="self-fix" size="small" color="secondary"
+                  sx={{ mr: 1, height: 20, fontSize: 11 }} />
+                {p.area}
+              </Typography>
+              <DismissButton entry={p} title="Скрыть из списка" />
+            </Box>
             <Typography variant="body2" color="text.secondary" sx={{ whiteSpace: 'pre-wrap' }}>
               {(p.complaint || '').slice(0, 200)}
             </Typography>
@@ -459,13 +545,16 @@ const ClarificationBell = () => {
             )}
           </Box>
         ))}
-        {proposals.map(p => (
+        {visProposals.map(p => (
           <Box key={p.id} sx={{ px: 2, py: 1, borderBottom: '1px solid', borderColor: 'divider' }}>
-            <Typography variant="subtitle2">
-              <Chip label={p.risk} size="small" sx={{ mr: 1, height: 20, fontSize: 11 }}
-                color={p.risk === 'R2' ? 'error' : 'warning'} />
-              {p.title}
-            </Typography>
+            <Box sx={{ display: 'flex', alignItems: 'flex-start', gap: 0.5 }}>
+              <Typography variant="subtitle2" sx={{ flex: 1 }}>
+                <Chip label={p.risk} size="small" sx={{ mr: 1, height: 20, fontSize: 11 }}
+                  color={p.risk === 'R2' ? 'error' : 'warning'} />
+                {p.title}
+              </Typography>
+              <DismissButton entry={p} title="Скрыть предложение" />
+            </Box>
             <Typography variant="body2" color="text.secondary" sx={{ whiteSpace: 'pre-wrap' }}>
               {p.problem}
             </Typography>
@@ -488,10 +577,18 @@ const ClarificationBell = () => {
             <Typography variant="subtitle2" sx={{ fontFamily: 'monospace', fontSize: 12 }}>
               {tid}
             </Typography>
-            {qs.map(q => (
-              <Typography key={q.id} variant="body2" color="text.secondary">
-                <b>{q.field}</b>: {q.question}
-              </Typography>
+            {qs.filter(q => !isDismissed(prefs, notificationId(q))).map(q => (
+              <Box key={q.id} sx={{ display: 'flex', alignItems: 'flex-start', gap: 0.5 }}>
+                <Typography variant="body2" color="text.secondary" sx={{ flex: 1 }}>
+                  <b>{q.field}</b>: {q.question}
+                </Typography>
+                <Tooltip title="Скрыть вопрос">
+                  <IconButton size="small" aria-label="Скрыть вопрос"
+                    onClick={e => { e.stopPropagation(); dismiss(q); }} sx={{ flex: 'none' }}>
+                    <DismissIcon fontSize="small" />
+                  </IconButton>
+                </Tooltip>
+              </Box>
             ))}
           </MenuItem>
         ))}
@@ -574,6 +671,47 @@ const ClarificationBell = () => {
     </>
   );
 };
+
+// compact LLM-server status chip (backend proxies /health+/cache with a
+// server-side TTL cache; the frontend polls the backend, never the GPU)
+function LlmStatusWidget() {
+  const [d, setD] = useState(null);
+  const [anchor, setAnchor] = useState(null);
+  const [err, setErr] = useState(false);
+  const load = () => fetch('/api/llm-status').then(r => r.json())
+    .then(x => { setD(x); setErr(false); }).catch(() => setErr(true));
+  useEffect(() => { load(); const t = setInterval(load, 60000); return () => clearInterval(t); }, []);
+  const h = (d && d.health) || {};
+  let color = 'success.main';
+  if (!d || d.configured === false || err || d.stale) color = 'error.main';
+  else if (h.busy || (h.queued || 0) > 0) color = 'warning.main';
+  const label = d && d.configured !== false
+    ? `GPU ${h.in_flight ?? '?'}/${h.slots ?? '?'} · q${h.queued ?? 0}` : 'GPU —';
+  return (
+    <>
+      <Tooltip title="Состояние LLM-сервера">
+        <Box component="button" onClick={(e) => { setAnchor(e.currentTarget); load(); }}
+          sx={{ background: 'none', border: 'none', color: 'inherit', cursor: 'pointer',
+                display: 'flex', alignItems: 'center', gap: 0.5, px: 1, fontSize: 13 }}>
+          <Box sx={{ width: 9, height: 9, borderRadius: '50%', bgcolor: color }} />
+          <span>{label}</span>
+        </Box>
+      </Tooltip>
+      <Menu anchorEl={anchor} open={!!anchor} onClose={() => setAnchor(null)}>
+        <MenuItem onClick={() => setAnchor(null)}
+          sx={{ display: 'block', maxWidth: 360, whiteSpace: 'pre-wrap', fontSize: 12 }}>
+          {d && d.configured !== false
+            ? `in_flight ${h.in_flight} · queued ${h.queued} · busy_for_s ${h.busy_for_s}\n` +
+              `probe: ${h.capability_probe} · model: ${h.model}\n` +
+              `slots ${h.slots} @ ${h.slot_ctx} · cap ${h.max_tokens_cap}\n` +
+              `cache hit ${(d.cache || {}).hit_rate} · stale ${(d.cache || {}).stale_s}\n` +
+              `данные: ${d.age_s}с${d.stale ? ' (STALE)' : ''}`
+            : 'LLM-сервер не настроен (LLM_PROVIDER_URL)'}
+        </MenuItem>
+      </Menu>
+    </>
+  );
+}
 
 const Navigation = ({ children }) => {
   const location = useLocation();

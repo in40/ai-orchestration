@@ -29,6 +29,10 @@ try:
 except ValueError:
     PIPELINE_SLOTS = 2
 _PIPELINE_SEM = threading.BoundedSemaphore(PIPELINE_SLOTS)
+# smoke-children (test-*) spawned by a running task run on their own mini-slot:
+# the parent waits for the child's result, so making the child queue behind the
+# parent's own slot deadlocks the pair (the 'stuck coder turn' of 2026-12-11)
+_CHILD_SEM = threading.BoundedSemaphore(1)
 
 # Starved timer: how long a task may wait for a slot before it is declared
 # dead - and ONLY for tasks whose work already started (a build_project/rework
@@ -2739,37 +2743,11 @@ class TaskAssignmentManager:
                     return {"error": f"build job {job_id} unreachable after {misses} polls: "
                                      f"{str(e)[:150]} (implementation-engineer restarted?)"}
                 continue
-            if not isinstance(st, dict) or st.get("status") is None:
-                # degraded response (error envelope / empty / malformed): the
-                # server may be under load with parallel builds. This is NOT an
-                # explicit "unknown" — probe the serve session like a timeout
-                # before counting a loss (false-gone killed live builds).
-                try:
-                    from .opencode_run import session_progress
-                    steps, last = session_progress(f"ses-build-{task_id}")
-                except Exception:
-                    steps, last = None, ""
-                if steps is not None:
-                    now = time.time()
-                    if now - last_quiet >= _build_quiet_log_seconds():
-                        self._log_activity(
-                            task_id, "build_quiet_progress", agent="it-lead",
-                            detail=f"degraded status response, but the serve "
-                                   f"session is alive: steps={steps}, last={last[:60]}")
-                        last_quiet = now
-                    continue
-                misses += 1
-                if misses >= self.BUILD_JOB_MISS_LIMIT:
-                    return {"error": f"build job {job_id} unreachable after "
-                                     f"{misses} degraded polls (impl-eng under "
-                                     f"load or restarted?) - resume needed"}
-                continue
-            if st.get("status") == "unknown":
+            if not isinstance(st, dict) or st.get("status") in (None, "unknown"):
                 misses += 1
                 if misses >= self.BUILD_JOB_MISS_LIMIT:
                     return {"error": f"build job {job_id} is gone on the coder "
-                                     f"(explicit unknown x{misses}; "
-                                     f"implementation-engineer restarted?) - resume needed"}
+                                     f"(implementation-engineer restarted?) - resume needed"}
                 continue
             misses = 0
             status = st.get("status")
@@ -3878,6 +3856,14 @@ class TaskAssignmentManager:
             # calls into the plan flow, which asks again. With a limit of 1 that
             # is a self-deadlock - the thread waits for a permit it owns.
             yield {"task_id": task_id, "released": True, "reentrant": True}
+            return
+        if str(task_id or "").lower().startswith("test-"):
+            # smoke-child of a running task: inherits capacity via its own
+            # mini-slot instead of the main queue (see _CHILD_SEM). The parent
+            # is blocked waiting for this child - the main slot must never
+            # gate it.
+            with _CHILD_SEM:
+                yield {"task_id": task_id, "released": True, "child": True}
             return
         cond = _slot_cond(self)
         handle = {"task_id": task_id, "released": False, "t0": time.time()}
@@ -4994,6 +4980,13 @@ class TaskAssignmentManager:
         print(f"🔥🔥🔥 assign_and_forward_task CALLED for {task_id} 🔥🔥🔥")
         print(f"   metadata received: {metadata}")
 
+        # Registry hygiene (operator rule): test-* smoke children are allowed,
+        # but they run on the dedicated child mini-slot (_CHILD_SEM in
+        # _task_slot), never on the main queue - a parent blocked waiting for
+        # its smoke child must not deadlock against the slot it holds.
+        if str(task_id or "").lower().startswith("test-"):
+            print(f"🧪 test-* child task {task_id}: will run on the child mini-slot")
+
         # Secondary guard (defense in depth): by this point a legitimate fresh
         # assignment has stored itself as 'submitted'; active states still mean
         # a concurrent pipeline owns this task. 'queued' counts too: the task
@@ -5093,7 +5086,11 @@ class TaskAssignmentManager:
             except Exception as e:
                 print(f"⚠️ planner context block failed for {task_id}: {e}", flush=True)
             try:
-                llm_plan = self.llm_planner.plan_task_assignment(
+                # planning is LLM work too: on a batch-1 GPU it must queue
+                # behind the running build's slot instead of piling onto the
+                # same single LLM slot (operator note 2026-12-11)
+                with self._task_slot(task_id):
+                    llm_plan = self.llm_planner.plan_task_assignment(
                     task_description,
                     {
                         "llm_reason": routing_decision.llm_reason or "MANDATORY_PLANNING",

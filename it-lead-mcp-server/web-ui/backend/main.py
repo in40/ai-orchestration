@@ -923,6 +923,52 @@ async def answer_env_proposal(task_id: str, body: dict = None):
                                 "answer": b.get("answer", "")})
 
 
+_llm_status_cache = {"ts": 0.0, "data": None}
+
+
+@app.get("/api/llm-status")
+async def llm_status():
+    """Inference-server status proxy with a server-side cache (TTL
+    LLM_STATUS_TTL, default 15s): one upstream fetch per TTL for ALL clients,
+    so the dashboard never loads the batch GPU. Never hardcodes the URL:
+    derived from LLM_PROVIDER_URL; without it -> {configured: false}."""
+    import time as _t
+    from urllib.parse import urlparse
+    ttl = int(os.environ.get("LLM_STATUS_TTL", "15"))
+    now = _t.time()
+    if _llm_status_cache["data"] is not None and now - _llm_status_cache["ts"] < ttl:
+        return {**_llm_status_cache["data"], "stale": False,
+                "age_s": round(now - _llm_status_cache["ts"], 1)}
+    base = getattr(settings, "LLM_PROVIDER_URL", "") or os.environ.get("LLM_PROVIDER_URL", "")
+    u = urlparse(base)
+    if "://" not in base or not u.netloc:
+        return {"configured": False}
+    root = f"{u.scheme}://{u.netloc}"
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as c:
+            try:
+                h = (await c.get(root + "/health")).json()
+            except Exception:
+                h = {}
+            try:
+                ca = (await c.get(root + "/cache")).json()
+            except Exception:
+                ca = {}
+        data = {"configured": True,
+                "health": {k: h.get(k) for k in ("busy", "busy_for_s", "in_flight",
+                           "queued", "slots", "slot_ctx", "capability_probe",
+                           "model", "max_tokens_cap")},
+                "cache": {k: ca.get(k) for k in ("hit_rate", "token_hit_rate",
+                          "waiting_for_room", "stale_s", "pool")}}
+        _llm_status_cache.update(ts=now, data=data)
+        return {**data, "stale": False, "age_s": 0}
+    except Exception as e:
+        if _llm_status_cache["data"] is not None:
+            return {**_llm_status_cache["data"], "stale": True,
+                    "age_s": round(now - _llm_status_cache["ts"], 1)}
+        return {"configured": False, "error": str(e)[:120]}
+
+
 @app.get("/api/retro/latest")
 async def get_retro_latest():
     """Latest nightly retro digest (team health snapshot)."""

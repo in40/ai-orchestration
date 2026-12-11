@@ -27,7 +27,21 @@ def _recipe_from_dict(data, tmp_path):
     return load_recipe(p)
 
 
-def test_ok_recipe_passes(recipe):
+def test_ok_recipe_passes(recipe, monkeypatch):
+    # Hermetic: this test asserts the *recipe* is feasible on a compliant host,
+    # not the free space of whatever filesystem the runner happens to use. The
+    # real check reads shutil.disk_usage(tmp_path); on a runner whose /tmp is a
+    # small tmpfs (observed: 979 MB free < constants.MIN_FREE_MB = 1024) the
+    # honest production code raised NeedsRevisionError and the test failed for
+    # an environmental reason. Same env-dependence class as the :5005 port probe
+    # and the /tmp/oc-builds workspace root - stubbed test-side, production code
+    # untouched. The low-space branch itself is covered by
+    # test_no_free_space_is_needs_revision.
+    from build_environment import host
+
+    monkeypatch.setattr(
+        host, "free_space_mb", lambda path: constants.MIN_FREE_MB + 4096
+    )
     check_host_requirements(recipe)  # must not raise
 
 

@@ -165,10 +165,22 @@ def _poll_turn(url, auth, sid, pre_n, prompt_ts, deadline, timeout):
     return "dead", f"serve timeout after {timeout}s"
 
 
-def _via_serve(agent, workdir, prompt, session, timeout, model):
+def _via_serve(agent, workdir, prompt, session, timeout, model, variant=None):
     """Returns (text, err, transport_dead). transport_dead is True only when the
     HTTP transport itself died (serve unreachable, session gone, poll timeout)
-    - the only case the caller may answer with a blind CLI restart."""
+    - the only case the caller may answer with a blind CLI restart.
+
+    variant: named options set of the model in opencode.json (e.g. "low"/"high"
+    for hallogen/qwen3.8-next). Mechanism (verified against opencode v2.4.5):
+    the serve session-create body carries model.variant; opencode then merges
+    the variant's fields into every provider request of that session. The
+    variant payload MUST be flat ({"reasoningEffort": "low"}) - @ai-sdk/
+    openai-compatible maps a flat reasoningEffort to the top-level
+    reasoning_effort body parameter, which the halogen server honours
+    (reasoning_effort=none -> 0 reasoning tokens). A nested
+    {"settings": {"reasoningEffort": ...}} payload is forwarded as an opaque
+    "settings" key and silently dropped by halogen. An existing session keeps
+    its variant across re-creates, so resume_build need not repeat it."""
     url, pw = _serve_cfg()
     auth = ("opencode", pw)
     prov, _, mid = (model or os.environ.get("OPENCODE_MODEL",
@@ -177,8 +189,11 @@ def _via_serve(agent, workdir, prompt, session, timeout, model):
         "ses-" + "".join(c for c in (session or str(int(time.time()))) if c.isalnum())[:40]
     workdir = os.path.abspath(str(workdir))
     hdr = {"Content-Type": "application/json"}
+    model_obj = {"id": mid, "providerID": prov}
+    if variant:
+        model_obj["variant"] = variant
     body = {"id": sid, "title": agent, "agent": agent,
-            "model": {"id": mid, "providerID": prov},
+            "model": model_obj,
             "location": {"directory": workdir}}
     try:
         r = requests.post(url + "/api/session", auth=auth, headers=hdr,
@@ -285,14 +300,22 @@ def _via_cli(agent, workdir, prompt, session, timeout, model):
     return True, text, ""
 
 
-def opencode_agent(agent, workdir, prompt, session=None, timeout=420, model=None):
+def opencode_agent(agent, workdir, prompt, session=None, timeout=420, model=None,
+                   variant=None):
     """Run an opencode agent session in workdir. Returns (ok, text, err).
     The err field also records a CLI fallback: the CLI runs in its own child
     serve, so the main serve's SSE stream goes silent and the task looks dead
-    in the UI while it is actually working."""
+    in the UI while it is actually working.
+
+    variant: reasoning-effort variant for the session ("low" first build,
+    "high" rework - policy lives in vibe_coder.build_project). None leaves
+    the session/agent default untouched. On the serve path it rides the
+    session-create body (model.variant, see _via_serve); on the CLI fallback
+    it rides the documented model#variant suffix (opencode.ai/docs/models)."""
     serve_note = ""
     if _serve_up():
-        text, err, dead = _via_serve(agent, workdir, prompt, session, timeout, model)
+        text, err, dead = _via_serve(agent, workdir, prompt, session, timeout,
+                                     model, variant)
         if text is not None:
             return True, text, ""
         if not dead:
@@ -306,7 +329,10 @@ def opencode_agent(agent, workdir, prompt, session=None, timeout=420, model=None
         serve_note = f"cli-fallback (serve: {str(err)[:120]})"
     else:
         serve_note = "cli (serve not up)"
-    ok, text, cerr = _via_cli(agent, workdir, prompt, session, timeout, model)
+    cli_model = model or os.environ.get("OPENCODE_MODEL", "hallogen/qwen3.8-next")
+    if variant and "#" not in cli_model:
+        cli_model = f"{cli_model}#{variant}"
+    ok, text, cerr = _via_cli(agent, workdir, prompt, session, timeout, cli_model)
     if serve_note:
         print(f"⚠️ opencode {serve_note} for agent {agent}", flush=True)
         cerr = f"{serve_note}{'; ' + cerr if cerr else ''}"

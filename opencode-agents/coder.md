@@ -1,7 +1,10 @@
 ---
 description: Implements a complete multi-file project from MANIFEST.md, self-verifying
 mode: primary
-model: hallogen/qwen3.8-next
+# variant low = default reasoning effort (operator policy: low first, the
+# pipeline escalates a rework session to high via the session-create body);
+# variants are defined on hallogen/qwen3.8-next in opencode.json
+model: hallogen/qwen3.8-next#low
 steps: 120
 permissions:
   - action: question

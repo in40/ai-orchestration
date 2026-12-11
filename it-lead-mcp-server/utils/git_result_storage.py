@@ -49,7 +49,6 @@ class GitResultStorage:
         self.remote_url = remote_url
         self._is_remote = repo_path.startswith("ssh://") or repo_path.startswith("git@")
         self._local_clone_path = Path(tempfile.gettempdir()) / "mcp-git-clone"
-        self._remote_unavailable = False
         self._ensure_repo()
     
     def _is_git_repo(self, path: Path) -> bool:
@@ -63,17 +62,9 @@ class GitResultStorage:
         env["GIT_AUTHOR_EMAIL"] = self.commit_email
         env["GIT_COMMITTER_NAME"] = self.commit_user
         env["GIT_COMMITTER_EMAIL"] = self.commit_email
-        # Never let git/ssh block waiting for interactive input (credentials,
-        # host keys); fail fast instead so callers can degrade gracefully.
-        env["GIT_TERMINAL_PROMPT"] = "0"
-
+        
         cmd = ["git"] + args
-        try:
-            return subprocess.run(cmd, cwd=str(cwd), env=env, capture_output=True,
-                                  text=True, check=check, timeout=60)
-        except subprocess.TimeoutExpired:
-            logger.warning(f"Git command timed out after 60s: git {' '.join(args)}")
-            raise
+        return subprocess.run(cmd, cwd=str(cwd), env=env, capture_output=True, text=True, check=check)
     
     def _ensure_repo(self) -> None:
         """Ensure Git repository exists and is initialized"""
@@ -92,20 +83,9 @@ class GitResultStorage:
                 self._run_git_command(["config", "user.name", self.commit_user], self._local_clone_path, check=False)
                 self._run_git_command(["config", "user.email", self.commit_email], self._local_clone_path, check=False)
                 logger.info(f"Git repository initialized at {self._local_clone_path}")
-            except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as e:
-                # Root-cause fix: an unreachable remote must not hard-fail the
-                # whole storage system. Degrade to local-only storage: keep
-                # (or create) the local clone and skip all future pushes.
-                logger.warning(
-                    f"Remote git unavailable ({e}); falling back to local-only "
-                    f"storage at {self._local_clone_path}"
-                )
-                self._remote_unavailable = True
-                self._local_clone_path.mkdir(parents=True, exist_ok=True)
-                if not self._is_git_repo(self._local_clone_path):
-                    self._run_git_command(["init"], self._local_clone_path, check=False)
-                self._run_git_command(["config", "user.name", self.commit_user], self._local_clone_path, check=False)
-                self._run_git_command(["config", "user.email", self.commit_email], self._local_clone_path, check=False)
+            except subprocess.CalledProcessError as e:
+                logger.error(f"Failed to initialize Git repo: {e.stderr}")
+                raise
         else:
             # Local repository
             self.repo_path.mkdir(parents=True, exist_ok=True)
@@ -135,7 +115,7 @@ class GitResultStorage:
     
     def _push_to_remote(self) -> bool:
         """Push commits to remote repository"""
-        if not self._is_remote or self._remote_unavailable:
+        if not self._is_remote:
             return True
         
         try:
@@ -248,7 +228,7 @@ class GitResultStorage:
         
         # Commit to Git
         commit_sha = self._git_commit(
-            f"Task {task_id}: {(metadata or {}).get('agent', 'agent')} generated code",
+            f"Task {task_id}: {metadata.get('agent', 'agent')} generated code",
             [str(code_file), str(meta_file)]
         )
         
@@ -316,7 +296,7 @@ class GitResultStorage:
         
         # Commit to Git
         commit_sha = self._git_commit(
-            f"Task {task_id}: {(metadata or {}).get('agent', 'agent')} generated document",
+            f"Task {task_id}: {metadata.get('agent', 'agent')} generated document",
             [str(doc_file), str(meta_file)]
         )
         
@@ -394,7 +374,7 @@ class GitResultStorage:
         
         # Commit to Git
         commit_sha = self._git_commit(
-            f"Task {task_id}: {(metadata or {}).get('agent', 'agent')} generated config",
+            f"Task {task_id}: {metadata.get('agent', 'agent')} generated config",
             [str(config_file), str(meta_file)]
         )
         

@@ -51,19 +51,9 @@ def session_progress(sid: str):
     if not url:
         return None, ""
     try:
-        r = requests.get(url + f"/api/session/{sid}/message",
-                          auth=("opencode", pw),
-                          timeout=15)
-        if r.status_code != 200:
-            # An unknown/vanished session is NOT a live build session. The old
-            # chained .json().get("data", []) turned a 404 body into [] ->
-            # (0, "") -> "session alive", and the build poll then spun until
-            # the 4h deadline instead of giving up after the miss limit.
-            return None, ""
-        data = r.json().get("data")
-        if not isinstance(data, list):
-            return None, ""
-        msgs = data
+        msgs = requests.get(url + f"/api/session/{sid}/message",
+                            auth=("opencode", pw),
+                            timeout=15).json().get("data", [])
     except Exception:
         return None, ""
     steps, last = 0, ""

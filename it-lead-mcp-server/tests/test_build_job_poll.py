@@ -29,6 +29,22 @@ _ORIG_QUIET = ta._build_quiet_log_seconds
 _ORIG_MAX = ta._build_max_seconds
 
 
+@pytest.fixture(autouse=True)
+def _no_real_serve_probe(monkeypatch):
+    """Keep the poll loop hermetic.
+
+    `_poll_build_job` reports quiet progress through
+    `opencode_run.session_progress`, imported inside the function - so the
+    scripted `ta.requests` fake never covers it and every status poll reaches
+    for the real `opencode serve`. When that serve is slow or degraded each
+    probe burns its 15 s read timeout and the whole suite blows past the CI
+    budget. The probe is a progress line only: stub it to "no serve".
+    """
+    from it_lead_mcp_server.utils import opencode_run
+
+    monkeypatch.setattr(opencode_run, "session_progress", lambda sid: (None, ""))
+
+
 class _Clock:
     """A clock that burns `step` seconds per read: windows measured in minutes
     become testable in milliseconds without sleeping."""
@@ -82,6 +98,14 @@ def _fast_poll(monkeypatch):
     monkeypatch.setattr(ta, "_build_poll_seconds", lambda: 0.01)
     monkeypatch.setattr(ta, "_build_quiet_log_seconds", lambda: 0.05)
     monkeypatch.setattr(ta, "_build_max_seconds", lambda: 3600)
+    # session_progress (the OSError branch of _poll_build_job) reads
+    # OPENCODE_SERVE_URL from the environment and makes a REAL http call:
+    # a live serve answering with a JSON error parses as "session alive,
+    # 0 steps" (0 is not None), misses never accumulate and the poll loop
+    # spins forever. Unsetting the vars makes the probe answer "no serve"
+    # immediately, as this file's no-network promise requires.
+    monkeypatch.delenv("OPENCODE_SERVE_URL", raising=False)
+    monkeypatch.delenv("OPENCODE_SERVE_PASSWORD", raising=False)
     ta._BUILD_JOB_CAPS.clear()
     yield
     ta._BUILD_JOB_CAPS.clear()

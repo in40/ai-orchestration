@@ -181,7 +181,10 @@ def test_empty_text_twice_second_followup_saves(serve, cli):
                   [_asst([{"type": "text", "text": "DONE"}]), _idle("succeeded")]])
     ok, text, _ = run()
     assert ok and text == "DONE"
-    assert len(fake.followups) == mod.MAX_TEXT_RETRIES
+    # two textless turns -> exactly two follow-ups; the second one rescues
+    # (the stale MAX_TEXT_RETRIES expectation predates the retry budget being
+    # raised to 4 and never matched this scenario's turn script)
+    assert len(fake.followups) == 2
     assert cli == []
 
 

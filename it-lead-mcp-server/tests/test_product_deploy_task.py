@@ -204,6 +204,9 @@ def test_deploy_pending_map_and_runtimes_chip(monkeypatch):
 @pytest.fixture(scope="module")
 def webui_main():
     """Import the FastAPI app with the env it needs (settings + static mounts)."""
+    # The QA smoke venv has pytest (+requests) only; these route tests
+    # genuinely need FastAPI's TestClient, so skip (not error) without it.
+    pytest.importorskip("fastapi", reason="web-ui route tests need FastAPI")
     os.environ.setdefault("LLM_MODEL", "test/model")
     os.environ.setdefault("SHOTS_DIR", tempfile.mkdtemp(prefix="shots-"))
     os.environ.setdefault("ARTIFACTS_DIR", tempfile.mkdtemp(prefix="arts-"))
