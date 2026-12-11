@@ -60,7 +60,11 @@ def test_installer_that_reaches_the_host_is_caught_by_its_content():
     assert dangerous_command(f"bash {script}") is None       # path alone: not enough
     p = run_artifact_command(f"bash {script}", ROOT, {}, ROOT, 60)
     assert p.returncode != 0
-    assert "access denied" in (p.stderr + p.stdout).lower()   # polkit said no
+    # polkit refuses a non-interactive root daemon-reload; the exact wording
+    # varies by polkit version ("access denied" / "interactive authentication
+    # required") - the intent is just "the host said no".
+    _out = (p.stderr + p.stdout).lower()
+    assert "access denied" in _out or "interactive authentication" in _out
 
 
 def test_benign_commands_are_allowed():

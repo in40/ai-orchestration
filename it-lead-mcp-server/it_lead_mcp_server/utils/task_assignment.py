@@ -3116,6 +3116,55 @@ class TaskAssignmentManager:
             pass
         return []
 
+    def _mirror_autoanswer(self, task_id, field, question, md):
+        """Mirror-inspection stage of auto-answering: questions about repo
+        structure (package, path, where a file lives) are answered by grepping
+        the product's own repo - the pipeline must not page the human for what
+        it can look up itself (operator rule 2026-12-11)."""
+        pid = self._pid_from(md or {})
+        if not pid or not self.task_storage:
+            return None
+        q = (question or "").lower()
+        if not any(h in q for h in ("пакет", "package", "путь", "path", "где",
+                                    "расположен", "каталог", "директор", "файл")):
+            return None
+        idents = [i for i in re.findall(r"[A-Z][A-Za-z0-9]{3,}", question or "")
+                  if i.upper() not in ("JAVA", "ANDROID", "OPENVPN")]
+        if not idents:
+            return None
+        import shutil
+        import subprocess as _sp
+        from . import products as _prod
+        tmp = Path(tempfile.mkdtemp(prefix="mirror-probe-"))
+        try:
+            u = _prod.urls(self.task_storage.connection, int(pid))
+            if not u:
+                return None
+            url = _prod.auth_push_url(u["base_url"]) or u["base_url"]
+            r = _sp.run(["git", "clone", "-q", "--depth", "1", url, str(tmp / "m")],
+                        capture_output=True, text=True, timeout=180)
+            if r.returncode != 0:
+                return None
+            listing = _sp.run(["git", "-C", str(tmp / "m"), "ls-files"],
+                              capture_output=True, text=True, timeout=60).stdout.splitlines()
+            found = []
+            for ident in idents[:3]:
+                hit = next((f for f in listing
+                            if f.split("/")[-1] == f"{ident}.java"), None)
+                if not hit:
+                    continue
+                pkg = ""
+                if "src/main/java/" in hit:
+                    pkg = hit.split("src/main/java/")[1].rsplit("/", 1)[0].replace("/", ".")
+                found.append(f"{ident}: {hit}" + (f" (package {pkg})" if pkg else ""))
+            if not found:
+                return None
+            return ("; ".join(found), False)
+        except Exception:
+            return None
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
     def _llm_autoanswer(self, task_id, field, question, why=""):
         """autoclari: LLM stage of auto-answering. IT Lead answers from the
         task text itself when the answer is derivable or a safe default;
@@ -3227,6 +3276,9 @@ class TaskAssignmentManager:
                 auto = self._context_autoanswer(field, question,
                                                 has_product, has_attachments)
                 src = "task_context"
+            if not auto:
+                auto = self._mirror_autoanswer(task_id, field, question, md)
+                src = "mirror"
             if not auto:
                 auto = self._llm_autoanswer(task_id, field, question,
                                             str(it.get("why") or ""))
