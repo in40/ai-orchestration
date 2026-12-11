@@ -361,6 +361,11 @@ def test_control_product_runtime_start_stop(monkeypatch):
 
 def test_control_product_runtime_errors_are_plain_text(monkeypatch):
     conn = FakeConn({"one_product": [("deploy-task-9", 5005, None)]})
+    # Hermetic: docker is mocked below, but port_is_listening probes the real
+    # host socket. Stub it to "nothing listening" so a stray process on the
+    # product's port cannot divert restart into the port-rebind path and mask
+    # the docker error this test asserts is passed through verbatim.
+    _listening(monkeypatch, [])
 
     def run_fail(cmd, *a, **kw):
         return types.SimpleNamespace(returncode=1, stdout="",
