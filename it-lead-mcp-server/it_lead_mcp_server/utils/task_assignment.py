@@ -2717,6 +2717,23 @@ class TaskAssignmentManager:
                                            {"job_id": job_id}, 30,
                                            rid=f"build-status-{task_id}")
             except Exception as e:
+                # A status-poll timeout is NOT a lost job: the MCP dispatcher
+                # can queue behind the running build. Probe the serve session
+                # directly (it bypasses the queue); alive session => keep waiting.
+                try:
+                    from .opencode_run import session_progress
+                    steps, last = session_progress(f"ses-build-{task_id}")
+                except Exception:
+                    steps, last = None, ""
+                if steps is not None:
+                    now = time.time()
+                    if now - last_quiet >= _build_quiet_log_seconds():
+                        self._log_activity(
+                            task_id, "build_quiet_progress", agent="it-lead",
+                            detail=f"status poll timed out, but the serve session "
+                                   f"is alive: steps={steps}, last={last[:60]}")
+                        last_quiet = now
+                    continue
                 misses += 1
                 if misses >= self.BUILD_JOB_MISS_LIMIT:
                     return {"error": f"build job {job_id} unreachable after {misses} polls: "
