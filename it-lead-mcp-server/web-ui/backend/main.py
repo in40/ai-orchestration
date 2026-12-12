@@ -149,6 +149,10 @@ class TaskAssignment(BaseModel):
     priority: str
     due_date: Optional[str] = None
     context: Optional[dict] = None
+    # operator trap 2026-12-12: callers naturally send "metadata" (the MCP
+    # tool's name); it used to be silently dropped, so product_id never
+    # arrived and product tasks ran greenfield (no PR, no artifact).
+    metadata: Optional[dict] = None
 
 class TaskStatusUpdate(BaseModel):
     task_id: str
@@ -767,6 +771,12 @@ async def assign_task_endpoint(task: TaskAssignment):
     # Simulate task assignment
     task_dict = task.dict()
     task_dict["status"] = "assigned"
+    # "metadata" is an accepted alias for "context" (see model note): without
+    # it product_id was dropped and product tasks silently ran greenfield.
+    if task.metadata:
+        merged = dict(task.metadata)
+        merged.update(task.context or {})
+        task_dict["context"] = merged
     
     # Send the task assignment to IT Lead server
     outcome = await handle_task_assignment_via_it_lead(task_dict)
