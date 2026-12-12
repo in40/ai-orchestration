@@ -787,6 +787,51 @@ class TaskAssignmentManager:
             pass
         threading.Thread(target=self._stall_watch, daemon=True).start()
 
+    def _tmp_gc(self):
+        """Remove per-task scratch dirs in /tmp left by the build/gates.
+
+        sec-<task>/qa-<task> are pure scan scratch (recreated with rm -rf at the
+        start of every scan), so any copy older than 30 min is not in use and is
+        dropped regardless of status. oc-builds/<task> is the coder workspace -
+        kept while the task is live (rework resumes from it) and dropped only
+        when the task is terminal or has been deleted. Age guards avoid racing a
+        scan/build in flight."""
+        import glob
+        import shutil as _sh
+        tmp = tempfile.gettempdir()
+        now = time.time()
+        # scratch dirs: age-only rule (a scan never runs 30 min)
+        for pat in ("sec-*", "qa-*"):
+            for d in glob.glob(os.path.join(tmp, pat)):
+                # qa-contracts is the run-contract CACHE (small json), not
+                # scratch - wiping it would re-plan contracts on the LLM
+                if os.path.basename(d) == "qa-contracts":
+                    continue
+                try:
+                    if os.path.isdir(d) and now - os.path.getmtime(d) > 1800:
+                        _sh.rmtree(d, ignore_errors=True)
+                except Exception:
+                    pass
+        # build workspaces: only for terminal/deleted tasks
+        oc = os.path.join(tmp, "oc-builds")
+        if not os.path.isdir(oc) or not self.task_storage:
+            return
+        cur = self.task_storage.connection.cursor()
+        for d in glob.glob(os.path.join(oc, "*")):
+            if not os.path.isdir(d):
+                continue
+            tid = os.path.basename(d)
+            # keep anything touched in the last 6h (a live/recently-live task)
+            if now - os.path.getmtime(d) < 6 * 3600:
+                continue
+            cur.execute("SELECT status FROM task_registry WHERE task_id=%s", (tid,))
+            row = cur.fetchone()
+            status = (row[0] if row else None)
+            if status is None or status in ("done", "cancelled", "failed"):
+                _sh.rmtree(d, ignore_errors=True)
+        cur.close()
+        self.task_storage.connection.commit()
+
     def _stall_watch(self):
         """A thread can also die silently by hanging (no exception at all).
         Silence is measured on TWO liveness signals, not just agent steps: in
@@ -828,6 +873,13 @@ class TaskAssignmentManager:
                 try:
                     from .stale_task_recovery import requeue_stale_submitted
                     requeue_stale_submitted(self, self.task_storage)
+                except Exception:
+                    pass
+                # temp GC: gates clone the results repo into /tmp per scan; a
+                # finished/crashed/deleted task must not leave them behind
+                # (tmpfs filled to 100% - operator rule 2026-12-12)
+                try:
+                    self._tmp_gc()
                 except Exception:
                     pass
                 if not self.task_storage:

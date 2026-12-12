@@ -70,6 +70,7 @@ class SecurityReviewerHandlers(McpServerHandlers):
         return super()._execute_tool(tool, arguments)
 
     def _scan_artifact(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        workdir = None
         try:
             task_id = arguments["task_id"]
             uuid = task_id
@@ -121,6 +122,12 @@ class SecurityReviewerHandlers(McpServerHandlers):
                     "llm_audit": "ran" if llm_findings is not None else "skipped"}
         except Exception as e:
             return {"safe": False, "errors": [str(e)]}
+        finally:
+            # clean up after ourselves: the scan clones the whole results repo
+            # (hundreds of MB) into /tmp; leaving it for the next same-task scan
+            # is what filled tmpfs (operator rule 2026-12-12)
+            if workdir:
+                subprocess.run(["rm", "-rf", workdir], check=False)
 
     def _audit_requirements(self, root):
         """pip-audit the artifact's requirements.txt inside a throwaway container."""
