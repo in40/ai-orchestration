@@ -57,6 +57,11 @@ def main():
             if os.path.isdir(d):
                 shutil.rmtree(d, ignore_errors=True)
                 clones_purged += 1
+    # P10: dead-table activity measurement (0 rows + 0 code readers for 30
+    # days is the precondition for dropping async_tasks/tasks/tasks_trash)
+    for tbl in ("async_tasks", "tasks", "tasks_trash"):
+        cnt = q(f"SELECT count(*) FROM {tbl}").stdout.strip()
+        print(f"p10-measure {tbl}: rows={cnt}")
     print(f"housekeeping: artifacts removed={removed}, selffix rejected deleted={n_sf}, "
           f"clone dirs purged={clones_purged} (disk {use}%)")
     return 0
