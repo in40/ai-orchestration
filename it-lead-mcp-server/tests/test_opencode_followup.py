@@ -240,3 +240,20 @@ def test_transport_death_without_fallback_flag(serve, cli, monkeypatch):
     serve([[]], alive=False)
     ok, text, err = run()
     assert not ok and text == "" and cli == [] and err.startswith("serve:")
+
+
+def test_dead_after_incomplete_gets_one_wake_and_recovers(serve, cli):
+    """P9b (task-aichat-v3-001): serve evicted the session from the active list
+    while opencode was still writing the final report — the poller went blind
+    and a green build was declared failed. After an incomplete turn a 'dead'
+    verdict must first try one wake prompt; a session that answers is alive."""
+    fake = serve([
+        [_asst([{"type": "reasoning", "text": "r"},
+                {"type": "tool-call", "tool": "shell"}]), _idle("succeeded")],
+        [[]],  # evicted: base only, not in active -> dead
+        [_asst([{"type": "text", "text": "REPORT"}]), _idle("succeeded")],
+    ], alive=False)
+    ok, text, err = run()
+    assert ok and text == "REPORT"
+    assert cli == []  # no blind CLI restart
+    assert len(fake.prompts) == 3  # original + follow-up + wake

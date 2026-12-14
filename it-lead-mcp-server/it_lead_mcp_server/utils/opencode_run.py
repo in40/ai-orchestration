@@ -188,6 +188,7 @@ def _via_serve(agent, workdir, prompt, session, timeout, model):
         pending = prompt          # text to post at the start of this round
         turn_ts = 0.0             # created-ms floor for "messages of this turn"
         retries = 0
+        wakes = 0                 # dead-after-incomplete wake attempts
         lost = None               # last "turn ended without a text report"
         while time.time() < deadline:
             if pending is not None:
@@ -226,7 +227,31 @@ def _via_serve(agent, workdir, prompt, session, timeout, model):
                       f"{MAX_TEXT_RETRIES} in the same session", flush=True)
                 pending = FOLLOWUP_NO_TEXT
                 continue
-            break                 # dead after an incomplete turn: report that
+            if status == "dead":
+                # P9b (task-aichat-v3-001): serve can evict a session from the
+                # active list while opencode is still writing the final report
+                # — the poller goes blind ~90s before the text lands and a
+                # GREEN build was declared failed. Before burying the build,
+                # try to wake the session: a still-addressable one accepts the
+                # prompt and answers with its report; a truly dead transport
+                # answers 4xx / connection error.
+                if wakes >= 2:
+                    break         # wake did not help: report the lost turn
+                wakes += 1
+                try:
+                    w = requests.post(url + f"/api/session/{sid}/prompt",
+                                      auth=auth, headers=hdr, timeout=30,
+                                      data=_json.dumps({"text": FOLLOWUP_NO_TEXT}))
+                    wake_ok = w.status_code < 400
+                except Exception:
+                    wake_ok = False
+                if not wake_ok:
+                    break         # transport really dead: report the lost turn
+                print(f"⚠️ opencode {agent} {sid}: went silent after an "
+                      f"incomplete turn — woke it for the report "
+                      f"({wakes}/2)", flush=True)
+                turn_ts = time.time() * 1000 - 2000
+                continue
         if lost is not None:
             return None, (f"agent finished without a text report "
                           f"(outcome={lost['outcome']}, parts={lost['parts']}, "
