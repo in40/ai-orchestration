@@ -1512,6 +1512,24 @@ class TaskAssignmentManager:
             self._log_activity(task_id, "contract_precheck", agent="it-lead",
                                detail=f"пропущен: {str(e)[:120]}")
             planned = None
+        if isinstance(planned, dict) and planned.get("need_info") and planned.get("kind"):
+            # The planner asked permission but already proposed its default —
+            # the gate settles it itself instead of stalling without a contract.
+            try:
+                sr = requests.post(qa_endpoint, json={
+                    "jsonrpc": "2.0", "id": f"settle-{task_id}", "method": "tools/call",
+                    "params": {"name": "settle_contract",
+                               "arguments": {"task_id": async_task_id}}}, timeout=30)
+                res = ((sr.json().get("result") or {}).get("result")
+                       or sr.json().get("result") or {})
+                self._log_activity(task_id, "contract_settled", agent="it-lead",
+                                   detail=f"нужно_инфо принято по умолчанию планировщика "
+                                          f"(kind={planned.get('kind')}): "
+                                          f"{res.get('fields') or res.get('error')}")
+                planned = {k: v for k, v in planned.items() if k != "need_info"}
+            except Exception as e:
+                self._log_activity(task_id, "contract_settle_failed", agent="it-lead",
+                                   detail=str(e)[:120])
         if isinstance(planned, dict) and planned and not planned.get("need_info"):
             known = {str(e.get("path")) for e in (file_manifest or [])
                      if isinstance(e, dict) and e.get("path")} or None
@@ -4094,7 +4112,10 @@ class TaskAssignmentManager:
             try:
                 _tobj = self.task_storage.get_task(task_id) if self.task_storage else None
                 cur_status = (_tobj or {}).get("status", "")
-                if cur_status in ("submitted", "in_progress"):
+                if cur_status in ("submitted", "in_progress", "queued"):
+                    # 'queued' here also covers the status the restart handler
+                    # wrote itself — otherwise a restarted task wins the slot
+                    # but keeps showing «ждёт слот» forever (dashboard 0)
                     self._update_task_status(task_id, "queued", "ждёт слот", force=True)
                     marked = True
             except Exception:
@@ -4602,10 +4623,14 @@ class TaskAssignmentManager:
             # stale base: PR blocked / auto-reseed triggered / needs_revision
             return
         self._generate_docs(task_id)
+        _qi = locals().get("qa_info")
+        _qa_note = ("QA SKIPPED (гейт не выполнялся)"
+                    if isinstance(_qi, dict) and _qi.get("skipped")
+                    else "QA passed")
         self._update_task_status(task_id, "done",
-                                 ("Rework deliverable: gates passed (no deploy expected)"
+                                 ("Rework deliverable: " + _qa_note + " (no deploy expected)"
                                   if prebuilt_git_url else
-                                  f"Multi-file deliverable: {len(results or file_manifest)} files, QA passed"))
+                                  f"Multi-file deliverable: {len(results or file_manifest)} files, " + _qa_note))
 
     def _generate_docs(self, task_id):
         """Post-gates best-effort: documentation-engineer writes
@@ -4663,10 +4688,25 @@ class TaskAssignmentManager:
             md = metadata or {}
             pid = self._pid_from(md)
             if not pid:
+                # rework (and self-fix) call the plan with a minimal metadata
+                # dict that carries no product_id - the task's stored metadata
+                # does. Falling back here is what makes a REWORK reach the PR
+                # branch; without it product_sync silently did nothing (observed
+                # on task-aichat-v2-002: rework passed gates, PR branch stale).
+                try:
+                    md = self._md_of(task_id)[1] or md
+                    pid = self._pid_from(md)
+                except Exception:
+                    pass
+            if not pid:
+                self._log_activity(task_id, "product_sync", agent="it-lead",
+                                   detail="skipped (no product_id in task metadata)")
                 return
             from . import products as _prod
             u = _prod.urls(self.task_storage.connection, pid)
             if not u or not u["work_url"]:
+                self._log_activity(task_id, "product_sync", agent="it-lead",
+                                   detail="skipped (product has no work repo)")
                 return
             pname, mirror, work_repo = u["name"], u["base_url"], u["work_url"]
             import shutil as _sh
@@ -4857,10 +4897,20 @@ class TaskAssignmentManager:
                                                    "pr_number": pr.get("number")})
                 else:
                     # the branch exists; say so loudly instead of pretending
-                    self._log_activity(
-                        task_id, "product_sync", agent="it-lead",
-                        detail=f"ветка {branch} в {pname} есть, но PR не открыт: "
-                               f"{str(pr.get('error'))[:140]}")
+                    err = str(pr.get("error") or "")
+                    if "already exists" in err.lower():
+                        # rework over an open PR: the force-push above already
+                        # updated the branch, and an open PR shows new commits
+                        # automatically - this is success, not a failure.
+                        self._log_activity(
+                            task_id, "product_sync", agent="it-lead",
+                            detail=f"ветка {branch} обновлена; PR уже открыт — "
+                                   "коммиты переделки в нём")
+                    else:
+                        self._log_activity(
+                            task_id, "product_sync", agent="it-lead",
+                            detail=f"ветка {branch} в {pname} есть, но PR не открыт: "
+                                   f"{err[:140]}")
             finally:
                 _sh.rmtree(tmp, ignore_errors=True)
         except Exception as e:
