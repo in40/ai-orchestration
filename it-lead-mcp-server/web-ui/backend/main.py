@@ -18,7 +18,7 @@ from enum import Enum
 from typing import Dict, List, Optional, Any
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, UploadFile, File
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, UploadFile, File, Header
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -934,6 +934,62 @@ async def answer_env_proposal(task_id: str, body: dict = None):
 
 
 _llm_status_cache = {"ts": 0.0, "data": None}
+
+
+def _platform_pg():
+    import os as _os
+    import psycopg2
+    return psycopg2.connect(host=_os.environ.get("POSTGRES_HOST", "127.0.0.1"),
+                            port=int(_os.environ.get("POSTGRES_PORT", "5432")),
+                            dbname=_os.environ.get("POSTGRES_DB", "mcp_registry"),
+                            user=_os.environ.get("POSTGRES_USER", "postgres"),
+                            password=_os.environ.get("POSTGRES_PASSWORD", "postgres"))
+
+
+@app.get("/api/platform/status")
+async def platform_status():
+    """P7/P5: platform-level flags (gates_degraded, registry_degraded,
+    reader_dead, platform_alert) — the banner read-path."""
+    import json as _json
+    try:
+        c = _platform_pg()
+        with c.cursor() as cur:
+            cur.execute("SELECT key, value, updated_at FROM platform_state")
+            out = {k: {"value": (_json.loads(v) if isinstance(v, str) else v),
+                       "updated_at": str(ts)} for k, v, ts in cur.fetchall()}
+        c.close()
+        return {"ok": not any(k in out for k in
+                ("gates_degraded", "registry_degraded", "reader_dead", "platform_alert")),
+                "flags": out}
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=f"platform_state unreadable: {e}")
+
+
+@app.post("/api/platform/status/unstick")
+async def platform_unstick(x_platform_operator: str | None = Header(None)):
+    """P5/Q6: manual unstick — role platform_operator via token (NOT any
+    local process). Clears platform_alert always and gates_degraded on
+    explicit request; every use is journald-logged."""
+    import os as _os
+    import sys as _sys
+    secret = _os.environ.get("PLATFORM_OPERATOR_TOKEN", "")
+    if not secret or x_platform_operator != secret:
+        raise HTTPException(status_code=403, detail="platform_operator token required")
+    import json as _json
+    c = _platform_pg()
+    cleared = []
+    with c.cursor() as cur:
+        for key in ("platform_alert", "gates_degraded"):
+            cur.execute("DELETE FROM platform_state WHERE key=%s RETURNING key", (key,))
+            cleared += [r[0] for r in cur.fetchall()]
+        cur.execute(
+            "INSERT INTO platform_state(key, value) VALUES ('last_unstick', %s) "
+            "ON CONFLICT(key) DO UPDATE SET value=%s, updated_at=now()",
+            (_json.dumps({"cleared": cleared, "ts": __import__("time").time()}),) * 2)
+    c.commit()
+    c.close()
+    _sys.stderr.write(f"platform_unstick by platform_operator cleared={cleared}\n")
+    return {"cleared": cleared}
 
 
 @app.get("/api/llm-status")
