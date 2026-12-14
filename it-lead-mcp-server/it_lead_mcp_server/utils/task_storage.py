@@ -188,6 +188,11 @@ class TaskStorage:
             # P7: platform-level state (gates_degraded / registry_degraded /
             # health_reader / reader_dead). DB-backed: an IT Lead restart
             # never loses a raised flag, and the resolved-path reads from here.
+            # P6: deployment rows get an explicit lifecycle — after give_up
+            # the row is closed (active=false), so the warden stops seeing a
+            # dead container through `WHERE active` and ports cannot leak.
+            cursor.execute("ALTER TABLE task_deployments ADD COLUMN IF NOT EXISTS active BOOLEAN NOT NULL DEFAULT TRUE")
+            cursor.execute("ALTER TABLE task_deployments ADD COLUMN IF NOT EXISTS ended_at TIMESTAMP")
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS platform_state (
                     key TEXT PRIMARY KEY,

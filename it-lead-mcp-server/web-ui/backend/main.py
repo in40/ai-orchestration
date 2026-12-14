@@ -965,6 +965,66 @@ async def platform_status():
         raise HTTPException(status_code=503, detail=f"platform_state unreadable: {e}")
 
 
+@app.post("/api/tasks/{task_id}/escalate")
+async def escalate_deployment(task_id: str, payload: dict,
+                              x_platform_escalate: str | None = Header(None)):
+    """P6: warden escalation endpoint (role platform_escalate via token).
+    Escalation #1: activity only, status untouched. Escalation #2 (cap,
+    pattern «2 kills -> give_up»): give_up event + failed + docker stop of
+    the deployment containers + row deactivation (no port leaks, warden
+    stops seeing the row via WHERE active)."""
+    import json as _json
+    import os as _os
+    import subprocess as _sp
+    secret = _os.environ.get("PLATFORM_ESCALATE_TOKEN", "")
+    if not secret or x_platform_escalate != secret:
+        raise HTTPException(status_code=403, detail="platform_escalate token required")
+    reason = str((payload or {}).get("reason") or "unhealthy")[:200]
+    c = _platform_pg()
+    with c.cursor() as cur:
+        cur.execute("SELECT metadata, status FROM task_registry WHERE task_id=%s", (task_id,))
+        row = cur.fetchone()
+        if not row:
+            c.close()
+            raise HTTPException(status_code=404, detail=f"task {task_id} not found")
+        md = row[0] if isinstance(row[0], dict) else (__import__("json").loads(row[0] or "{}"))
+        count = int(md.get("warden_escalations") or 0) + 1
+        ts = __import__("time").time()
+        ev = _json.dumps([{"ts": ts, "event": "escalate", "agent": "deployment-warden",
+                           "detail": f"#{count}: {reason}"}])
+        cur.execute("UPDATE task_registry SET metadata = COALESCE(metadata,'{}'::jsonb) || %s::jsonb WHERE task_id=%s",
+                    (_json.dumps({"warden_escalations": count}), task_id))
+        cur.execute("UPDATE task_registry SET activity = COALESCE(activity,'[]'::jsonb) || %s::jsonb WHERE task_id=%s",
+                    (ev, task_id))
+        gave_up = count >= 2
+        if gave_up:
+            cur.execute("UPDATE task_registry SET status='failed', status_reason=%s, "
+                        "status_history = COALESCE(status_history,'[]'::jsonb) || %s::jsonb WHERE task_id=%s",
+                        (f"give_up: деплой нездоров после 2 эскалаций ({reason})",
+                         _json.dumps([{"status": "failed", "timestamp": ts,
+                                        "reason": "warden give_up"}]), task_id))
+            cur.execute("UPDATE task_registry SET activity = COALESCE(activity,'[]'::jsonb) || %s::jsonb WHERE task_id=%s",
+                        (_json.dumps([{"ts": ts, "event": "watchdog_gave_up", "agent": "deployment-warden",
+                                        "detail": f"2 эскалации, причина: {reason}"}]), task_id))
+            cur.execute("SELECT container_id FROM task_deployments WHERE task_id=%s AND active", (task_id,))
+            containers = [r[0] for r in cur.fetchall() if r[0]]
+            cur.execute("UPDATE task_deployments SET active=FALSE, ended_at=now() WHERE task_id=%s AND active", (task_id,))
+        else:
+            containers = []
+    c.commit()
+    c.close()
+    stopped = []
+    for cid in containers:
+        try:
+            _sp.run(["docker", "stop", cid], capture_output=True, timeout=60)
+            stopped.append(cid)
+        except Exception:
+            pass
+    import sys as _sys
+    _sys.stderr.write(f"escalate {task_id} #{count} gave_up={gave_up} stopped={stopped}\n")
+    return {"escalation": count, "gave_up": gave_up, "stopped": stopped}
+
+
 @app.post("/api/platform/status/unstick")
 async def platform_unstick(x_platform_operator: str | None = Header(None)):
     """P5/Q6: manual unstick — role platform_operator via token (NOT any
