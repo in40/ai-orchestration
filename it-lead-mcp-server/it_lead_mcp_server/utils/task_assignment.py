@@ -4653,10 +4653,19 @@ class TaskAssignmentManager:
         _qa_note = ("QA SKIPPED (гейт не выполнялся)"
                     if isinstance(_qi, dict) and _qi.get("skipped")
                     else "QA passed")
+        # P5 policy (б): a skipped gate never stops the queue (safe with one
+        # slot) but must be VISIBLE on the finished task — the flag rides in
+        # status_reason, the UI shows it without reload.
+        _skipped_gates = [g for g, info in (("qa", _qi),
+                                            ("security", locals().get("sec_info")))
+                          if isinstance(info, dict) and info.get("skipped")]
+        if _skipped_gates:
+            self._merge_metadata(task_id, {"gates_skipped": _skipped_gates})
         self._update_task_status(task_id, "done",
                                  ("Rework deliverable: " + _qa_note + " (no deploy expected)"
                                   if prebuilt_git_url else
-                                  f"Multi-file deliverable: {len(results or file_manifest)} files, " + _qa_note))
+                                  f"Multi-file deliverable: {len(results or file_manifest)} files, " + _qa_note)
+                                 + (f", gates_skipped={_skipped_gates}" if _skipped_gates else ""))
 
     def _generate_docs(self, task_id):
         """Post-gates best-effort: documentation-engineer writes
