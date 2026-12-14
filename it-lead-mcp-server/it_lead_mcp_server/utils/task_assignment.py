@@ -769,6 +769,14 @@ class TaskAssignmentManager:
         # timeout) is retried by the IT Lead itself when the due time comes.
         # Humans stay for decisions, not for poking retry buttons.
         threading.Thread(target=self._auto_recovery_loop, daemon=True).start()
+        try:
+            from . import platform_health as _ph
+            self._platform_health = _ph.PlatformHealthMonitor(
+                self.mcp_registry_client, self.task_storage.connection,
+                os.environ.get("MCP_REGISTRY_URL", "http://127.0.0.1:3031/mcp"))
+            self._platform_health.start()
+        except Exception as _phe:
+            print(f"⚠️ platform health monitor not started: {_phe}")
 
         # Last-resort net for threads we do not wrap (fan-out, pollers):
         # an uncaught exception in ANY thread used to disappear into stdout.
@@ -1470,17 +1478,26 @@ class TaskAssignmentManager:
                                detail=f"SKIPPED fail-open: registry unreachable ({str(e)[:80]})")
             return True, {"skipped": str(e)}
         qa_endpoint = None
+        qa_rec = {}
         for s in services if isinstance(services, list) else []:
             name = (s.get("name") or "").lower()
             ep = s.get("endpoint") or ""
             if "qa engineer" in name and ep:
                 qa_endpoint = ep.replace("0.0.0.0", "127.0.0.1")
+                qa_rec = s
                 break
         if not qa_endpoint:
             print("⚠️ QA gate: QA Engineer not registered, skipping")
             self._log_activity(task_id, "qa_gate", agent="qa-engineer",
                                detail="SKIPPED fail-open: QA Engineer not registered")
             return True, {"skipped": "qa not registered"}
+        # P7: a stale registration is "not available" (skipped), never a pass.
+        from .platform_health import is_fresh
+        if not is_fresh(qa_rec):
+            self._log_activity(task_id, "qa_gate", agent="qa-engineer",
+                               detail="SKIPPED fail-open: QA registration stale "
+                                      "(last_seen too old)")
+            return True, {"skipped": "qa registration stale"}
         results = {}
         # the sample passport (if the requestor attached data samples) is
         # authoritative context for the contract planner: smoke checks must

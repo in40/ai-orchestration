@@ -139,7 +139,8 @@ def _gate_manager(monkeypatch, contract):
 
     class _Reg:
         def list_services(self, use_cache=False):
-            return [{"name": "QA Engineer", "endpoint": "http://127.0.0.1:9/mcp"}]
+            return [{"name": "QA Engineer", "endpoint": "http://127.0.0.1:9/mcp",
+                     "last_seen": __import__("time").time()}]
 
     m.mcp_registry_client = _Reg()
     m._md_of = lambda tid: ({}, {})

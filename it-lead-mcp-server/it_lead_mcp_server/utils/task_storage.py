@@ -185,7 +185,16 @@ class TaskStorage:
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_task_id ON task_registry(task_id)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_status ON task_registry(status)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_assigned_to ON task_registry(assigned_to)")
-
+            # P7: platform-level state (gates_degraded / registry_degraded /
+            # health_reader / reader_dead). DB-backed: an IT Lead restart
+            # never loses a raised flag, and the resolved-path reads from here.
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS platform_state (
+                    key TEXT PRIMARY KEY,
+                    value JSONB NOT NULL,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
             self.connection.commit()
             cursor.close()
 
