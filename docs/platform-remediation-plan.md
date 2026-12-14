@@ -49,6 +49,8 @@
 - В `_treat_stale_base` после rebase: QA (есть) + `_security_gate` со скоупом по baseline B, событие `security_gate_rebase`.
 - **Приёмка:** rebase-путь вызывает security; оба события в activity; чужой main-finding не блокирует (тест из P4b).
 
+> **Реализация 2026-12-14 (честное отклонение):** baseline B реализован как **список файлов GitHub main** (`git ls-tree -r` на head_sha — тот же клон, что rebase), а не снимок findings: скоуп `_scope_findings` уже умеет «файл не тронут задачей → предсуществующий долг», поэтому файловый B закрывает C4 (рескан после rebase не блокирует влитой main) без нового API у security-сервиса. Предусловие B = читаемость дерева main (ls-tree fail ⇒ rebase отложен, `baseline_write_failed`). Findings-level baseline A′ (не блокировать СТАРЫЕ findings в файле, который задача отредактировала) — отложено: требует scan_artifact по произвольному дереву (изменение API security-сервиса), регистрируется как follow-up P4c.
+
 ## Очередь 2 — архитектурная (2–4 недели)
 
 ### P7. Свежесть сервисов гейтов (C10) — конвейер

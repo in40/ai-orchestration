@@ -5032,6 +5032,23 @@ class TaskAssignmentManager:
         exactly one automatic re-seed, and a repeat detection becomes an
         honest needs_revision with the conflicting file list."""
         files = verdict.get("overlap") or []
+        # P4b: baseline B (GitHub main file list at rebase time) is a
+        # PRECONDITION of the rebase — the post-rebase security rescan scopes
+        # against it so rebase-brought files are inherited debt, not the
+        # task's fault. Cannot read main's tree => do not rebase (a rescan
+        # without B would block main's own code — the C4 trap inverted).
+        lt = run("git", "ls-tree", "-r", "--name-only", head_sha)
+        if lt.returncode != 0:
+            self._log_activity(
+                task_id, "baseline_write_failed", agent="it-lead",
+                detail=f"baseline B: ls-tree {head_sha[:8]} не читается: "
+                       f"{(lt.stderr or '')[:120] if isinstance(lt.stderr, str) else ''}")
+            self._update_task_status(
+                task_id, "needs_revision",
+                "stale base: дерево main не читается — rebase отложен "
+                "(baseline B — предусловие)")
+            return True
+        main_files = lt.stdout.splitlines()
         rb = run("git", "-c", "user.name=it-lead", "-c", "user.email=it-lead@local",
                  "rebase", head_sha)
         if rb.returncode == 0:
@@ -5044,6 +5061,24 @@ class TaskAssignmentManager:
                     task_id, "needs_revision",
                     "rebase чистый, но QA-контракт на ребейзнутом дереве не "
                     f"прошёл; конфликтующие файлы: {', '.join(files)}")
+                return True
+            # P4: the rebase changed the tree AFTER the security gate —
+            # rescan, scoped by baseline B: findings in main's files are
+            # pre-existing debt (reported), only the task's own new high
+            # findings block.
+            gu = self._md_value(metadata, "git_url")
+            man = [f.get("path") if isinstance(f, dict) else f
+                   for f in (self._md_value(metadata, "file_manifest") or [])]
+            sec_ok, sec_info = self._security_gate(task_id, gu,
+                                                  manifest=man, base=main_files)
+            self._log_activity(
+                task_id, "security_gate_rebase", agent="security-reviewer",
+                detail="PASS" if sec_ok else f"FAIL: {json.dumps(sec_info)[:200]}")
+            if not sec_ok:
+                self._update_task_status(
+                    task_id, "needs_revision",
+                    "rebase чистый, но security-рескан на ребейзнутом дереве "
+                    f"нашёл блокирующие high: {json.dumps(sec_info)[:200]}")
                 return True
             return False
         run("git", "rebase", "--abort")
