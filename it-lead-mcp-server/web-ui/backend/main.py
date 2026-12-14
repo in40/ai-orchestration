@@ -1775,6 +1775,16 @@ async def tester_request(payload: dict):
             "body": r.text[:_TESTER_MAX_BODY]}
 
 
+@app.get("/api/tasks/{task_id}")
+async def get_task(task_id: str):
+    """Одна задача по id (поллеры/вотчеры не должны скачивать весь список)."""
+    tasks = await fetch_tasks_from_it_lead()
+    for t in tasks or []:
+        if t.get("id") == task_id or t.get("task_id") == task_id:
+            return t
+    raise HTTPException(status_code=404, detail=f"task {task_id} not found")
+
+
 @app.get("/api/tasks/{task_id}/progress")
 async def get_task_progress(task_id: str):
     """Get detailed task progress with MCP-based communication tracking
