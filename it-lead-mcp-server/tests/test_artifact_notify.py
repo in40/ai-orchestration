@@ -15,6 +15,14 @@ import tempfile
 
 import pytest
 
+
+@pytest.fixture(autouse=True)
+def _artifact_head_ok(monkeypatch):
+    """P8 probe: tests have no nginx on the artifact URL — answer 200."""
+    import requests
+    monkeypatch.setattr(requests, "head",
+                        lambda *a, **k: type("R", (), {"status_code": 200})())
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from it_lead_mcp_server.utils import artifact_publish as ap  # noqa: E402

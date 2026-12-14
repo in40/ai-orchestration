@@ -2592,6 +2592,24 @@ class TaskAssignmentManager:
                 f"binary artifact not found in the build tree (kind={kind}): "
                 "nothing was published")
             return True
+        # P8 invariant: done => the artifact answers at the URL the user
+        # gets. Probe (HEAD on artifact_url as published) BEFORE the bell
+        # page; an unreachable artifact is a stop, not a silent success.
+        try:
+            import requests as _rq
+            _hr = _rq.head(pub["artifact_url"], timeout=10)
+            if _hr.status_code != 200:
+                self._update_task_status(
+                    task_id, "needs_revision",
+                    f"артефакт опубликован, но не отдаётся: HEAD "
+                    f"{pub['artifact_url']} → HTTP {_hr.status_code}")
+                return True
+        except Exception as _pe:
+            self._update_task_status(
+                task_id, "needs_revision",
+                f"артефакт не проверен (HEAD {pub.get('artifact_url')}): "
+                f"{str(_pe)[:120]}")
+            return True
         # one metadata merge: pub + the notify_done bell page (idempotent,
         # see _artifact_notification_patch) - a retry never pages twice
         note_patch = self._artifact_notification_patch(task_id, pub, metadata)
@@ -5524,6 +5542,16 @@ class TaskAssignmentManager:
                     },
                     extra_context=planner_context
                 )
+                    if isinstance(llm_plan, dict) and llm_plan.get("planner_fallback"):
+                        # P11: planner degraded to keyword fallback — visible, not silent
+                        self._log_activity(task_id, "planner_degraded", agent="it-lead",
+                                           detail="LLM планировщик недоступен, применён keyword-fallback")
+                        try:
+                            from . import platform_health as _ph
+                            _ph.set_state(self.task_storage.connection, "planner_degraded",
+                                          {"ts": __import__("time").time(), "task_id": task_id})
+                        except Exception:
+                            pass
                 print(f"✅ LLM planner returned, llm_plan type: {type(llm_plan)}")
             except Exception as e:
                 print(f"❌ LLM planner ERROR: {e}")
@@ -7412,12 +7440,10 @@ Please generate the complete, corrected code with proper {metadata.get('language
                 "rework_additional_comments": additional_comments,
                 "original_git_url": metadata.get("git_url")})
             try:
-                cursor = self.task_storage.connection.cursor()
-                cursor.execute("UPDATE task_registry SET status = %s WHERE task_id = %s",
-                               ("rework_in_progress", task_id))
-                self.task_storage.connection.commit()
-                cursor.close()
-                print(f"✅ Task {task_id} status -> rework_in_progress")
+                # P11: through _update_task_status — rework now lands in
+                # status_history (raw SQL bypassed it; P1 made the write safe).
+                self._update_task_status(task_id, "rework_in_progress",
+                                         issue_description[:150], force=True)
             except Exception as e:
                 print(f"⚠️  Could not update task status: {e}")
 
