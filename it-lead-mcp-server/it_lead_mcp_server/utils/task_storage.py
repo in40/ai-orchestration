@@ -31,9 +31,9 @@ def format_datetime_value(val):
 # CheckViolation (task-aichat-v2-002 postmortem).
 TASK_STATUSES = (
     'submitted', 'received', 'pending_assignment', 'assigned',
-    'requirements_collection', 'queued', 'awaiting_input', 'in_progress',
+    'requirements_collection', 'queued', 'awaiting_input', 'pending_routing', 'in_progress',
     'blocked', 'review', 'done', 'failed', 'cancelled', 'needs_revision',
-    'rework_in_progress',
+    'rework_in_progress', 'regeneration_in_progress',
 )
 
 _STATUS_CHECK_SQL = "CHECK (status IN (" + ", ".join(
@@ -163,7 +163,7 @@ class TaskStorage:
                     submitter_type VARCHAR(50) NOT NULL CHECK (submitter_type IN ('human', 'agent', 'system', 'api')),
                     transport_channel VARCHAR(50) NOT NULL DEFAULT 'unknown' CHECK (transport_channel IN ('http', 'stdio', 'streamable-http', 'api', 'websocket', 'unknown')),
                     assigned_to VARCHAR(255) DEFAULT 'unassigned',
-                    status VARCHAR(50) NOT NULL DEFAULT 'received' CHECK (status IN ('submitted', 'received', 'pending_assignment', 'assigned', 'requirements_collection', 'queued', 'awaiting_input', 'in_progress', 'blocked', 'review', 'done', 'failed', 'cancelled', 'needs_revision', 'rework_in_progress')),
+                    status VARCHAR(50) NOT NULL DEFAULT 'received' CHECK (status IN ('submitted', 'received', 'pending_assignment', 'assigned', 'requirements_collection', 'queued', 'awaiting_input', 'pending_routing', 'in_progress', 'blocked', 'review', 'done', 'failed', 'cancelled', 'needs_revision', 'rework_in_progress', 'regeneration_in_progress')),
                     status_reason TEXT,
                     priority VARCHAR(20) NOT NULL DEFAULT 'medium' CHECK (priority IN ('low', 'medium', 'high', 'critical')),
                     deadline TIMESTAMP,
@@ -210,7 +210,7 @@ class TaskStorage:
                 print("  Creating/updating status constraint...")
                 cursor.execute("""
                     ALTER TABLE task_registry ADD CONSTRAINT task_registry_status_check
-                    CHECK (status IN ('submitted', 'received', 'pending_assignment', 'assigned', 'requirements_collection', 'queued', 'awaiting_input', 'in_progress', 'blocked', 'review', 'done', 'failed', 'cancelled', 'needs_revision', 'rework_in_progress'))
+                    CHECK (status IN ('submitted', 'received', 'pending_assignment', 'assigned', 'requirements_collection', 'queued', 'awaiting_input', 'pending_routing', 'in_progress', 'blocked', 'review', 'done', 'failed', 'cancelled', 'needs_revision', 'rework_in_progress', 'regeneration_in_progress'))
                 """)
                 self.connection.commit()
                 cursor.close()
