@@ -143,9 +143,9 @@ P12 — в любой момент
 
 - **P1 ✅** `218815b` — CHECK + контракт записи (TASK_STATUSES, retry, StatusWriteFailed, journald).
 - **P2 ✅** — test_schema_vs_code (оба включения, whitelist P10) + drift-таймер `mcp-schema-drift.timer` (пн 09:30); по пути легализованы pending_routing/regeneration_in_progress.
-- **P3 ✅ (код+разбор)** — open_pr: ретрай + pr_failed + needs_revision; две bp-daily-ветки удалены (код в main). **Не сделано:** классификатор «поправимо/непоправимо» + platform_alert + marker-скоуп + restart from_step=finalize — это одна связка (P3∩P5), следующий заход; требует slot-flag в `_task_slot` (инфраструктура platform_state уже есть).
+- **P3 ✅ (полностью)** — open_pr ретрай+pr_failed+needs_revision; bp-daily-ветки разобраны; **связка P3∩P5 реализована**: классификатор unfixable (диск/права/креды) ⇒ platform_alert+маркер+стоп вместо needs_revision-цикла; slot-flag в `_task_slot` (fail-closed при живом соединении, slot_refused 1 строка/эпизод, статус не мутируется); stall-watch пропускает marker-задачи; маркер снимается при терминальном статусе (platform_alert_cleared); `restart from_step=finalize` (workspace отсутствует ⇒ auto-фолбэк); wake — кодом по статусу (wake_step_for) при переходе alert→clear, наблюдатель — ридер P7. 4 теста + прод-smoke (raise→status→unstick→ok).
 - **P4b+P4 ✅** `9d066ef` — baseline B (файлы main) как предусловие rebase + security-рескан со скоупом B; отклонение B=файлы вместо findings зафиксировано, follow-up **P4c**.
-- **P5 ✅ (политика б)** — gates_skipped в status_reason/metadata; ридер/degraded/resolved — в P7. Slot-flag остановки — часть отложенной связки P3∩P5.
+- **P5 ✅ (политика б)** — gates_skipped в status_reason/metadata; slot-flag остановки реализован в связке P3∩P5.
 - **P6 ✅** `4b0f9ac` — warden v2 (grace 2 тика, файл-состояние, терминальные skip) + BE /escalate (роль-токен, #1 activity / #2 give_up+failed+docker stop+деактивация, миграция active/ended_at).
 - **P7 ✅ ядро** `584b1d7` + freshness security/docs + `/api/platform/status` + unstick (роль-токен) — состояние в БД, ридер с супердайзером на проде.
 - **Очередь 3 (P8–P11), P12** — не начаты.

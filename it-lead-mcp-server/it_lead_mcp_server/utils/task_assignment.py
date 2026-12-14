@@ -74,6 +74,10 @@ def _build_max_seconds():
 SLOT_POLL_SECONDS = float(os.environ.get("SLOT_POLL_SECONDS", "60") or 60)
 
 
+class SlotRefused(RuntimeError):
+    """P5: slot acquisition refused (platform stop / fail-closed read)."""
+
+
 class StatusWriteFailed(RuntimeError):
     """P1: the status row could not be written twice — the step must
     stop instead of continuing with a stale status in the DB."""
@@ -773,7 +777,8 @@ class TaskAssignmentManager:
             from . import platform_health as _ph
             self._platform_health = _ph.PlatformHealthMonitor(
                 self.mcp_registry_client, self.task_storage.connection,
-                os.environ.get("MCP_REGISTRY_URL", "http://127.0.0.1:3031/mcp"))
+                os.environ.get("MCP_REGISTRY_URL", "http://127.0.0.1:3031/mcp"),
+                wake_callback=self._wake_marker_tasks)
             self._platform_health.start()
         except Exception as _phe:
             print(f"⚠️ platform health monitor not started: {_phe}")
@@ -951,6 +956,11 @@ class TaskAssignmentManager:
             return None
         if kill_min is None:
             kill_min = _stall_kill_minutes()
+        if md.get("platform_alert"):
+            # P3: a task parked by an unfixable platform stop is not
+            # "stalled" — killing it writes needs_revision behind the stop's
+            # back (the C6 bypass, plan round 8).
+            return None
         idles = [max(0.0, now - float(last_step_ts or now))]
         if ws_newest_ts:
             idles.append(max(0.0, now - float(ws_newest_ts)))
@@ -4093,6 +4103,25 @@ class TaskAssignmentManager:
         tls = getattr(self, "_slot_tls", None)
         if tls is None:
             tls = self._slot_tls = threading.local()
+        # P3∩P5: a platform stop (unfixable cause) pauses every new
+        # acquisition; read errors fail CLOSED (no entry). The waiting task's
+        # status is not mutated; one activity line per episode.
+        from . import platform_health as _ph
+        _conn = getattr(getattr(self, "task_storage", None), "connection", None)
+        if _conn is not None and not getattr(tls, "in_slot", False):
+            _refused = False
+            while True:
+                try:
+                    if not _ph.alert_active(self.task_storage.connection):
+                        break
+                except Exception as _ae:
+                    raise SlotRefused(f"platform-alert unreadable (fail-closed): {_ae}")
+                if not _refused:
+                    _refused = True
+                    self._log_activity(task_id, "slot_refused", agent="it-lead",
+                                       detail="platform_alert: конвейер остановлен "
+                                              "— см. /api/platform/status")
+                time.sleep(30)
         held = getattr(tls, "held", None)
         if held is None:
             held = tls.held = set()
@@ -4723,6 +4752,19 @@ class TaskAssignmentManager:
                 return r
         return None
 
+    def _sync_stop(self, task_id, detail):
+        """P3: a product_sync failure is either retryable (needs_revision)
+        or unfixable-by-rebuild (platform stop + marker + page)."""
+        from . import platform_health as _ph
+        if _ph.classify_failure(detail) == "unfixable":
+            _ph.raise_alert(self.task_storage.connection, detail)
+            self._merge_metadata(task_id, {"platform_alert": True})
+            self._log_activity(task_id, "platform_alert", agent="it-lead",
+                               detail=f"стоп (непоправимо пересборкой): {detail[:200]}")
+            return True
+        self._update_task_status(task_id, "needs_revision", f"product_sync: {detail[:200]}")
+        return True
+
     def _sync_product_mirror(self, task_id, metadata):
         """After gates: an accepted task becomes a PULL REQUEST to the product's
         work repo - never a silent push to main.
@@ -4770,10 +4812,8 @@ class TaskAssignmentManager:
                 pl = _sp.run(["git", "-C", res_repo, "pull", "-q", "--rebase", "origin", "main"],
                              capture_output=True, timeout=300)
                 if pl.returncode != 0:
-                    self._log_activity(task_id, "product_sync", agent="it-lead",
-                                       detail=f"skipped (results clone unsynced: "
-                                              f"{(pl.stderr or b'')[:100]!r})")
-                    return
+                    return self._sync_stop(task_id, f"results clone unsynced: "
+                                             f"{(pl.stderr or b'')[:100]!r}")
             src = os.path.join(res_repo, "results", task_id)
             if not os.path.isdir(src):
                 self._log_activity(task_id, "product_sync", agent="it-lead",
@@ -4787,9 +4827,7 @@ class TaskAssignmentManager:
                 cl = _sp.run(["git", "clone", "--", clone_src, work],
                              capture_output=True, text=True, timeout=300)
                 if cl.returncode != 0:
-                    self._log_activity(task_id, "product_sync", agent="it-lead",
-                                       detail=f"skipped (clone: {cl.stderr[:100]})")
-                    return
+                    return self._sync_stop(task_id, f"clone: {cl.stderr[:100]}")
                 # ADDITIVE copy. The old code wiped the repo and pasted the
                 # artifact tree over it: when a task's tree was partial (a
                 # library task that only wrote 4 files), the product lost
@@ -4916,10 +4954,8 @@ class TaskAssignmentManager:
                 p = run("git", "push", "--force", push_url,
                         f"HEAD:refs/heads/{branch}")
                 if p.returncode != 0:
-                    self._log_activity(task_id, "product_sync", agent="it-lead",
-                                       detail=f"push failed: "
-                                              f"{_prod.redact(p.stderr)[:140]}")
-                    return
+                    return self._sync_stop(task_id, f"push failed: "
+                                             f"{_prod.redact(p.stderr)[:140]}")
                 st = run("git", "diff", "--shortstat", "origin/main", "HEAD")
                 m = re.search(r"(\d+) insertions?.*?(\d+) deletions?",
                               (st.stdout or ""))
@@ -6308,6 +6344,15 @@ class TaskAssignmentManager:
                 _sys.stderr.write(f"status_write_failed {task_id} -> {status}: stopping the step\n")
                 raise StatusWriteFailed(f"{task_id} -> {status}")
 
+            if status in ("done", "failed", "cancelled") and \
+                    (merged_metadata or {}).get("platform_alert"):
+                merged_metadata = dict(merged_metadata, platform_alert=False)
+                self.task_storage.update_task_status_only(
+                    task_id=task_id, status=status,
+                    status_reason=status_reason, metadata=merged_metadata)
+                self._log_activity(task_id, "platform_alert_cleared",
+                                   agent="it-lead",
+                                   detail=f"маркер снят: задача в {status}")
             print(f"✅ Task {task_id} status updated to {status}")
             return True
         except StatusWriteFailed:
@@ -7505,6 +7550,33 @@ Please generate the complete, corrected code with proper {metadata.get('language
             return {"success": False,
                     "error": f"task is {status}; restart applies to "
                              "failed/needs_revision/cancelled/done"}
+        if from_step == "finalize":
+            # P3∩P5: resume a platform-stopped task at finalization only
+            # (no build, no gates — the tree already passed them). Missing
+            # workspace => honest fallback to auto, never a silent entry.
+            _t, _md = self._md_of(task_id)
+            import os as _os
+            ws = os.path.join(tempfile.gettempdir(), "oc-builds", str(task_id))
+            if not (_md.get("git_url") and _os.path.isdir(ws)):
+                from_step = "auto"
+            else:
+                def _fin():
+                    try:
+                        with self._task_slot(task_id):
+                            if not self._sync_product_mirror(task_id, _md):
+                                self._generate_docs(task_id)
+                                self._update_task_status(
+                                    task_id, "done",
+                                    "finalize after unstick (build/гейты не "
+                                    "перепрогонялись)")
+                    except SlotRefused:
+                        pass
+                    except Exception as _fe:
+                        self._update_task_status(task_id, "needs_revision",
+                                                 f"finalize failed: {str(_fe)[:200]}")
+                threading.Thread(target=_fin, daemon=True).start()
+                return {"success": True, "restarted_from": "finalize",
+                        "artifact": _md.get("git_url"), "workspace": True}
         if from_step not in ("auto", "build", "gates", "deploy"):
             return {"success": False, "error": f"unknown from_step: {from_step}"}
         metadata = task_obj.get("metadata", {}) or {}
@@ -7850,3 +7922,27 @@ Return your findings and any recommended improvements."""
 
         except Exception as e:
             print(f"❌ Error forwarding to Code Reviewer: {e}", flush=True)
+
+
+def _wake_marker_tasks_shim(self):
+    """P5/R13: after an unstick the CODE wakes marker tasks — step chosen
+    by status (wake_step_for), never by the human."""
+    from .platform_health import wake_step_for
+    try:
+        with self.task_storage.connection.cursor() as c:
+            c.execute("SELECT task_id, status FROM task_registry "
+                      "WHERE metadata->>'platform_alert' = 'true' "
+                      "AND status NOT IN ('done','failed','cancelled')")
+            rows = c.fetchall()
+    except Exception:
+        return []
+    woke = []
+    for tid, status in rows:
+        step = wake_step_for(status)
+        if step:
+            self.restart_task(tid, from_step=step)
+            woke.append((tid, step))
+    return woke
+
+
+TaskAssignmentManager._wake_marker_tasks = _wake_marker_tasks_shim

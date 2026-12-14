@@ -101,10 +101,12 @@ def registry_alive(registry_url, timeout=3):
 
 
 class PlatformHealthMonitor:
-    def __init__(self, registry_client, conn, registry_url):
+    def __init__(self, registry_client, conn, registry_url, wake_callback=None):
         self._rc = registry_client
         self._conn = conn
         self._url = registry_url
+        self._wake = wake_callback
+        self._was_alert = False
         self._reader = None
         self._stop = threading.Event()
 
@@ -148,6 +150,17 @@ class PlatformHealthMonitor:
                     set_state(self._conn, "registry_degraded",
                               {"since": now, "url": self._url})
                     print("⚠️ registry_degraded (source, not a slot flag)", flush=True)
+            # P3∩P5: unstick wake — the reader is the only always-alive
+            # observer of the alert flag; on alert->clear it hands marker
+            # tasks to the wake callback (step chosen by code, not human).
+            try:
+                now_alert = bool(get_state(self._conn, "platform_alert"))
+                if self._was_alert and not now_alert and self._wake:
+                    self._wake()
+                self._was_alert = now_alert
+            except Exception as we:
+                import sys as _s
+                _s.stderr.write(f"platform wake check failed: {we}\n")
             set_state(self._conn, "health_reader", {"ts": now})
             self._stop.wait(reader_interval())
 
@@ -175,3 +188,37 @@ def is_fresh(service, now=None, stale=None):
         return now - float(service.get("last_seen") or 0) <= stale
     except (TypeError, ValueError):
         return False
+
+
+# --- P3∩P5: platform stop (unfixable cause) -------------------------------
+
+UNFIXABLE_PATTERNS = ("no space left", "out of diskspace", "permission denied",
+                      "read-only file system", "bad credentials",
+                      "authentication failed")
+
+
+def classify_failure(text):
+    """'unfixable' = a rebuild cannot help (disk, permissions, credentials):
+    stop the pipeline and page the operator instead of needs_revision loops."""
+    t = (text or "").lower()
+    return "unfixable" if any(p in t for p in UNFIXABLE_PATTERNS) else "retryable"
+
+
+def raise_alert(conn, reason):
+    set_state(conn, "platform_alert", {"reason": str(reason)[:300], "ts": time.time()})
+
+
+def alert_active(conn):
+    """Raises on DB errors — callers treat that fail-closed (no entry)."""
+    return bool(get_state(conn, "platform_alert"))
+
+
+def wake_step_for(status, reason=None):
+    """P5/R13: the CODE picks the wake step by status/reason, never the
+    human via the banner: timeout-orphans and gate-fails rebuild (auto);
+    a task parked mid-finalization resumes at finalize."""
+    if status == "needs_revision":
+        return "auto"
+    if status in ("in_progress", "queued", "received"):
+        return "finalize"
+    return None
