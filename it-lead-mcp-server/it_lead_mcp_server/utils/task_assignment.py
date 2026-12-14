@@ -1873,14 +1873,18 @@ class TaskAssignmentManager:
         'pre-existing product debt'; with neither, everything is blocking."""
         try:
             services = self.mcp_registry_client.list_services(use_cache=False)
-        except Exception:
-            return True, {}
-        ep = next((s["endpoint"].replace("0.0.0.0", "127.0.0.1")
-                   for s in services if isinstance(s, dict)
-                   and "security reviewer" in (s.get("name") or "").lower()
-                   and s.get("endpoint")), None)
+        except Exception as e:
+            # P7: lookup failure is skipped, never a bare pass.
+            return True, {"skipped": f"registry lookup failed: {str(e)[:80]}"}
+        _sec = next((s for s in services if isinstance(s, dict)
+                     and "security reviewer" in (s.get("name") or "").lower()
+                     and s.get("endpoint")), None)
+        ep = _sec["endpoint"].replace("0.0.0.0", "127.0.0.1") if _sec else None
         if not ep:
             return True, {"skipped": "security reviewer not registered"}
+        from .platform_health import is_fresh
+        if not is_fresh(_sec):
+            return True, {"skipped": "security registration stale (last_seen too old)"}
         try:
             r = requests.post(ep, json={
                 "jsonrpc": "2.0", "id": f"sec-{task_id}", "method": "tools/call",
@@ -4665,9 +4669,21 @@ class TaskAssignmentManager:
                            for s in services if isinstance(s, dict)
                            and "documentation" in (s.get("name") or "").lower()
                            and s.get("endpoint")), None)
+                if ep:
+                    from .platform_health import is_fresh
+                    _doc = next((x for x in services if isinstance(x, dict)
+                                 and "documentation" in (x.get("name") or "").lower()), {})
+                    if not is_fresh(_doc):
+                        ep = None
+                        _doc_stale = True
+                    else:
+                        _doc_stale = False
                 if not ep:
-                    self._log_activity(task_id, "docs", agent="it-lead",
-                                       detail="skipped (documentation-engineer not registered)")
+                    self._log_activity(
+                        task_id, "docs", agent="it-lead",
+                        detail="skipped (documentation-engineer registration "
+                               "stale)" if locals().get("_doc_stale") else
+                               "skipped (documentation-engineer not registered)")
                     return
                 import requests as _rq
                 r = _rq.post(ep, json={"jsonrpc": "2.0", "id": f"docs-{task_id}",
