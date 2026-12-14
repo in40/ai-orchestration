@@ -23,6 +23,23 @@ def format_datetime_value(val):
         return str(val)
 
 
+# Canonical task status set — the single source of truth for the PG CHECK
+# (plan P1). The live schema is migrated ONLY by this constant: the constraint
+# is rebuilt from it on every init, so a fresh instance and production can
+# never drift apart. `queued` and `awaiting_input` were written by the code
+# but missing from the CHECK — every such write died in a swallowed
+# CheckViolation (task-aichat-v2-002 postmortem).
+TASK_STATUSES = (
+    'submitted', 'received', 'pending_assignment', 'assigned',
+    'requirements_collection', 'queued', 'awaiting_input', 'in_progress',
+    'blocked', 'review', 'done', 'failed', 'cancelled', 'needs_revision',
+    'rework_in_progress',
+)
+
+_STATUS_CHECK_SQL = "CHECK (status IN (" + ", ".join(
+    "'" + st + "'" for st in TASK_STATUSES) + "))"
+
+
 class TaskStorage:
     """Handles storage of tasks in PostgreSQL database"""
 
@@ -146,7 +163,7 @@ class TaskStorage:
                     submitter_type VARCHAR(50) NOT NULL CHECK (submitter_type IN ('human', 'agent', 'system', 'api')),
                     transport_channel VARCHAR(50) NOT NULL DEFAULT 'unknown' CHECK (transport_channel IN ('http', 'stdio', 'streamable-http', 'api', 'websocket', 'unknown')),
                     assigned_to VARCHAR(255) DEFAULT 'unassigned',
-                    status VARCHAR(50) NOT NULL DEFAULT 'received' CHECK (status IN ('submitted', 'received', 'pending_assignment', 'assigned', 'requirements_collection', 'in_progress', 'blocked', 'review', 'done', 'failed', 'cancelled', 'needs_revision', 'rework_in_progress')),
+                    status VARCHAR(50) NOT NULL DEFAULT 'received' CHECK (status IN ('submitted', 'received', 'pending_assignment', 'assigned', 'requirements_collection', 'queued', 'awaiting_input', 'in_progress', 'blocked', 'review', 'done', 'failed', 'cancelled', 'needs_revision', 'rework_in_progress')),
                     status_reason TEXT,
                     priority VARCHAR(20) NOT NULL DEFAULT 'medium' CHECK (priority IN ('low', 'medium', 'high', 'critical')),
                     deadline TIMESTAMP,
@@ -193,7 +210,7 @@ class TaskStorage:
                 print("  Creating/updating status constraint...")
                 cursor.execute("""
                     ALTER TABLE task_registry ADD CONSTRAINT task_registry_status_check
-                    CHECK (status IN ('submitted', 'received', 'pending_assignment', 'assigned', 'requirements_collection', 'in_progress', 'blocked', 'review', 'done', 'failed', 'cancelled', 'needs_revision', 'rework_in_progress'))
+                    CHECK (status IN ('submitted', 'received', 'pending_assignment', 'assigned', 'requirements_collection', 'queued', 'awaiting_input', 'in_progress', 'blocked', 'review', 'done', 'failed', 'cancelled', 'needs_revision', 'rework_in_progress'))
                 """)
                 self.connection.commit()
                 cursor.close()
@@ -868,10 +885,23 @@ class TaskStorage:
                 return False
 
         except Exception as e:
-            print(f"Error updating task status: {e}")
+            # P1: a silent False is forbidden. The reason goes to stderr
+            # (journald survives a dead task_registry) and, best-effort, to
+            # the task's own activity log.
+            import sys as _sys
             import traceback
+            print(f"Error updating task status: {e}")
             traceback.print_exc()
-            self.connection.rollback()
+            try:
+                self.connection.rollback()
+            except Exception:
+                pass
+            _sys.stderr.write(f"status_write_failed {task_id} -> {status}: {e}\n")
+            try:
+                self.log_activity(task_id, "status_write_failed", agent="system",
+                                  detail=f"{status}: {str(e)[:200]}")
+            except Exception:
+                pass
             return False
 
     def log_activity(self, task_id: str, event: str, agent: Optional[str] = None,

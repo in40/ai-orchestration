@@ -74,6 +74,11 @@ def _build_max_seconds():
 SLOT_POLL_SECONDS = float(os.environ.get("SLOT_POLL_SECONDS", "60") or 60)
 
 
+class StatusWriteFailed(RuntimeError):
+    """P1: the status row could not be written twice — the step must
+    stop instead of continuing with a stale status in the DB."""
+
+
 class SlotSuperseded(RuntimeError):
     """A queued run was replaced by a newer submission/restart of the same
     task: the stale waiter must exit quietly - the new run owns the task."""
@@ -6192,16 +6197,28 @@ class TaskAssignmentManager:
                     status_history = []
             status_history.append(status_history_entry)
 
-            # Update task status only (don't add duplicate history entry)
-            self.task_storage.update_task_status_only(
-                task_id=task_id,
-                status=status,
-                status_reason=status_reason,
-                metadata=merged_metadata
-            )
+            # Update task status only (don't add duplicate history entry).
+            # P1 contract: one retry with backoff; a second failure means the
+            # DB itself is broken — continuing with a stale status is worse
+            # than stopping the step (the slot is released in finally, the
+            # orphan is picked up by startup-recovery / stall-watch).
+            ok = self.task_storage.update_task_status_only(
+                task_id=task_id, status=status,
+                status_reason=status_reason, metadata=merged_metadata)
+            if not ok:
+                time.sleep(0.5)
+                ok = self.task_storage.update_task_status_only(
+                    task_id=task_id, status=status,
+                    status_reason=status_reason, metadata=merged_metadata)
+            if not ok:
+                import sys as _sys
+                _sys.stderr.write(f"status_write_failed {task_id} -> {status}: stopping the step\n")
+                raise StatusWriteFailed(f"{task_id} -> {status}")
 
             print(f"✅ Task {task_id} status updated to {status}")
             return True
+        except StatusWriteFailed:
+            raise
         except Exception as e:
             print(f"❌ Error updating task status: {e}")
             import traceback

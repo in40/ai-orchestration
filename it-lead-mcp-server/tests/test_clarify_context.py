@@ -128,6 +128,7 @@ class _FakeStorage:
         self.task["status"] = status
         if metadata is not None:
             self.task["metadata"] = metadata
+        return True
 
     def log_activity(self, task_id, event, agent=None, detail=None):
         self.events.append((event, detail))
