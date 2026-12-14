@@ -4912,10 +4912,26 @@ class TaskAssignmentManager:
                             detail=f"ветка {branch} обновлена; PR уже открыт — "
                                    "коммиты переделки в нём")
                     else:
-                        self._log_activity(
-                            task_id, "product_sync", agent="it-lead",
-                            detail=f"ветка {branch} в {pname} есть, но PR не открыт: "
-                                   f"{err[:140]}")
+                        # P3: a branch without a PR is work nobody reviews —
+                        # "done" here was three silent failures (v2-001 and
+                        # two bp-daily tasks). One retry, then park honestly.
+                        pr = _prod.open_pr(self.task_storage.connection, int(pid),
+                                           branch, f"{pname}: task {task_id}",
+                                           self._pr_body(task_id, pname) + pr_extra)
+                        if pr.get("success"):
+                            self._log_activity(
+                                task_id, "pr_opened", agent="it-lead",
+                                detail=f"PR #{pr.get('number')} (retry) → "
+                                       f"{pr.get('repo')}")
+                        else:
+                            self._log_activity(
+                                task_id, "pr_failed", agent="it-lead",
+                                detail=f"ветка {branch} в {pname}, PR не открыт: "
+                                       f"{str(pr.get('error'))[:140]}")
+                            self._update_task_status(
+                                task_id, "needs_revision",
+                                f"PR не создан: {str(pr.get('error'))[:140]}")
+                            return True  # stop: do not finalize to done
             finally:
                 _sh.rmtree(tmp, ignore_errors=True)
         except Exception as e:
