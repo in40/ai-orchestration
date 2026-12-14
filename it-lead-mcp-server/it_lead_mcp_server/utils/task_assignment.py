@@ -952,7 +952,8 @@ class TaskAssignmentManager:
             return None
         cl = md.get("clarifications")
         if isinstance(cl, list) and any(
-                isinstance(c, dict) and c.get("status") == "pending" for c in cl):
+                isinstance(c, dict) and c.get("status") == "pending" for c in cl) \
+                or md.get("clarifications_pending"):
             return None
         if kill_min is None:
             kill_min = _stall_kill_minutes()
@@ -1054,7 +1055,8 @@ class TaskAssignmentManager:
             return
         cl = md.get("clarifications")
         if isinstance(cl, list) and any(
-                isinstance(c, dict) and c.get("status") == "pending" for c in cl):
+                isinstance(c, dict) and c.get("status") == "pending" for c in cl) \
+                or md.get("clarifications_pending"):
             return
         try:
             last = float(md.get("slot_waiting_at") or 0)
@@ -3377,6 +3379,14 @@ class TaskAssignmentManager:
                        f"'{self._task_status(task_id)}'; уточнения не принимаются")
             self._last_auto = []
             return []
+        # P11 (round 7): the pending marker is set BEFORE the items exist —
+        # between this write and the items write the task is guard-protected
+        # from the stall-kill exactly as with pending items.
+        self._merge_metadata(task_id, {"clarifications_pending": True})
+        try:
+            pass
+        finally:
+            pass
         _, md = self._md_of(task_id)
         cl = md.get("clarifications") or []
         known = {c.get("field") for c in cl}
@@ -3436,6 +3446,10 @@ class TaskAssignmentManager:
                 task_id, "clarification_autoanswered", agent="it-lead",
                 detail="ответил хост, не человек: "
                        + ", ".join(a["field"] for a in self._last_auto))
+        # P11: the pre-write marker lives only while items are actually
+        # pending — once nothing waits, the stall guard must see the truth.
+        if not any(c.get("status") == "pending" for c in cl):
+            self._merge_metadata(task_id, {"clarifications_pending": False})
         return added
 
     def _pending_clarifications(self, task_id):
@@ -3472,7 +3486,11 @@ class TaskAssignmentManager:
         """Watcher for a pipeline paused BEFORE the build (planner-side):
         once answered, re-enter assign_and_forward_task with the answers
         injected into the task text; the planner re-plans with real values."""
-        if not self._wait_for_clarifications(task_id):
+        ok_wait = self._wait_for_clarifications(task_id)
+        # P11: whatever the outcome, the pre-write marker has served its
+        # purpose — real pending items decide protection from now on.
+        self._merge_metadata(task_id, {"clarifications_pending": False})
+        if not ok_wait:
             self._update_task_status(task_id, "needs_revision",
                                      "clarification timeout: no answer from the requestor")
             self._log_activity(task_id, "clarification_timeout", agent="it-lead")
@@ -7851,6 +7869,14 @@ Please generate the complete, corrected code with proper {metadata.get('language
                                          "rework failed: implementation-engineer unavailable")
                 return
             coder_endpoint = coder_endpoint.replace("0.0.0.0", "127.0.0.1")
+            # P8: rework may change what the deliverable IS — recompute the
+            # kind from the current task text instead of inheriting it.
+            try:
+                _t = self.task_storage.get_task(task_id) or {}
+                self._merge_metadata(task_id, {"artifact_kind":
+                    self._resolve_artifact_kind(_t.get("description") or "", None)})
+            except Exception:
+                pass
             self._invalidate_qa_contract(task_id)
             self._log_activity(task_id, "contract_invalidated", agent="it-lead",
                                detail="stale run contract dropped before rework")
