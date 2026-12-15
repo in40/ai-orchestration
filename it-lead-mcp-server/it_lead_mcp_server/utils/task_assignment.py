@@ -1878,7 +1878,8 @@ class TaskAssignmentManager:
         cache[pid] = verdict
         return verdict
 
-    def _security_gate(self, task_id, git_url, manifest=None, base=None):
+    def _security_gate(self, task_id, git_url, manifest=None, base=None,
+                       baseline_findings=None):
         """Security Reviewer scan; fails open when the reviewer is unavailable.
 
         manifest/base split the verdict into 'what this task changed' and
@@ -1910,7 +1911,7 @@ class TaskAssignmentManager:
             if isinstance(out, dict) and isinstance(out.get("result"), dict):
                 out = out["result"]
             out = out if isinstance(out, dict) else {}
-            out = self._scope_findings(out, manifest, base)
+            out = self._scope_findings(out, manifest, base, baseline_findings)
             return bool(out.get("safe", True)), out
         except Exception as e:
             print(f"⚠️ security gate error: {e}")
@@ -1919,7 +1920,7 @@ class TaskAssignmentManager:
             return True, {"skipped": str(e)}
 
     @staticmethod
-    def _scope_findings(out, manifest=None, base=None):
+    def _scope_findings(out, manifest=None, base=None, baseline_findings=None):
         """Split a scan verdict into 'what this task changed' vs 'legacy debt'.
 
         A finding is in scope when the task declared the file in its manifest, or
@@ -1958,6 +1959,18 @@ class TaskAssignmentManager:
             }
         inside = [f for f in all_f if _in_scope(str(f.get("file", "")))]
         legacy = [f for f in all_f if not _in_scope(str(f.get("file", "")))]
+        # P4c: findings-level baseline A′ — a finding that already exists in
+        # main's own tree (same file AND same pattern) is pre-existing debt
+        # even inside a file this task touched; only NEW findings block.
+        if baseline_findings:
+            keys = {(str(f.get("file")), str(f.get("pattern")))
+                    for f in baseline_findings if isinstance(f, dict)}
+            moved = [f for f in inside
+                     if (str(f.get("file")), str(f.get("pattern"))) in keys]
+            if moved:
+                inside = [f for f in inside if f not in moved]
+                legacy = legacy + moved
+                out["baseline_matched"] = len(moved)
         out["findings"] = inside
         out["safe"] = not [f for f in inside if f.get("severity") == "high"]
         out["scoped_to_diff"] = len(man) + len(bas)
@@ -5268,8 +5281,37 @@ class TaskAssignmentManager:
             gu = self._md_value(metadata, "git_url")
             man = [f.get("path") if isinstance(f, dict) else f
                    for f in (self._md_value(metadata, "file_manifest") or [])]
+            # P4c step 2: baseline A′ = scan of main's own tree (worktree of
+            # head_sha on this host). If A′ cannot be obtained the gate falls
+            # back to the file-level baseline B (strict, honest event).
+            _a_prime = None
+            _wt = os.path.join(tempfile.gettempdir(), f"secbase-{task_id}")
+            try:
+                run("git", "worktree", "add", "--detach", _wt, head_sha)
+                try:
+                    _svcs = self.mcp_registry_client.list_services(use_cache=False)
+                    _sec = next((x for x in _svcs if isinstance(x, dict)
+                                 and "security reviewer" in (x.get("name") or "").lower()
+                                 and x.get("endpoint")), None)
+                    if _sec:
+                        import requests as _rq
+                        _r = _rq.post(_sec["endpoint"].replace("0.0.0.0", "127.0.0.1"),
+                                      json={"jsonrpc": "2.0", "id": "p4c",
+                                            "method": "tools/call",
+                                            "params": {"name": "scan_local",
+                                                       "arguments": {"path": _wt}}},
+                                      timeout=120)
+                        _a_prime = (_r.json().get("result") or {}).get("findings")
+                finally:
+                    run("git", "worktree", "remove", "--force", _wt)
+            except Exception as _p4e:
+                self._log_activity(
+                    task_id, "baseline_findings_unavailable", agent="it-lead",
+                    detail=f"P4c: A′ не получена ({str(_p4e)[:100]}) — "
+                           "блокировка по файлам (B)")
             sec_ok, sec_info = self._security_gate(task_id, gu,
-                                                  manifest=man, base=main_files)
+                                                  manifest=man, base=main_files,
+                                                  baseline_findings=_a_prime)
             self._log_activity(
                 task_id, "security_gate_rebase", agent="security-reviewer",
                 detail="PASS" if sec_ok else f"FAIL: {json.dumps(sec_info)[:200]}")

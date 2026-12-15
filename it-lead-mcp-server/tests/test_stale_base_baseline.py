@@ -57,7 +57,7 @@ def test_clean_rebase_rescans_security_scoped_by_main(monkeypatch):
         if a[:3] == ("git", "ls-tree", "-r"):
             return _R(0, stdout="app/Main.java\nREADME.md\n")
         return _R(0)  # rebase ok
-    def sec(task_id, gu, manifest=None, base=None):
+    def sec(task_id, gu, manifest=None, base=None, baseline_findings=None):
         seen.update(gu=gu, manifest=manifest, base=base)
         return True, {"safe": True}
     m._security_gate = sec
@@ -80,3 +80,22 @@ def test_rebase_rescan_fail_parks_the_task(monkeypatch):
                                "task/t", "p", "deadbeef", VERDICT)
     assert took is True
     assert m._activity[-1][1] == "needs_revision"
+
+
+def test_p4c_findings_level_baseline():
+    """A high finding that already exists in main's tree (same file+pattern)
+    does not block; a NEW pattern in the same file does."""
+    out = {"safe": False, "findings": [
+        {"file": "app.py", "pattern": "eval", "severity": "high"},
+        {"file": "app.py", "pattern": "secret", "severity": "high"}]}
+    res = T._scope_findings(out, manifest=["app.py"], base=["app.py"],
+                            baseline_findings=[{"file": "app.py", "pattern": "eval"}])
+    assert res["safe"] is False                       # 'secret' is new -> blocks
+    assert [f["pattern"] for f in res["findings"]] == ["secret"]
+    assert res.get("baseline_matched") == 1
+    # only-baseline-matching findings => pass
+    out2 = {"safe": False, "findings": [
+        {"file": "app.py", "pattern": "eval", "severity": "high"}]}
+    res2 = T._scope_findings(out2, manifest=["app.py"], base=["app.py"],
+                             baseline_findings=[{"file": "app.py", "pattern": "eval"}])
+    assert res2["safe"] is True and res2["findings"] == []
