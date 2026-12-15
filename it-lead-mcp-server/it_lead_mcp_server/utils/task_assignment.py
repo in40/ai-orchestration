@@ -3912,6 +3912,20 @@ class TaskAssignmentManager:
                 parts += ["", "## Гейты", ""] + [
                     f"- `{g.get('event')}`: {str(g.get('detail'))[:160]}"
                     for g in gates[-8:]]
+            # P10: traceability section — table + PR body, no UI screen
+            # (design v8; reverse-traceability CI check is a separate task).
+            reqs = (md or {}).get("requirements_reference") or []
+            req_ev = [a for a in acts if isinstance(a, dict) and a.get("event")
+                      in ("requirements_step_done", "requirements_skipped",
+                          "requirements_too_many_blockers")]
+            if reqs or req_ev:
+                parts += ["", "## Requirements traceability", ""]
+                parts += [f"- `{r.get('event')}`: {str(r.get('detail'))[:140]}"
+                          for r in req_ev[-4:]]
+                parts += [f"- ref `{str(r.get('field'))[:40]}`: "
+                          f"{str(r.get('question'))[:120]}" for r in reqs[:10]]
+                parts += ["- Полная матрица: таблица `traceability_matrix` "
+                          "(requirement → task)."]
         except Exception:
             pass
         return "\n".join(parts)
@@ -5548,6 +5562,32 @@ class TaskAssignmentManager:
         # Set primary_agent based on routing decision
         primary_agent = routing_decision.assign_to
         print(f"DEBUG: effective_assignee={effective_assignee}, primary_agent={primary_agent}")
+
+        # P10 step A (design v8): pre-planning ambiguity analysis by the
+        # requirements-engineer service (selection, skipped-reasons and the
+        # shared clarify pool live in utils/requirements_step.py). Blocking
+        # findings pause the pipeline through the SAME clarify mechanism as
+        # the planner gate below.
+        try:
+            from . import requirements_step as _rs
+            _rk = "gated" if routing_decision.requires_llm_planning else "simple"
+            _rsr = _rs.run_step_a(self, task_id, route_kind=_rk)
+            if self._pending_clarifications(task_id):
+                self._merge_metadata(task_id, {"clarification_context": {
+                    "task_description": task_description, "assignee": assignee,
+                    "priority": priority, "metadata": metadata}})
+                self._update_task_status(
+                    task_id, "awaiting_input",
+                    "шаг A: вопросы аналитика требований"
+                    + (" (too_many_blockers — распутать)"
+                       if _rsr.get("skipped") == "too_many_blockers" else ""))
+                threading.Thread(target=self._await_clarifications,
+                                 args=(task_id,), daemon=True).start()
+                result["status"] = "awaiting_input"
+                result["message"] = "Pipeline paused: questions from step A"
+                return result
+        except Exception as _rse:
+            print(f"⚠️ requirements step A {task_id}: {_rse}")
 
         # Step 2: LLM planning is MANDATORY. Rule matches are advisory hints
         # only (logged + passed to the planner); they never select a tool.

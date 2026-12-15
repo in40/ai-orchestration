@@ -22,7 +22,8 @@ SRC = os.path.dirname(os.path.join(os.path.dirname(os.path.abspath(__file__)),
 # requirements flow — operator said "connect honestly", blocked — unused).
 # 'received' is written by the column DEFAULT (schema, not code);
 # 'pending_assignment' — no writer found, dead until P10.
-REVERSE_WHITELIST = {"requirements_collection",
+# P10 step A writes requirements_collection now (design v8) — de-whitelisted.
+REVERSE_WHITELIST = {
                      "pending_assignment", "received"}
 
 

@@ -76,10 +76,25 @@ class HumanInterfaceHandlers:
                     "properties": {
                         "task_id": {"type": "string", "description": "Task to restart"},
                         "from_step": {"type": "string",
-                                      "enum": ["auto", "build", "gates", "deploy"],
+                                      "enum": ["auto", "build", "gates", "deploy",
+                                               "finalize"],
                                       "description": "Step to restart from",
                                       "default": "auto"}
                     },
+                    "required": ["task_id"]
+                }
+            },
+            {
+                "name": "run_requirements_step",
+                "description": "P10 step A on demand (manual entry): run the "
+                               "requirements-engineer ambiguity analysis for a "
+                               "task. Same code path, same skipped-reasons "
+                               "(service_unavailable/criteria_not_met/"
+                               "too_many_blockers) and the same shared clarify "
+                               "pool (<=3, with source) as the pipeline.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"task_id": {"type": "string"}},
                     "required": ["task_id"]
                 }
             },
@@ -438,6 +453,18 @@ class HumanInterfaceHandlers:
             return self._request_task_rework(arguments)
         elif tool_name == "restart_task":
             return self._restart_task(arguments)
+        elif tool_name == "run_requirements_step":
+            # P10 п.7: manual entry into step A — SAME code path, same
+            # skipped-reasons and the same shared clarify pool; on
+            # too_many_blockers the questions go to the human via the
+            # clarify bridge + needs_human_untangle (no separate quota).
+            if not self.task_assignment_manager:
+                return {"success": False, "error": "task assignment manager unavailable"}
+            task_id = arguments.get("task_id", "")
+            if not task_id:
+                return {"success": False, "error": "task_id required"}
+            from ..utils import requirements_step as _rs
+            return _rs.run_step_a(self.task_assignment_manager, task_id, manual=True)
         elif tool_name == "cancel_task":
             if not self.task_assignment_manager:
                 return {"success": False, "error": "task assignment manager unavailable"}

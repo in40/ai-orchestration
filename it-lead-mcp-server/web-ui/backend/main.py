@@ -194,6 +194,10 @@ class RequirementInput(BaseModel):
     acceptance_criteria: List[str] = []
     attachments: List[str] = []
     stakeholder_context: str = ""
+    # P10 п.7: with task_id the submit is a MANUAL ENTRY into step A — the
+    # same _requirements_step code path, same skipped-reasons and the same
+    # shared clarify pool; no separate quota for the manual path.
+    task_id: Optional[str] = None
 
 class FeedbackTarget(str, Enum):
     code = "code"
@@ -818,6 +822,12 @@ async def submit_requirement_endpoint(requirement: RequirementInput):
     
     # Send the requirement to IT Lead server
     await handle_requirement_submission_via_it_lead(requirement.dict())
+
+    step_result = None
+    if requirement.task_id:
+        # P10 п.7: manual step A on an existing task (same code path).
+        step_result = await _it_lead_tool("run_requirements_step",
+                                          {"task_id": requirement.task_id})
     
     # Broadcast the requirement submission to all connected clients
     await broadcast_message({
@@ -825,7 +835,9 @@ async def submit_requirement_endpoint(requirement: RequirementInput):
         "data": requirement.dict()
     })
     
-    return {"message": "Requirement submitted successfully", "requirement_id": f"req-{hash(str(requirement.dict())) % 10000}"}
+    return {"message": "Requirement submitted successfully",
+            "requirement_id": f"req-{hash(str(requirement.dict())) % 10000}",
+            **({"requirements_step": step_result} if step_result is not None else {})}
 
 @app.post("/api/feedback/provide")
 async def provide_feedback_endpoint(feedback: Feedback):
