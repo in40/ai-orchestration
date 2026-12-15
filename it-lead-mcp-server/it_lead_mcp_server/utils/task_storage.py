@@ -252,8 +252,8 @@ class TaskStorage:
                 print(f"  Note: Could not add activity column: {e}")
                 try:
                     self.connection.rollback()
-                except Exception:
-                    pass
+                except Exception as _sil_e:  # P11: silent swallow made visible
+                    print(f"⚠️ except-pass task_storage.py:255: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
 
         except Exception as e:
             print(f"Error initializing PostgreSQL task storage database: {e}")
@@ -294,8 +294,8 @@ class TaskStorage:
         """)
         try:  # sqlite has no ADD COLUMN IF NOT EXISTS; older fallback DBs lack it
             cursor.execute("ALTER TABLE task_registry ADD COLUMN archived INTEGER DEFAULT 0")
-        except Exception:
-            pass
+        except Exception as _sil_e:  # P11: silent swallow made visible
+            print(f"⚠️ except-pass task_storage.py:297: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_task_id ON task_registry(task_id)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_status ON task_registry(status)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_assigned_to ON task_registry(assigned_to)")
@@ -738,8 +738,8 @@ class TaskStorage:
             if task and task.get("metadata"):
                 try:
                     existing_meta = json.loads(task["metadata"]) if isinstance(task["metadata"], str) else task["metadata"]
-                except:
-                    pass
+                except BaseException as _sil_e:  # P11: silent swallow made visible
+                    print(f"⚠️ except-pass task_storage.py:741: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
 
             # Update metadata with result reference
             existing_meta["result_reference"] = result_ref
@@ -908,14 +908,14 @@ class TaskStorage:
             traceback.print_exc()
             try:
                 self.connection.rollback()
-            except Exception:
-                pass
+            except Exception as _sil_e:  # P11: silent swallow made visible
+                print(f"⚠️ except-pass task_storage.py:911: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
             _sys.stderr.write(f"status_write_failed {task_id} -> {status}: {e}\n")
             try:
                 self.log_activity(task_id, "status_write_failed", agent="system",
                                   detail=f"{status}: {str(e)[:200]}")
-            except Exception:
-                pass
+            except Exception as _sil_e:  # P11: silent swallow made visible
+                print(f"⚠️ except-pass task_storage.py:917: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
             return False
 
     def read_short(self, sql, params=None):
@@ -945,8 +945,8 @@ class TaskStorage:
                 if conn is not None:
                     try:
                         conn.close()
-                    except Exception:
-                        pass
+                    except Exception as _sil_e:  # P11: silent swallow made visible
+                        print(f"⚠️ except-pass task_storage.py:948: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
         raise last
 
     def log_activity(self, task_id: str, event: str, agent: Optional[str] = None,
@@ -977,8 +977,8 @@ class TaskStorage:
                         and now - float(last.get("ts", 0)) < 2.0):
                     cursor.close()
                     return True
-            except Exception:
-                pass
+            except Exception as _sil_e:  # P11: silent swallow made visible
+                print(f"⚠️ except-pass task_storage.py:980: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
             cursor.execute("""
                 UPDATE task_registry
                 SET activity = COALESCE(activity, '[]'::jsonb) || %s::jsonb
@@ -991,8 +991,8 @@ class TaskStorage:
             print(f"Error logging activity for {task_id}: {e}")
             try:
                 self.connection.rollback()
-            except Exception:
-                pass
+            except Exception as _sil_e:  # P11: silent swallow made visible
+                print(f"⚠️ except-pass task_storage.py:994: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
             return False
 
     def get_task_activity(self, task_id: str):

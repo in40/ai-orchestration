@@ -725,8 +725,8 @@ class TaskAssignmentManager:
                             self.task_storage.connection.commit()
                             if r2 and r2[0]:
                                 prompt = r2[0]
-                        except Exception:
-                            pass
+                        except Exception as _sil_e:  # P11: silent swallow made visible
+                            print(f"⚠️ except-pass task_assignment.py:728: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
                         print(f"🩹 orphan self-heal: re-running gates for {tid}")
                         self._pipe_thread(tid, self._trigger_rework_workflow,
                                           tid, prompt, "", "medium")
@@ -798,11 +798,11 @@ class TaskAssignmentManager:
                     try:
                         self._log_activity(tid, "pipeline_thread_died", agent="it-lead",
                                            detail=txt[:400])
-                    except Exception:
-                        pass
+                    except Exception as _sil_e:  # P11: silent swallow made visible
+                        print(f"⚠️ except-pass task_assignment.py:801: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
             threading.excepthook = _hook
-        except Exception:
-            pass
+        except Exception as _sil_e:  # P11: silent swallow made visible
+            print(f"⚠️ except-pass task_assignment.py:804: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
         threading.Thread(target=self._stall_watch, daemon=True).start()
 
     def _tmp_gc(self):
@@ -828,8 +828,8 @@ class TaskAssignmentManager:
                 try:
                     if os.path.isdir(d) and now - os.path.getmtime(d) > 1800:
                         _sh.rmtree(d, ignore_errors=True)
-                except Exception:
-                    pass
+                except Exception as _sil_e:  # P11: silent swallow made visible
+                    print(f"⚠️ except-pass task_assignment.py:831: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
         # build workspaces: only for terminal/deleted tasks
         oc = os.path.join(tmp, "oc-builds")
         if not os.path.isdir(oc) or not self.task_storage:
@@ -883,23 +883,23 @@ class TaskAssignmentManager:
                                                agent="it-lead",
                                                detail="поток-владелец слота мёртв — "
                                                       "слот изъят, очередь разблокирована")
-                except Exception:
-                    pass
+                except Exception as _sil_e:  # P11: silent swallow made visible
+                    print(f"⚠️ except-pass task_assignment.py:886: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
                 # periodic stale-submitted recovery: a restart orphans the
                 # planning thread of a 'submitted' task and startup-only
                 # recovery never picks it up again
                 try:
                     from .stale_task_recovery import requeue_stale_submitted
                     requeue_stale_submitted(self, self.task_storage)
-                except Exception:
-                    pass
+                except Exception as _sil_e:  # P11: silent swallow made visible
+                    print(f"⚠️ except-pass task_assignment.py:894: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
                 # temp GC: gates clone the results repo into /tmp per scan; a
                 # finished/crashed/deleted task must not leave them behind
                 # (tmpfs filled to 100% - operator rule 2026-12-12)
                 try:
                     self._tmp_gc()
-                except Exception:
-                    pass
+                except Exception as _sil_e:  # P11: silent swallow made visible
+                    print(f"⚠️ except-pass task_assignment.py:901: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
                 if not self.task_storage:
                     continue
                 cur = self.task_storage.connection.cursor()
@@ -917,10 +917,10 @@ class TaskAssignmentManager:
                 for tid, status, idle in rows:
                     try:
                         self._stall_act(tid, status, float(idle or 0))
-                    except Exception:
-                        pass
-            except Exception:
-                pass
+                    except Exception as _sil_e:  # P11: silent swallow made visible
+                        print(f"⚠️ except-pass task_assignment.py:920: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
+            except Exception as _sil_e:  # P11: silent swallow made visible
+                print(f"⚠️ except-pass task_assignment.py:922: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
 
     def _stall_kill_decision(self, status, md, now, last_step_ts, ws_newest_ts,
                              kill_min=None):
@@ -992,8 +992,8 @@ class TaskAssignmentManager:
             prog = self._workspace_progress(task_id, 0)
             if prog and prog.get("newest"):
                 ws_newest = prog["newest"]
-        except Exception:
-            pass
+        except Exception as _sil_e:  # P11: silent swallow made visible
+            print(f"⚠️ except-pass task_assignment.py:995: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
         md = dict(md) if isinstance(md, dict) else {}
         # the activity log tells whether the build ever started: a queued task
         # is silent by definition and must not be cut (see _build_not_started)
@@ -1180,8 +1180,8 @@ class TaskAssignmentManager:
                 if conn is not None:
                     try:
                         conn.close()
-                    except Exception:
-                        pass
+                    except Exception as _sil_e:  # P11: silent swallow made visible
+                        print(f"⚠️ except-pass task_assignment.py:1183: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
 
     def _auto_retry_task(self, task_id):
         """Re-run the original pipeline for an auto-recoverable task: same
@@ -1242,8 +1242,8 @@ class TaskAssignmentManager:
             print(f"⚠️ invalidate_contract via MCP failed: {e}")
         try:
             os.remove(f"/tmp/qa-contracts/{task_id}.json")
-        except OSError:
-            pass
+        except OSError as _sil_e:  # P11: silent swallow made visible
+            print(f"⚠️ except-pass task_assignment.py:1245: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
 
     def _baseline_base_tree(self, metadata):
         """Local checkout of the seeded base tree for the baseline run: a
@@ -1330,8 +1330,8 @@ class TaskAssignmentManager:
             patch["baseline_reason"] = res["reason"][:300]
         try:
             self._merge_metadata(task_id, patch)
-        except Exception:
-            pass
+        except Exception as _sil_e:  # P11: silent swallow made visible
+            print(f"⚠️ except-pass task_assignment.py:1333: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
         self._log_activity(task_id, "qa_baseline", agent="it-lead",
                            detail=json.dumps(patch, ensure_ascii=False))
         return res
@@ -1522,8 +1522,8 @@ class TaskAssignmentManager:
                      "should be smoke-tested against these real files; they are "
                      "available in the artifact tree under input/:\n"
                      + str(_md["sample_passport"]))
-        except Exception:
-            pass
+        except Exception as _sil_e:  # P11: silent swallow made visible
+            print(f"⚠️ except-pass task_assignment.py:1525: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
         # Trial build BEFORE the race. smoke_run plans this contract anyway and
         # QA caches it, so asking for it here costs nothing extra and buys a
         # cheap static check: a contract naming a path that does not exist in the
@@ -1652,8 +1652,8 @@ class TaskAssignmentManager:
                 m = p.get("file_manifest")
                 if isinstance(m, list) and m and all(isinstance(x, dict) and x.get("path") for x in m):
                     return m
-        except Exception:
-            pass
+        except Exception as _sil_e:  # P11: silent swallow made visible
+            print(f"⚠️ except-pass task_assignment.py:1655: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
         return None
 
     def _ensure_file_manifest(self, task_description: str, llm_plan: dict):
@@ -1738,8 +1738,8 @@ class TaskAssignmentManager:
                 try:
                     t = self.task_storage.get_task(task_id) or {}
                     prev = (t.get("metadata") or {}).get("opencode_usage", {})
-                except Exception:
-                    pass
+                except Exception as _sil_e:  # P11: silent swallow made visible
+                    print(f"⚠️ except-pass task_assignment.py:1741: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
                 self._merge_metadata(task_id, {"opencode_usage": {**prev, "fix": stats}})
         return out if isinstance(out, dict) else {}
 
@@ -2094,8 +2094,8 @@ class TaskAssignmentManager:
                 return pid
             if self.task_storage:
                 return self._pid_from(self._md_of(dep_tid)[1])
-        except Exception:
-            pass
+        except Exception as _sil_e:  # P11: silent swallow made visible
+            print(f"⚠️ except-pass task_assignment.py:2097: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
         return None
 
     def _product_name(self, pid):
@@ -2137,8 +2137,8 @@ class TaskAssignmentManager:
         try:
             from .task_lifecycle import RESULTS_LOCAL
             cands.append(os.path.join(RESULTS_LOCAL, "results", str(task_id)))
-        except Exception:
-            pass
+        except Exception as _sil_e:  # P11: silent swallow made visible
+            print(f"⚠️ except-pass task_assignment.py:2140: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
         for c in cands:
             try:
                 if c.is_dir():
@@ -2349,8 +2349,8 @@ class TaskAssignmentManager:
             try:
                 self._log_activity(task_id, verdict[0],
                                    agent="implementation-engineer", detail=verdict[1])
-            except Exception:
-                pass
+            except Exception as _sil_e:  # P11: silent swallow made visible
+                print(f"⚠️ except-pass task_assignment.py:2352: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
 
     def _watch_session(self, task_id, sid, stop, agent_label="implementation-engineer",
                        max_events=50, beat=None):
@@ -2392,8 +2392,8 @@ class TaskAssignmentManager:
                 elif ty in ("session.execution.succeeded", "session.execution.failed",
                             "session.execution.interrupted"):
                     break
-        except Exception:
-            pass
+        except Exception as _sil_e:  # P11: silent swallow made visible
+            print(f"⚠️ except-pass task_assignment.py:2395: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
 
     def _on_permission_asked(self, task_id, d):
         """A session blocked on an 'ask' permission: record it, notify, arm auto-reject."""
@@ -2424,8 +2424,8 @@ class TaskAssignmentManager:
             self._merge_metadata(task_id, {"pending_permission": None})
             self._log_activity(task_id, "permission_auto_rejected",
                                agent="implementation-engineer", detail=f"request {rid}")
-        except Exception:
-            pass
+        except Exception as _sil_e:  # P11: silent swallow made visible
+            print(f"⚠️ except-pass task_assignment.py:2427: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
 
     def resolve_permission(self, task_id, decision="reject"):
         """MCP-facing: reply to the task's pending opencode permission ask."""
@@ -2475,8 +2475,8 @@ class TaskAssignmentManager:
                 (json.dumps(patch), task_id))
             self.task_storage.connection.commit()
             cursor.close()
-        except Exception:
-            pass
+        except Exception as _sil_e:  # P11: silent swallow made visible
+            print(f"⚠️ except-pass task_assignment.py:2478: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
 
     def _run_client_acceptance(self, task_id, base_url):
         """If the artifact ships client.py, run it against the public URL.
@@ -2541,8 +2541,8 @@ class TaskAssignmentManager:
             try:
                 from .task_lifecycle import RESULTS_LOCAL
                 search_dirs.append(os.path.join(RESULTS_LOCAL, "results", task_id))
-            except Exception:
-                pass
+            except Exception as _sil_e:  # P11: silent swallow made visible
+                print(f"⚠️ except-pass task_assignment.py:2544: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
         subtype = self._md_value(metadata, "artifact_subtype") or None
         src = find_binary_file(search_dirs, subtype)
         if src is None:
@@ -2879,8 +2879,8 @@ class TaskAssignmentManager:
                         if data["status"] == "cancelled":
                             return res or {"error": data.get("error") or "build cancelled"}
                         return res or {"error": data.get("error") or "build job failed"}
-            except Exception:
-                pass
+            except Exception as _sil_e:  # P11: silent swallow made visible
+                print(f"⚠️ except-pass task_assignment.py:2882: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
             try:
                 st = self._coder_tool_call(coder_endpoint, "build_status",
                                            {"job_id": job_id}, 30,
@@ -3238,8 +3238,8 @@ class TaskAssignmentManager:
             if os.path.isdir(d):
                 return sorted(f for f in os.listdir(d)
                               if os.path.isfile(os.path.join(d, f)))
-        except Exception:
-            pass
+        except Exception as _sil_e:  # P11: silent swallow made visible
+            print(f"⚠️ except-pass task_assignment.py:3241: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
         return []
 
     def _mirror_autoanswer(self, task_id, field, question, md):
@@ -3601,8 +3601,8 @@ class TaskAssignmentManager:
                             rel = os.path.relpath(fp, cdir).replace(os.sep, "/")
                             try:
                                 change[rel] = open(fp).read()
-                            except Exception:
-                                pass
+                            except Exception as _sil_e:  # P11: silent swallow made visible
+                                print(f"⚠️ except-pass task_assignment.py:3604: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
                 if change and "tasks.md" in change:
                     return change
                 print(f"⚠️ spec-writer agent produced nothing usable "
@@ -3873,8 +3873,8 @@ class TaskAssignmentManager:
             try:
                 self._log_activity(task_id, "spec_archive_failed", agent="it-lead",
                                    detail=f"живые спеки не обновлены: {str(e)[:120]}")
-            except Exception:
-                pass
+            except Exception as _sil_e:  # P11: silent swallow made visible
+                print(f"⚠️ except-pass task_assignment.py:3876: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
 
     def _pr_body(self, task_id, pname):
         """PR description: what the task asked for and how it was verified."""
@@ -3926,8 +3926,8 @@ class TaskAssignmentManager:
                           f"{str(r.get('question'))[:120]}" for r in reqs[:10]]
                 parts += ["- Полная матрица: таблица `traceability_matrix` "
                           "(requirement → task)."]
-        except Exception:
-            pass
+        except Exception as _sil_e:  # P11: silent swallow made visible
+            print(f"⚠️ except-pass task_assignment.py:3929: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
         return "\n".join(parts)
 
     def _product_mirror(self, metadata):
@@ -4173,8 +4173,8 @@ class TaskAssignmentManager:
                         if _ac is not None:
                             try:
                                 _ac.close()
-                            except Exception:
-                                pass
+                            except Exception as _sil_e:  # P11: silent swallow made visible
+                                print(f"⚠️ except-pass task_assignment.py:4176: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
                     if not _alert_on:
                         break
                 except psycopg2.Error as _pe:
@@ -4242,8 +4242,8 @@ class TaskAssignmentManager:
                     # but keeps showing «ждёт слот» forever (dashboard 0)
                     self._update_task_status(task_id, "queued", "ждёт слот", force=True)
                     marked = True
-            except Exception:
-                pass
+            except Exception as _sil_e:  # P11: silent swallow made visible
+                print(f"⚠️ except-pass task_assignment.py:4245: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
             try:
                 _slot_wait_for_turn(self, task_id, entry)
             except BaseException:
@@ -4254,8 +4254,8 @@ class TaskAssignmentManager:
                 try:
                     self._update_task_status(task_id, "in_progress",
                                              "слот получен", force=True)
-                except Exception:
-                    pass
+                except Exception as _sil_e:  # P11: silent swallow made visible
+                    print(f"⚠️ except-pass task_assignment.py:4257: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
             self._log_activity(task_id, "slot_granted", agent="it-lead",
                                detail="слот освобождён — продолжаю")
         slots[task_id] = handle
@@ -4288,8 +4288,8 @@ class TaskAssignmentManager:
                 self._log_activity(task_id, "slot_reclaimed", agent="it-lead",
                                    detail="предыдущий поток задачи перезапущен — "
                                           "его слот освобождён, чтобы очередь не встала")
-            except Exception:
-                pass
+            except Exception as _sil_e:  # P11: silent swallow made visible
+                print(f"⚠️ except-pass task_assignment.py:4291: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
             _slot_wake(self)
 
     def _with_slot(self, task_id, fn):
@@ -4502,8 +4502,8 @@ class TaskAssignmentManager:
             try:
                 self._merge_metadata(task_id, {"git_url": git_url, "path": git_url,
                                                "storage_type": "git"})
-            except Exception:
-                pass
+            except Exception as _sil_e:  # P11: silent swallow made visible
+                print(f"⚠️ except-pass task_assignment.py:4505: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
         # A product artifact is a CODEBASE, not a web app to boot: without this
         # the contract planner keeps choosing "start the backend and probe it"
         # for tasks that only edited library code, and the smoke dies on
@@ -4814,8 +4814,8 @@ class TaskAssignmentManager:
                 try:
                     self._log_activity(task_id, "docs", agent="documentation-engineer",
                                        detail=f"skipped ({str(e)[:80]})")
-                except Exception:
-                    pass
+                except Exception as _sil_e:  # P11: silent swallow made visible
+                    print(f"⚠️ except-pass task_assignment.py:4817: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
         threading.Thread(target=_run, daemon=True).start()
 
     def _pid_from(self, md, depth=0):
@@ -4863,8 +4863,8 @@ class TaskAssignmentManager:
                 try:
                     md = self._md_of(task_id)[1] or md
                     pid = self._pid_from(md)
-                except Exception:
-                    pass
+                except Exception as _sil_e:  # P11: silent swallow made visible
+                    print(f"⚠️ except-pass task_assignment.py:4866: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
             if not pid:
                 self._log_activity(task_id, "product_sync", agent="it-lead",
                                    detail="skipped (no product_id in task metadata)")
@@ -5113,8 +5113,8 @@ class TaskAssignmentManager:
             try:
                 self._log_activity(task_id, "product_sync", agent="it-lead",
                                    detail=f"skipped ({str(e)[:100]})")
-            except Exception:
-                pass
+            except Exception as _sil_e:  # P11: silent swallow made visible
+                print(f"⚠️ except-pass task_assignment.py:5116: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
 
     def _reseed_count(self, task_id, metadata):
         """How many automatic re-seeds this task already had (max 1 allowed)."""
@@ -5134,8 +5134,8 @@ class TaskAssignmentManager:
         blocks an otherwise-correct rebased PR."""
         try:
             self._invalidate_qa_contract(task_id)
-        except Exception:
-            pass
+        except Exception as _sil_e:  # P11: silent swallow made visible
+            print(f"⚠️ except-pass task_assignment.py:5137: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
         try:
             _, md = self._md_of(task_id)
         except Exception:
@@ -5368,8 +5368,8 @@ class TaskAssignmentManager:
                 if _sc and _tmd.get("ui_design_approved"):
                     note += ("\n[Approved UI design - verify the screenshot against it]\n"
                              + str(_sc)[:2500])
-            except Exception:
-                pass
+            except Exception as _sil_e:  # P11: silent swallow made visible
+                print(f"⚠️ except-pass task_assignment.py:5371: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
             r = requests.post(ep, json={
                 "jsonrpc": "2.0", "id": f"vis-{task_id}", "method": "tools/call",
                 "params": {"name": "visual_review", "arguments": {
@@ -5655,8 +5655,8 @@ class TaskAssignmentManager:
                             from . import platform_health as _ph
                             _ph.set_state(self.task_storage.connection, "planner_degraded",
                                           {"ts": __import__("time").time(), "task_id": task_id})
-                        except Exception:
-                            pass
+                        except Exception as _sil_e:  # P11: silent swallow made visible
+                            print(f"⚠️ except-pass task_assignment.py:5658: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
                 print(f"✅ LLM planner returned, llm_plan type: {type(llm_plan)}")
             except Exception as e:
                 print(f"❌ LLM planner ERROR: {e}")
@@ -6188,8 +6188,8 @@ class TaskAssignmentManager:
                             result_data = parsed.get("code") or parsed.get("result", result_data)
                     except:
                         pass  # Keep as string
-            except:
-                pass
+            except BaseException as _sil_e:  # P11: silent swallow made visible
+                print(f"⚠️ except-pass task_assignment.py:6191: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
 
             if not result_data or len(str(result_data)) < 10:
                 print(f"⚠️ Code content too short or invalid: {str(result_data)[:100]}")
@@ -6511,8 +6511,8 @@ class TaskAssignmentManager:
             try:
                 self._log_activity(task_id, "pipeline_superseded", agent="it-lead",
                                    detail=str(e)[:200])
-            except Exception:
-                pass
+            except Exception as _sil_e:  # P11: silent swallow made visible
+                print(f"⚠️ except-pass task_assignment.py:6514: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
             return
         except Exception as e:
             tb = traceback.format_exc()
@@ -6550,8 +6550,8 @@ class TaskAssignmentManager:
         try:
             if self.task_storage:
                 self.task_storage.log_activity(task_id, event, agent, detail)
-        except Exception:
-            pass
+        except Exception as _sil_e:  # P11: silent swallow made visible
+            print(f"⚠️ except-pass task_assignment.py:6553: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
 
     def _handle_workflow_sequence(self, task_id: str, task_description: str, current_agent: str, llm_plan: Optional[Dict[str, Any]], git_url: Optional[str], prev_result=None):
         """
@@ -6693,8 +6693,8 @@ class TaskAssignmentManager:
                      "visual_assets", "artifact_kind", "artifact_subtype"):
                     if k in _orig:
                         meta[k] = _orig[k]
-            except Exception:
-                pass
+            except Exception as _sil_e:  # P11: silent swallow made visible
+                print(f"⚠️ except-pass task_assignment.py:6696: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
             if prev_result:
                 try:
                     spec_text = (prev_result if isinstance(prev_result, str)
@@ -6703,8 +6703,8 @@ class TaskAssignmentManager:
                     meta["spec_context"] = ("REQUIREMENTS ANALYSIS (authoritative input "
                                             "from the requirements engineer):\n"
                                             + spec_text)[:14000]
-                except Exception:
-                    pass
+                except Exception as _sil_e:  # P11: silent swallow made visible
+                    print(f"⚠️ except-pass task_assignment.py:6706: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
             self._log_activity(task_id, "route", agent="it-lead",
                                detail=f"{r2}: workflow continuation via build flow"
                                       + (" +req-analysis" if meta.get("spec_context") else ""))
@@ -6844,8 +6844,8 @@ class TaskAssignmentManager:
                     try:
                         with open("/tmp/poller_debug.log", "a") as f:
                             f.write(f"[{time.time()}] Poller started for task {task_id}, async_task_id={async_task_id}\n")
-                    except:
-                        pass
+                    except BaseException as _sil_e:  # P11: silent swallow made visible
+                        print(f"⚠️ except-pass task_assignment.py:6847: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
                     
                     print(f"🔄 Workflow poller started for task {task_id}, polling for {async_task_id}...", flush=True)
                     sys.stdout.flush()
@@ -6861,8 +6861,8 @@ class TaskAssignmentManager:
                             f.write(f"[{time.time()}] Poller result: async_result type={type(async_result)}, has_git_url={bool(async_result and async_result.get('git_url'))}\n")
                             if async_result:
                                 f.write(f"[{time.time()}] async_result keys: {list(async_result.keys()) if isinstance(async_result, dict) else 'N/A'}\n")
-                    except:
-                        pass
+                    except BaseException as _sil_e:  # P11: silent swallow made visible
+                        print(f"⚠️ except-pass task_assignment.py:6864: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
                     
                     print(f"📬 Poller returned: async_result type={type(async_result)}, has_git_url={bool(async_result and async_result.get('git_url'))}", flush=True)
 
@@ -6875,8 +6875,8 @@ class TaskAssignmentManager:
                         try:
                             with open("/tmp/poller_debug.log", "a") as f:
                                 f.write(f"[{time.time()}] Found git_url: {git_url}\n")
-                        except:
-                            pass
+                        except BaseException as _sil_e:  # P11: silent swallow made visible
+                            print(f"⚠️ except-pass task_assignment.py:6878: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
                         
                         # Update task with Git URL and mark as done
                         self.task_storage.update_task_with_git_url(task_id, git_url, deployment_url)
@@ -6932,8 +6932,8 @@ class TaskAssignmentManager:
                                 try:
                                     with open("/tmp/poller_debug.log", "a") as f:
                                         f.write(f"[{time.time()}] Calling _handle_workflow_sequence for next agent\n")
-                                except:
-                                    pass
+                                except BaseException as _sil_e:  # P11: silent swallow made visible
+                                    print(f"⚠️ except-pass task_assignment.py:6935: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
 
                                 self._handle_workflow_sequence(task_id, task_description, next_agent, llm_plan, git_url)
                                 print(f"✅ _handle_workflow_sequence called successfully", flush=True)
@@ -7566,8 +7566,8 @@ Please generate the complete, corrected code with proper {metadata.get('language
             try:
                 self._log_activity(task_id, "rework_failed", agent="it-lead",
                                    detail=f"не удалось запустить доработку: {str(e)[:150]}")
-            except Exception:
-                pass
+            except Exception as _sil_e:  # P11: silent swallow made visible
+                print(f"⚠️ except-pass task_assignment.py:7569: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
             import traceback
             traceback.print_exc()
 
@@ -7700,8 +7700,8 @@ Please generate the complete, corrected code with proper {metadata.get('language
                                     task_id, "done",
                                     "finalize after unstick (build/гейты не "
                                     "перепрогонялись)")
-                    except SlotRefused:
-                        pass
+                    except SlotRefused as _sil_e:  # P11: silent swallow made visible
+                        print(f"⚠️ except-pass task_assignment.py:7703: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
                     except Exception as _fe:
                         self._update_task_status(task_id, "needs_revision",
                                                  f"finalize failed: {str(_fe)[:200]}")
@@ -7732,8 +7732,8 @@ Please generate the complete, corrected code with proper {metadata.get('language
                     if ev and ev not in ("restarted",):
                         last_ev = str(ev)
                         break
-            except Exception:
-                pass
+            except Exception as _sil_e:  # P11: silent swallow made visible
+                print(f"⚠️ except-pass task_assignment.py:7735: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
             if last_ev.startswith("deploy") and git_url:
                 from_step = "deploy"
             elif last_ev.startswith(("qa_", "security_", "docs", "gate")) and git_url:
@@ -7848,8 +7848,8 @@ Please generate the complete, corrected code with proper {metadata.get('language
                                     "method": "tools/call", "params": {
                                         "name": "abort_build",
                                         "arguments": {"task_id": task_id}}}, timeout=30)
-                            except Exception:
-                                pass
+                            except Exception as _sil_e:  # P11: silent swallow made visible
+                                print(f"⚠️ except-pass task_assignment.py:7851: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
                             # same observability as _build_via_opencode: a start
                             # event + the SSE watcher streaming agent_step entries,
                             # otherwise the history looks dead for the whole build
@@ -7969,8 +7969,8 @@ Please generate the complete, corrected code with proper {metadata.get('language
                 _t = self.task_storage.get_task(task_id) or {}
                 self._merge_metadata(task_id, {"artifact_kind":
                     self._resolve_artifact_kind(_t.get("description") or "", None)})
-            except Exception:
-                pass
+            except Exception as _sil_e:  # P11: silent swallow made visible
+                print(f"⚠️ except-pass task_assignment.py:7972: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
             self._invalidate_qa_contract(task_id)
             self._log_activity(task_id, "contract_invalidated", agent="it-lead",
                                detail="stale run contract dropped before rework")
@@ -8002,8 +8002,8 @@ Please generate the complete, corrected code with proper {metadata.get('language
             try:
                 self._update_task_status(task_id, "needs_revision",
                                          f"rework error: {str(e)[:200]}")
-            except Exception:
-                pass
+            except Exception as _sil_e:  # P11: silent swallow made visible
+                print(f"⚠️ except-pass task_assignment.py:8005: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
         # M6: if this was a self-fix and the rework died (gate fail / error),
         # close the selffix row too - otherwise it hangs in 'fixing' forever
         try:
@@ -8018,8 +8018,8 @@ Please generate the complete, corrected code with proper {metadata.get('language
                                       fin.get("status_reason") or fin.get("status"))
                         self._log_activity(task_id, "selffix_failed", agent="it-lead",
                                            detail=str(fin.get("status"))[:150])
-        except Exception:
-            pass
+        except Exception as _sil_e:  # P11: silent swallow made visible
+            print(f"⚠️ except-pass task_assignment.py:8021: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
 
     def _forward_to_code_reviewer(self, parent_task_id: str, code_git_url: str, original_prompt: str):
         """Forward code to Code Reviewer for review before deployment.

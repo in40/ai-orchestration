@@ -93,8 +93,8 @@ def _sql(conn):
     try:
         from . import product_deploy
         product_deploy.ensure_schema(conn)
-    except Exception:
-        pass
+    except Exception as _sil_e:  # P11: silent swallow made visible
+        print(f"⚠️ except-pass products.py:96: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
 
 
 def urls(conn, product_id):
@@ -161,8 +161,8 @@ def _log_event(conn, product_id, event, detail=""):
                          "detail": str(detail or "")[:300]}), int(product_id)))
         conn.commit()
         cur.close()
-    except Exception:
-        pass
+    except Exception as _sil_e:  # P11: silent swallow made visible
+        print(f"⚠️ except-pass products.py:164: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
 
 
 # ---------------------------------------------------------------- consistency
@@ -507,8 +507,8 @@ def import_product(conn, name, description="", source_url="", seed_task_id="",
         try:
             _ssh_git(["init", "--bare", "-b", "main",
                       f"{PROJECTS_DIR}/{name}.git"])
-        except Exception:
-            pass
+        except Exception as _sil_e:  # P11: silent swallow made visible
+            print(f"⚠️ except-pass products.py:510: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
         sync_backup_mirror(conn, pid)
 
     return {"success": True, "id": pid, "name": name, "mirror_url": primary,
