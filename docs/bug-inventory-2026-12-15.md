@@ -105,7 +105,7 @@ Flapping autossh (255, интервалы ~2 мин). Задача трека �
 1. `_task_slot`: чтение `platform_alert` (`_ph.alert_active(shared)`) — **исправлено**: выделенное короткое соединение + `OperationalError` ретраится (slot_alert_read_retry), не fail-closed.
 2. `_task_slot`: отображение очереди `task_storage.get_task` перед записью queued — **исправлено**: `read_short` (выделенное соединение, retry внутри).
 3. `_slot_wait_for_turn` — чтений общей connection нет (ожидание на condition variable) — вне зоны.
-4. Записи статуса (`_update_task_status`) на общей connection — унаследованный паттерн всей кодовой базы, не чтения слота; в B5 не входит (граница зафиксирована), кандидат на отдельный рефакторинг per-thread connections.
+4. **Поправка (15.12, вечер):** записи статуса НЕ на общей connection — `task_storage.connection` оказался thread-local property (per-thread connections живут с коммита `4d597a8`); «долг B5» перепроверен и закрыт как несуществующий. Моя инвентаризация B5 была неточна — read_short оставлен как избыточная (безвредная) страховка.
 
 ## Статус исполнения очереди (15.12)
 
