@@ -4726,6 +4726,15 @@ class TaskAssignmentManager:
                           if isinstance(info, dict) and info.get("skipped")]
         if _skipped_gates:
             self._merge_metadata(task_id, {"gates_skipped": _skipped_gates})
+        # B8: binary deliverables must be published BEFORE done — the rework/
+        # resume path used to bypass _finalize_binary_artifact entirely
+        # (task-aichat-v3-001: APK built, done, no artifact_url, P8 probe
+        # never ran). The callee guards on kind (web-service -> False, nothing
+        # published), publishes, runs the P8 HEAD probe and sets done itself.
+        if self._finalize_binary_artifact(
+                task_id, metadata,
+                prebuilt_git_url=locals().get("prebuilt_git_url")):
+            return
         self._update_task_status(task_id, "done",
                                  ("Rework deliverable: " + _qa_note + " (no deploy expected)"
                                   if prebuilt_git_url else
