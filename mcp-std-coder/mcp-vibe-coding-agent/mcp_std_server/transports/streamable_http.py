@@ -31,7 +31,13 @@ class StreamableHttpTransport:
         
         # For handling notifications in Streamable HTTP, we queue them to be sent
         # as part of the next response to a client request
-        self.notification_queues: Dict[str, asyncio.Queue] = {}
+        # B1 audit point 1: list-only queues behind ONE real lock. The old
+        # code mixed asyncio.Queue and lists and wrapped sections in
+        # `with threading.Lock():` — a NEW lock per call, i.e. no mutual
+        # exclusion at all; put_nowait on an asyncio.Queue from a worker
+        # thread is unsafe once handlers run via asyncio.to_thread.
+        self.notification_queues: Dict[str, list] = {}
+        self._qlock = threading.Lock()
 
         self._setup_routes()
 
@@ -57,7 +63,7 @@ class StreamableHttpTransport:
 
                 # Create notification queue for this session if it doesn't exist
                 if session_id not in self.notification_queues:
-                    self.notification_queues[session_id] = asyncio.Queue()
+                    self.notification_queues[session_id] = []
 
                 body = await request.json()
                 message = self.rpc_handler.parse_message(json.dumps(body))
@@ -67,27 +73,18 @@ class StreamableHttpTransport:
                 if self.message_callback:
                     # For Streamable HTTP, we handle the message and return the response directly
                     # Use sync handler for consistency
-                    response = self.rpc_handler.handle_message_sync(message)
+                    # B1-a: a synchronous tools/call must not own the event
+                    # loop — that is what froze /health and made the liveness
+                    # watchdog kill live builds (task-aichat-v3-001, 14.12).
+                    # Shared state reachable from handlers is locked (B1 audit
+                    # points 1-2); see tests/test_b1_thread_safety.py.
+                    response = await asyncio.to_thread(
+                        self.rpc_handler.handle_message_sync, message)
 
                 # Check if there are any queued notifications for this session
-                notifications = []
-                notification_queue = self.notification_queues.get(session_id, [])
-                
-                # Get all available notifications from the queue
-                import threading
-                with threading.Lock():
-                    if isinstance(notification_queue, list):
-                        # For list-based queue, get all items and clear the list
-                        notifications = notification_queue[:]
-                        self.notification_queues[session_id] = []  # Clear the list
-                    else:
-                        # For asyncio queue, get all available notifications
-                        try:
-                            while True:
-                                notification = notification_queue.get_nowait()
-                                notifications.append(notification)
-                        except:
-                            pass  # No more notifications in queue
+                with self._qlock:  # B1 audit point 1: real lock, take+clear
+                    notifications = self.notification_queues.get(session_id, [])
+                    self.notification_queues[session_id] = []
 
                 # Prepare response
                 if response:
@@ -218,39 +215,15 @@ class StreamableHttpTransport:
 
     def send_message_to_session(self, message: JsonRpcMessage, session_id: str):
         """Queue notification to be sent to a specific session when it makes its next request"""
-        # Create a simple queue-like structure using a list for thread safety
-        if session_id not in self.notification_queues:
-            # Use a simple list as a queue for thread safety
-            self.notification_queues[session_id] = []
-        
-        # Append the message to the session's queue
-        import threading
-        with threading.Lock():  # Use lock for thread safety
-            if isinstance(self.notification_queues[session_id], list):
-                self.notification_queues[session_id].append(message)
-            else:
-                # If it's an asyncio queue, try to add to it
-                try:
-                    self.notification_queues[session_id].put_nowait(message)
-                except:
-                    # Fallback to list
-                    self.notification_queues[session_id] = [message]
+        with self._qlock:  # B1 audit point 1: real lock, list-only
+            self.notification_queues.setdefault(session_id, []).append(message)
 
     def send_message(self, message: JsonRpcMessage):
         """Queue notification to be sent to all sessions when they make their next request"""
-        # Add the message to all active session queues
-        import threading
-        for session_id in list(self.notification_queues.keys()):  # Use list to avoid modification during iteration
-            with threading.Lock():
-                if isinstance(self.notification_queues[session_id], list):
-                    self.notification_queues[session_id].append(message)
-                else:
-                    # If it's an asyncio queue, try to add to it
-                    try:
-                        self.notification_queues[session_id].put_nowait(message)
-                    except:
-                        # Fallback to list
-                        self.notification_queues[session_id] = [message]
+        # B1 audit point 1: one lock around the whole fan-out
+        with self._qlock:
+            for q in self.notification_queues.values():
+                q.append(message)
 
     def get_session_headers(self, session_id: str) -> Dict[str, str]:
         """Get headers that a client should include to identify itself"""

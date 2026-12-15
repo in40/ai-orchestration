@@ -11,6 +11,19 @@ from typing import Dict, Optional, Any, List
 from dataclasses import dataclass, asdict
 from concurrent.futures import ThreadPoolExecutor
 import threading
+import functools
+
+
+def _db_sync(fn):
+    """B1 audit point 2: the manager holds ONE psycopg2 connection (not
+    thread-safe) used from the request thread AND its ThreadPoolExecutor
+    workers with no lock before. Serialize every DB operation on it.
+    RLock so a decorated method may call another decorated method."""
+    @functools.wraps(fn)
+    def inner(self, *a, **k):
+        with self._db_lock:
+            return fn(self, *a, **k)
+    return inner
 
 
 class TaskStatus(Enum):
@@ -46,6 +59,7 @@ class PostgresTaskManager:
         self.password = password
         self.cleanup_interval = cleanup_interval
         self.executor = ThreadPoolExecutor(max_workers=10)
+        self._db_lock = threading.RLock()  # B1 audit point 2
         
         # Establish connection to PostgreSQL
         print(f"DEBUG: PostgresTaskManager initializing with host={host}, port={port}, database={database}, user={user}")
@@ -112,6 +126,7 @@ class PostgresTaskManager:
         cleanup_thread = threading.Thread(target=cleanup_loop, daemon=True)
         cleanup_thread.start()
 
+    @_db_sync
     def _cleanup_expired_tasks(self):
         """Remove expired tasks from database"""
         current_time = time.time()
@@ -133,6 +148,7 @@ class PostgresTaskManager:
             print(f"❌ Error cleaning up expired tasks: {e}")
             self.connection.rollback()
 
+    @_db_sync
     def create_task(self, input_data: Dict[str, Any]) -> str:
         """Create a new async task in the database"""
         task_id = str(uuid.uuid4())
@@ -161,6 +177,7 @@ class PostgresTaskManager:
             self.connection.rollback()
             raise
 
+    @_db_sync
     def get_task(self, task_id: str) -> Optional[AsyncTask]:
         """Get task by ID from the database"""
         try:
@@ -205,6 +222,7 @@ class PostgresTaskManager:
             print(f"❌ Error getting task: {e}")
             return None
 
+    @_db_sync
     def update_task_status(self, task_id: str, status: TaskStatus, progress: int = None):
         """Update task status in the database"""
         current_time = time.time()
@@ -231,6 +249,7 @@ class PostgresTaskManager:
             print(f"❌ Error updating task status: {e}")
             self.connection.rollback()
 
+    @_db_sync
     def update_task_result(self, task_id: str, result: Dict[str, Any]):
         """Update task with result in the database"""
         current_time = time.time()
@@ -255,6 +274,7 @@ class PostgresTaskManager:
             print(f"❌ Error updating task result: {e}")
             self.connection.rollback()
 
+    @_db_sync
     def update_task_error(self, task_id: str, error: str):
         """Update task with error in the database"""
         current_time = time.time()
@@ -273,6 +293,7 @@ class PostgresTaskManager:
             print(f"❌ Error updating task error: {e}")
             self.connection.rollback()
 
+    @_db_sync
     def cancel_task(self, task_id: str) -> bool:
         """Cancel a task in the database"""
         current_time = time.time()
