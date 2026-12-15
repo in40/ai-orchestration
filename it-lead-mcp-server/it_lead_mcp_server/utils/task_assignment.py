@@ -6259,8 +6259,10 @@ class TaskAssignmentManager:
                         parsed = json.loads(result_data)
                         if isinstance(parsed, dict):
                             result_data = parsed.get("code") or parsed.get("result", result_data)
-                    except:
-                        pass  # Keep as string
+                    except Exception as _sil_e:  # P11: silent swallow made visible
+                        print(f"⚠️ except-pass task_assignment.py:6262: "
+                              f"{type(_sil_e).__name__}: {str(_sil_e)[:120]}")
+                        # Keep as string
             except BaseException as _sil_e:  # P11: silent swallow made visible
                 print(f"⚠️ except-pass task_assignment.py:6191: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
 
