@@ -57,6 +57,25 @@ def main():
             if os.path.isdir(d):
                 shutil.rmtree(d, ignore_errors=True)
                 clones_purged += 1
+    # P11: static measure of silent except-pass sites in the hot files
+    # (the nightly "how many and where" — runtime frequency needs
+    # per-site logging, deliberately not added to the hot path).
+    import re as _re
+    hot = ["it-lead-mcp-server/it_lead_mcp_server/utils/task_assignment.py",
+           "it-lead-mcp-server/it_lead_mcp_server/utils/products.py",
+           "it-lead-mcp-server/it_lead_mcp_server/utils/task_storage.py",
+           "scripts/deployment_warden.py"]
+    base = "/root/qwen/base/"
+    total = 0
+    for f in hot:
+        try:
+            src = open(base + f, encoding="utf-8", errors="ignore").read()
+            n = len(_re.findall(r"except[^\n]*:\s*\n\s*pass", src))
+            total += n
+            print(f"p11-except-pass {f}: {n}")
+        except Exception as e:
+            print(f"p11-except-pass {f}: measure failed {e}")
+    print(f"p11-except-pass TOTAL: {total}")
     # P10: dead-table activity measurement (0 rows + 0 code readers for 30
     # days is the precondition for dropping async_tasks/tasks/tasks_trash)
     for tbl in ("async_tasks", "tasks", "tasks_trash"):
