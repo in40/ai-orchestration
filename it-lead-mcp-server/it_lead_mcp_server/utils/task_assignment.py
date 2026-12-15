@@ -3889,6 +3889,44 @@ class TaskAssignmentManager:
             except Exception as _sil_e:  # P11: silent swallow made visible
                 print(f"⚠️ except-pass task_assignment.py:3876: {type(_sil_e).__name__}: {str(_sil_e)[:120]}")
 
+    def _traceability_check(self, run, task_id, metadata, branch):
+        """RTM reverse check (P10 design; NON-BLOCKING warning mode).
+
+        Every file the PR actually changed must have a matrix row. Manifest
+        files get artifact_type='file' rows (requirement = the task's spec
+        change or snapshot id); files in the diff the manifest never declared
+        become a traceability_gap event. Nothing here vetoes the task — after
+        a month of statistics the operator decides on blocking (design v8 п.6).
+        """
+        try:
+            diff = run("git", "diff", "--name-only", "origin/main...", branch)
+            files = [f.strip() for f in (diff.stdout or "").splitlines()
+                     if f.strip()]
+            man = {f.get("path") if isinstance(f, dict) else f
+                   for f in (self._md_value(metadata, "file_manifest") or [])}
+            req = (self._md_value(metadata, "spec_change")
+                   or self._md_value(metadata, "requirements_snapshot")
+                   or f"task:{task_id}")
+            gaps = [f for f in files if f not in man]
+            conn = self.task_storage.connection
+            with conn.cursor() as cur:
+                for f in sorted(str(x) for x in man):
+                    cur.execute(
+                        "INSERT INTO traceability_matrix "
+                        "(requirement_id, artifact_type, artifact_id, relationship) "
+                        "VALUES (%s, 'file', %s, 'implements')",
+                        (str(req)[:255], f[:255]))
+            conn.commit()
+            if gaps:
+                self._log_activity(
+                    task_id, "traceability_gap", agent="it-lead",
+                    detail=f"{len(gaps)} изменённых файлов без строки матрицы "
+                           f"(манифест их не объявил): {', '.join(gaps[:8])}"
+                           " — предупреждение, не блокировка")
+        except Exception as e:
+            self._log_activity(task_id, "traceability_check_failed",
+                               agent="it-lead", detail=str(e)[:150])
+
     def _pr_body(self, task_id, pname):
         """PR description: what the task asked for and how it was verified."""
         parts = [f"Задача `{task_id}` для продукта **{pname}**, собранная "
@@ -5093,6 +5131,7 @@ class TaskAssignmentManager:
                                               f"{pr.get('repo')}: {pr.get('pr_url')}")
                     self._merge_metadata(task_id, {"pr_url": pr.get("pr_url"),
                                                    "pr_number": pr.get("number")})
+                    self._traceability_check(run, task_id, metadata, branch)
                 else:
                     # the branch exists; say so loudly instead of pretending
                     err = str(pr.get("error") or "")
@@ -5123,6 +5162,7 @@ class TaskAssignmentManager:
                             self._log_activity(task_id, "pr_body_update_failed",
                                                agent="it-lead",
                                                detail=str(_upe)[:150])
+                        self._traceability_check(run, task_id, metadata, branch)
                     else:
                         # P3: a branch without a PR is work nobody reviews —
                         # "done" here was three silent failures (v2-001 and
@@ -5135,6 +5175,8 @@ class TaskAssignmentManager:
                                 task_id, "pr_opened", agent="it-lead",
                                 detail=f"PR #{pr.get('number')} (retry) → "
                                        f"{pr.get('repo')}")
+                            self._traceability_check(run, task_id, metadata,
+                                                     branch)
                         else:
                             self._log_activity(
                                 task_id, "pr_failed", agent="it-lead",
