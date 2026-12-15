@@ -149,3 +149,8 @@ P12 — в любой момент
 - **P6 ✅** `4b0f9ac` — warden v2 (grace 2 тика, файл-состояние, терминальные skip) + BE /escalate (роль-токен, #1 activity / #2 give_up+failed+docker stop+деактивация, миграция active/ended_at).
 - **P7 ✅ ядро** `584b1d7` + freshness security/docs + `/api/platform/status` + unstick (роль-токен) — состояние в БД, ридер с супердайзером на проде.
 - **Очередь 3 (P8–P11), P12** — не начаты.
+
+## P10 — статус (2026-12-15)
+
+**✅ Имплементировано** по дизайну v8 (`docs/p10-requirements-design.md`), коммиты `9c6ab12`+`0844cdf`+парсер-фикс:
+шаг A между маршрутизацией и планированием; отбор по сигналам (маркеры — константа с тестом механизма); единый `_task_snapshot`; clarify — общий пул ≤3 с `source`; skipped-причины различимы; traceability_matrix + PR-секция; UI нет; п.7 — MCP `run_requirements_step` + BE `submit(task_id)` с той же пул-семантикой и без skipped-записи на ручном входе. Статус `requirements_collection` жив (снят из P2-whitelist). 12 юнит-тестов (все группы дизайна, включая главный «пул >3 ⇒ A не используется» и оба кейса моста), 398 passed. Прод-смоук: service_unavailable (до фикса матчера), затем боевой too_many_blockers на реальном формате сервиса (5 AMB → человеку, skipped на ручном входе не писан).
