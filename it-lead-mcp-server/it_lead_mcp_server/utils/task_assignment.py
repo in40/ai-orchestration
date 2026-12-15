@@ -4143,13 +4143,30 @@ class TaskAssignmentManager:
         # acquisition; read errors fail CLOSED (no entry). The waiting task's
         # status is not mutated; one activity line per episode.
         from . import platform_health as _ph
+        import psycopg2
         _conn = getattr(getattr(self, "task_storage", None), "connection", None)
         if _conn is not None and not getattr(tls, "in_slot", False):
             _refused = False
             while True:
                 try:
-                    if not _ph.alert_active(self.task_storage.connection):
+                    # B5: dedicated short-lived connection — the shared one
+                    # is not thread-safe; OperationalError retries inside.
+                    _ac = None
+                    try:
+                        _ac = psycopg2.connect(**self.task_storage._conn_args)
+                        _alert_on = _ph.alert_active(_ac)
+                    finally:
+                        if _ac is not None:
+                            try:
+                                _ac.close()
+                            except Exception:
+                                pass
+                    if not _alert_on:
                         break
+                except psycopg2.Error as _pe:
+                    # transient DB clash is NOT a stop signal: retry next loop
+                    self._log_activity(task_id, "slot_alert_read_retry",
+                                       agent="it-lead", detail=str(_pe)[:120])
                 except Exception as _ae:
                     raise SlotRefused(f"platform-alert unreadable (fail-closed): {_ae}")
                 if not _refused:
@@ -4201,8 +4218,10 @@ class TaskAssignmentManager:
             # with a reason, not 'in_progress' (operator rule 2026-12-11)
             marked = False
             try:
-                _tobj = self.task_storage.get_task(task_id) if self.task_storage else None
-                cur_status = (_tobj or {}).get("status", "")
+                # B5: hot-path read on a dedicated connection
+                cur_status = (self.task_storage.read_short(
+                    "SELECT status FROM task_registry WHERE task_id=%s",
+                    (task_id,)) or "") if self.task_storage else ""
                 if cur_status in ("submitted", "in_progress", "queued"):
                     # 'queued' here also covers the status the restart handler
                     # wrote itself — otherwise a restarted task wins the slot

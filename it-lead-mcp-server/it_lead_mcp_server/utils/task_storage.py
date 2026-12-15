@@ -918,6 +918,37 @@ class TaskStorage:
                 pass
             return False
 
+    def read_short(self, sql, params=None):
+        """B5: one-shot read on a DEDICATED short-lived connection.
+
+        The shared self.connection is a single psycopg2 connection used by
+        every thread of the process; psycopg2 connections are not
+        thread-safe, and hot-path reads from concurrent threads (slot alert
+        check, queue status display) raced on it. A fresh connection per
+        read removes the sharing; OperationalError on connect is retried
+        (transient), never silently fail-closed. Returns the first column of
+        the first row, or None."""
+        import psycopg2
+        last = None
+        for _ in range(3):
+            conn = None
+            try:
+                conn = psycopg2.connect(**self._conn_args)
+                cur = conn.cursor()
+                cur.execute(sql, params or ())
+                row = cur.fetchone()
+                return row[0] if row else None
+            except psycopg2.Error as e:
+                last = e
+                time.sleep(0.2)
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+        raise last
+
     def log_activity(self, task_id: str, event: str, agent: Optional[str] = None,
                      detail: Optional[str] = None) -> bool:
         """Append a team-activity event (who was called, when it finished, etc.).
