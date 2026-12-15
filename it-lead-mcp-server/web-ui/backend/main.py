@@ -1146,9 +1146,12 @@ async def cancel_task_endpoint(task_id: str):
 async def restart_task_endpoint(task_id: str, body: dict = None):
     """Restart a failed/stale task from a step: from_step = auto|build|gates|deploy."""
     from_step = (body or {}).get("from_step", "auto")
-    if from_step not in ("auto", "build", "gates", "deploy"):
+    # B4: finalize (resume at finalization only) is executed on the IT Lead
+    # side (restart_task supports it, incl. auto-fallback when the workspace
+    # is gone); the BE must not block it at the door.
+    if from_step not in ("auto", "build", "gates", "deploy", "finalize"):
         raise HTTPException(status_code=400,
-                            detail="from_step must be auto/build/gates/deploy")
+                            detail="from_step must be auto/build/gates/deploy/finalize")
     logger.info(f"Restarting task {task_id} from {from_step}")
     try:
         async with httpx.AsyncClient(timeout=30.0) as client:
