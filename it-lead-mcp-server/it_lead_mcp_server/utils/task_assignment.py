@@ -7681,8 +7681,15 @@ Please generate the complete, corrected code with proper {metadata.get('language
 
         def _run():
             try:
-                self._update_task_status(task_id, "queued",
-                                         f"ждёт слот (перезапуск: {from_step})", force=True)
+                # B2: _run executes INSIDE the acquired slot (_with_slot wraps
+                # it), so the honest status here is in_progress, not queued —
+                # the old queued-write made a running restart look like it was
+                # still waiting for a slot (observed on task-aichat-v3-001).
+                # Rollback on failure: every except path below sets a terminal
+                # status (failed/needs_revision), and the slot is released by
+                # _with_slot's finally.
+                self._update_task_status(task_id, "in_progress",
+                                         f"перезапуск: {from_step}", force=True)
                 if from_step == "build":
                     if ws.exists():
                         # a resumed workspace carries the tree cloned when the

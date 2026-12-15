@@ -926,8 +926,28 @@ class TaskStorage:
         """
         try:
             cursor = self.connection.cursor()
-            entry = json.dumps({"ts": time.time(), "event": event,
+            now = time.time()
+            entry = json.dumps({"ts": now, "event": event,
                                 "agent": agent, "detail": (detail[:2000] if detail else None)})
+            # B3 protection layer: the same event+detail within 2s of the last
+            # entry is a double-write (one source firing twice), not a real
+            # repeat — the agent's own repeated commands are seconds/minutes
+            # apart and pass through. Investigation 15.12 found no live double
+            # writer; this guards against future ones.
+            try:
+                cursor.execute("SELECT activity::jsonb -> -1 FROM task_registry "
+                               "WHERE task_id=%s", (task_id,))
+                r0 = cursor.fetchone()
+                last = r0[0] if r0 else None
+                if isinstance(last, str):
+                    last = json.loads(last)
+                if (isinstance(last, dict) and last.get("event") == event
+                        and last.get("detail") == json.loads(entry)["detail"]
+                        and now - float(last.get("ts", 0)) < 2.0):
+                    cursor.close()
+                    return True
+            except Exception:
+                pass
             cursor.execute("""
                 UPDATE task_registry
                 SET activity = COALESCE(activity, '[]'::jsonb) || %s::jsonb
