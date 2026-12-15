@@ -63,11 +63,60 @@ class SecurityReviewerHandlers(McpServerHandlers):
                 "required": ["task_id"],
             },
         })
+        self.tools.append({
+            # P4c: findings-level baseline. The caller (IT Lead) prepares a
+            # local checkout of an arbitrary tree (e.g. product main at its
+            # current sha) on THIS host and asks for the same static scan the
+            # artifact gate uses; the caller then subtracts these findings
+            # from the task findings — only NEW findings block.
+            "name": "scan_local",
+            "description": "Static security scan of a LOCAL directory tree "
+                           "(same rules as scan_artifact). Used to build the "
+                           "pre-existing-findings baseline of the product's "
+                           "main tree.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string",
+                             "description": "absolute path to a directory"},
+                },
+                "required": ["path"],
+            },
+        })
 
     def _execute_tool(self, tool: Dict[str, Any], arguments: Dict[str, Any]) -> Dict[str, Any]:
         if tool.get("name") == "scan_artifact":
             return self._scan_artifact(arguments)
+        if tool.get("name") == "scan_local":
+            path = (arguments.get("path") or "")
+            if not path.startswith("/") or not os.path.isdir(path):
+                return {"findings": [], "errors": ["path must be an existing "
+                                                   "absolute directory"]}
+            f = self._scan_tree(path)
+            return {"findings": f, "count": len(f),
+                    "high": len([x for x in f if x["severity"] == "high"])}
         return super()._execute_tool(tool, arguments)
+
+    def _scan_tree(self, root):
+        """P4c: reusable static scanner over any directory tree (was inline
+        in _scan_artifact). Returns [{file,line,severity,pattern}]."""
+        findings = []
+        for dirpath, _, files in os.walk(root):
+            for f in files:
+                if f in SKIP_FILES or not f.endswith(SCAN_EXT):
+                    continue
+                p = os.path.join(dirpath, f)
+                try:
+                    text = open(p, errors="ignore").read()
+                except Exception:
+                    continue
+                for i, line in enumerate(text.splitlines(), 1):
+                    for sev, name, rx in PATTERNS:
+                        if rx.search(line):
+                            findings.append({"file": os.path.relpath(p, root),
+                                             "line": i, "severity": sev,
+                                             "pattern": name})
+        return findings
 
     def _scan_artifact(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
         workdir = None
@@ -84,21 +133,7 @@ class SecurityReviewerHandlers(McpServerHandlers):
             root = os.path.join(workdir, "results", uuid)
             if not os.path.isdir(root):
                 return {"safe": False, "errors": [f"results/{uuid} not found"]}
-            findings = []
-            for dirpath, _, files in os.walk(root):
-                for f in files:
-                    if f in SKIP_FILES or not f.endswith(SCAN_EXT):
-                        continue
-                    p = os.path.join(dirpath, f)
-                    try:
-                        text = open(p, errors="ignore").read()
-                    except Exception:
-                        continue
-                    for i, line in enumerate(text.splitlines(), 1):
-                        for sev, name, rx in PATTERNS:
-                            if rx.search(line):
-                                findings.append({"file": os.path.relpath(p, root),
-                                                 "line": i, "severity": sev, "pattern": name})
+            findings = self._scan_tree(root)
             high = [x for x in findings if x["severity"] == "high"]
             audit = self._audit_requirements(root)
             if audit.get("vulnerabilities"):
