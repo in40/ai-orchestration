@@ -5067,6 +5067,25 @@ class TaskAssignmentManager:
                             task_id, "product_sync", agent="it-lead",
                             detail=f"ветка {branch} обновлена; PR уже открыт — "
                                    "коммиты переделки в нём")
+                        # P11: commits update automatically, the BODY does
+                        # not — refresh it so gates/traceability of the NEW
+                        # state are what the human reads. Failure is loud.
+                        try:
+                            _md0, _md1 = self._md_of(task_id)
+                            _num = _md1.get("pr_number")
+                            if _num:
+                                up = _prod.update_pr(
+                                    self.task_storage.connection, int(pid),
+                                    _num, self._pr_body(task_id, pname))
+                                if not up.get("success"):
+                                    self._log_activity(
+                                        task_id, "pr_body_update_failed",
+                                        agent="it-lead",
+                                        detail=str(up.get("error"))[:150])
+                        except Exception as _upe:
+                            self._log_activity(task_id, "pr_body_update_failed",
+                                               agent="it-lead",
+                                               detail=str(_upe)[:150])
                     else:
                         # P3: a branch without a PR is work nobody reviews —
                         # "done" here was three silent failures (v2-001 and

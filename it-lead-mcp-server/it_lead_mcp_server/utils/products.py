@@ -589,6 +589,32 @@ def open_pr(conn, product_id, branch, title, body="", base=None):
         return {"success": False, "error": redact(str(e))[:300]}
 
 
+def update_pr(conn, product_id, number, body):
+    """P11: rework must refresh the PR body — the new gates/traceability/
+    rework notes ride in it; a stale body misleads the human reviewer.
+    Title untouched; merging stays a human action."""
+    u = urls(conn, product_id)
+    if not u or not number:
+        return {"success": False, "error": "no product or pr number"}
+    owner, repo = _owner_repo(u["work_url"])
+    pat = get_pat()
+    if not (owner and repo and pat):
+        return {"success": False, "error": "no owner/repo/pat"}
+    payload = json.dumps({"body": body[:60000]}).encode()
+    req = urllib.request.Request(
+        f"{GITHUB_API}/repos/{owner}/{repo}/pulls/{number}",
+        data=payload, method="PATCH",
+        headers={"Authorization": f"Bearer {pat}",
+                 "Accept": "application/vnd.github+json",
+                 "Content-Type": "application/json",
+                 "User-Agent": "it-lead-products"})
+    try:
+        with urllib.request.urlopen(req, timeout=60):
+            return {"success": True}
+    except Exception as e:
+        return {"success": False, "error": redact(str(e))[:200]}
+
+
 def publish_product(conn, product_id, github_repo, private=True, confirm="",
                     force=False):
     if confirm != "publish":
