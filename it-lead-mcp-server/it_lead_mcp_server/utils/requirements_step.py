@@ -169,7 +169,7 @@ def run_step_a(mgr, task_id, route_kind="gated", manual=False):
                           detail=f"service_unavailable: registry: {str(e)[:80]}")
         return {"skipped": "service_unavailable"}
     svc = next((s for s in services if isinstance(s, dict)
-                and "requirements" in (s.get("name") or "").lower()
+                and "requirement" in (s.get("name") or "").lower()
                 and s.get("endpoint")), None)
     from .platform_health import is_fresh
     if not svc or not is_fresh(svc):
