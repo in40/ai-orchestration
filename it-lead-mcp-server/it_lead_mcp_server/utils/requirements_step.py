@@ -268,8 +268,16 @@ def _restore_status(mgr, task_id, snap):
 
 
 def _parse_findings(an, ec):
-    """Service JSON -> normalized findings. Tolerant: the service returns
-    free-form dicts; a finding is blocking when it says so explicitly."""
+    """Service JSON -> normalized findings. The real service answers
+    {"structured_requirements": {"ambiguities": [{id, requirement_id,
+    description, status: open, notes}], ...}}; open ambiguities are blocking
+    (they are questions for the requestor BEFORE planning), edge cases are
+    reference unless marked high/blocker severity."""
+    def _unwrap(d):
+        if isinstance(d, dict) and isinstance(d.get("structured_requirements"), dict):
+            return d["structured_requirements"]
+        return d
+    an, ec = _unwrap(an), _unwrap(ec)
     out = []
     def _add(items, kind):
         for i, it in enumerate(items or []):
@@ -277,19 +285,22 @@ def _parse_findings(an, ec):
                 it = {"question": it}
             if not isinstance(it, dict):
                 continue
-            q = str(it.get("question") or it.get("ambiguity")
-                    or it.get("edge_case") or "")[:600]
+            q = str(it.get("question") or it.get("description")
+                    or it.get("ambiguity") or it.get("edge_case") or "")[:600]
             if not q:
                 continue
             out.append({
                 "field": str(it.get("field") or it.get("id")
-                             or f"{kind}-{i}")[:60],
+                             or it.get("requirement_id") or f"{kind}-{i}")[:60],
                 "question": q,
-                "why": str(it.get("why") or it.get("impact") or kind)[:300],
+                "why": str(it.get("why") or it.get("notes") or it.get("impact")
+                           or kind)[:300],
                 "blocking": bool(it.get("blocking")
                                  or it.get("blocks")
                                  or (kind == "ambiguity"
-                                     and it.get("severity") in ("high", "blocker"))),
+                                     and it.get("status") in (None, "open"))
+                                 or (it.get("severity")
+                                     in ("high", "blocker"))),
             })
     if isinstance(an, dict):
         _add(an.get("ambiguities") or an.get("findings") or an.get("questions"),
