@@ -79,6 +79,16 @@ Flapping autossh (255, интервалы ~2 мин). Задача трека �
 
 Каждая точка 1–2 получает двухпоточный тест (два потока в очередь / два потока в менеджера) — до мержа B1-a.
 
+## B8 (новое, боем 15.12): rework/resume-путь не публикует бинарный артефакт
+
+**Суть.** Завершение rework (`task_assignment.py:~4711-4734`: selffix → product_sync → docs → done) **не вызывает `_finalize_binary_artifact`** — для `artifact_kind` binary/android-apk задача доходит до `done` без `artifact_url`, без события `artifact_published`, минуя P8 HEAD-пробу. Обнаружено на task-aichat-v3-001: done «QA passed (no deploy expected)», PR #4 открыт, `app-debug.apk` собран в workspace, но не опубликован — нарушен P8-инвариант «done ⇒ артефакт отдаётся по URL».
+
+**Корень.** P8-проба и публикация живут в `_finalize_binary_artifact`, который стоит только на первичном пути; rework-ветка (и resume из неё) её минует.
+
+**Предлагаемое решение.** В rework-завершении перед `_update_task_status(done)`: если `_resolve_artifact_kind`/metadata даёт binary-вид — вызывать `_finalize_binary_artifact(task_id, metadata, ...)` (он уже умеет publish + HEAD-пробу + notify, и возвращает True для остановки done). Приёмка: rework android-apk задачи ⇒ `artifact_url` в metadata + HEAD 200 + событие `artifact_published`; тест с мок-публикацией на rework-ветке. **Ремедиация v3-001** (не код): APK жив в `/tmp/oc-builds/task-aichat-v3-001/app/build/outputs/apk/debug/` — опубликовать вручную (копия в `/var/www/artifacts/` + `artifact_url` в metadata + activity `artifact_published_manual`) с твоего согласия.
+
+**Приоритет:** выше B4 (детерминированно ломает P8-инвариант на каждом rework бинарной задачи — тихий done безdeliverable), ниже B1 (тот уже смержен).
+
 ## Открытые пункты плана (без изменений)
 
 P10-имплементация (дизайн v8 заморожен) · P4c · P9-хвост `selffix_unavailable` · P11-хвосты · P12 идёт конвейером.
