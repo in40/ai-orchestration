@@ -4456,6 +4456,30 @@ class TaskAssignmentManager:
                 self._update_task_status(
                     task_id, "failed",
                     f"opencode build failed: {(berr or '')[:300]}")
+                # P9: a self-fix that could not even start because the fixer
+                # (opencode) is dead must be a platform-visible banner, not a
+                # silently failed task. Signature-matched, cleared on the
+                # next successful self-fix (see _finalize_selffix).
+                try:
+                    _md0, _md1 = self._md_of(task_id)
+                    _b = (berr or "").lower()
+                    if _md1.get("selffix_area") and any(
+                            sig in _b for sig in ("binary not found",
+                                                  "serve not up",
+                                                  "connection refused",
+                                                  "no such file")):
+                        from . import platform_health as _ph
+                        _ph.set_state(self.task_storage.connection,
+                                      "selffix_unavailable",
+                                      {"reason": (berr or "")[:200],
+                                       "task_id": task_id,
+                                       "ts": time.time()})
+                        self._log_activity(
+                            task_id, "selffix_unavailable", agent="it-lead",
+                            detail="чинильщик (opencode) недоступен — "
+                                   "см. /api/platform/status")
+                except Exception as _sue:
+                    print(f"⚠️ selffix_unavailable marker: {_sue}")
                 return
             if git_url is None and why == "awaiting_input":
                 # status already set to needs_revision by the timeout path
@@ -5302,6 +5326,13 @@ class TaskAssignmentManager:
                                detail=str(e)[:200])
             res = None
         if res == "review":
+            # P9: the fixer just worked — clear any earlier unavailable banner.
+            try:
+                from . import platform_health as _ph
+                _ph.set_state(self.task_storage.connection,
+                              "selffix_unavailable", None)
+            except Exception as _suc:
+                print(f"⚠️ selffix_unavailable clear: {_suc}")
             self._update_task_status(
                 task_id, "review", "self-fix diff ready for human review (bell)")
             self._log_activity(task_id, "selffix_review", agent="it-lead",
