@@ -2612,17 +2612,21 @@ class TaskAssignmentManager:
         # page; an unreachable artifact is a stop, not a silent success.
         try:
             import requests as _rq
-            _hr = _rq.head(pub["artifact_url"], timeout=10)
+            from .artifact_publish import absolute_artifact_url as _abs
+            # publish stores a RELATIVE url (UI prepends the base); the probe
+            # must HEAD the absolute one (bpd-retry-001: Invalid URL -> false
+            # needs_revision).
+            _hr = _rq.head(_abs(pub["artifact_url"]), timeout=10)
             if _hr.status_code != 200:
                 self._update_task_status(
                     task_id, "needs_revision",
                     f"артефакт опубликован, но не отдаётся: HEAD "
-                    f"{pub['artifact_url']} → HTTP {_hr.status_code}")
+                    f"{_abs(pub['artifact_url'])} → HTTP {_hr.status_code}")
                 return True
         except Exception as _pe:
             self._update_task_status(
                 task_id, "needs_revision",
-                f"артефакт не проверен (HEAD {pub.get('artifact_url')}): "
+                f"артефакт не проверен (HEAD {_abs(pub.get('artifact_url') or '')}): "
                 f"{str(_pe)[:120]}")
             return True
         # one metadata merge: pub + the notify_done bell page (idempotent,
