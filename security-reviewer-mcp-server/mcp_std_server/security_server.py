@@ -59,14 +59,14 @@ class SecurityReviewerMcpServer:
         postgres_config = {}
         if self.use_postgres:
             # Use 127.0.0.1 instead of localhost to avoid IPv6 resolution issues
-            host = self.postgres_host
-            if host == "localhost":
-                host = "127.0.0.1"
-            elif host == "::1":
-                host = "127.0.0.1"
+            pg_host = self.postgres_host  # B11: must not leak into the bind host
+            if pg_host == "localhost":
+                pg_host = "127.0.0.1"
+            elif pg_host == "::1":
+                pg_host = "127.0.0.1"
 
             postgres_config = {
-                "host": host,
+                "host": pg_host,
                 "port": self.postgres_port,
                 "database": self.postgres_db,
                 "user": self.postgres_user,
