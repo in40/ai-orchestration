@@ -2089,6 +2089,18 @@ class TaskAssignmentManager:
                     "run_contract": contract}
             if env_file:
                 args["env_file"] = env_file
+                # cross-host deploy: the path is on THIS host (it-lead), the
+                # devops agent may live on another one (.215 since the 16.12
+                # split) - it cannot read our /root. Ship the content too;
+                # the agent prefers it and writes it locally as 0600.
+                try:
+                    import base64 as _b64
+                    with open(env_file, "rb") as _efh:
+                        args["env_content_b64"] = _b64.b64encode(
+                            _efh.read()).decode()
+                except OSError as _ef_e:
+                    print(f"⚠️ env_file {env_file} not readable for transfer: "
+                          f"{_ef_e}", flush=True)
             r = requests.post(ep, json={
                 "jsonrpc": "2.0", "id": f"deploy-{task_id}", "method": "tools/call",
                 "params": {"name": "deploy_web_application",

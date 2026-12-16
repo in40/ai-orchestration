@@ -623,6 +623,22 @@ class DevOpsReleaseEngineerHandlers:
         # the image is never trusted to carry runtime vars (bp-diary postmortem:
         # new preview image silently lacked LLM_PROVIDER_MODEL_AND_KEY_SOURCE).
         env_file = (arguments.get("env_file") or "").strip() or None
+        # cross-host deploy (it-lead on .108, this agent on .215): the caller
+        # ships the env CONTENT when the path is not readable here; materialize
+        # it locally with tight perms - it may hold secrets (docker --env-file).
+        _ec = (arguments.get("env_content_b64") or "").strip()
+        if _ec:
+            try:
+                import base64 as _b64
+                _dest = os.path.join(os.environ.get("DATA_DIR", "/root/qwen/base/data"),
+                                     "deploy-env", f"{task_id}.env")
+                os.makedirs(os.path.dirname(_dest), exist_ok=True)
+                _fd = os.open(_dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(_fd, "wb") as _fh:
+                    _fh.write(_b64.b64decode(_ec))
+                env_file = _dest
+            except Exception as _ec_e:
+                deployment_logger.warning(f"env_content_b64 materialize failed: {_ec_e}")
         if env_file and not os.path.isfile(env_file):
             deployment_logger.warning(f"env_file {env_file} not found; deploying without it")
             env_file = None
