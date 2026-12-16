@@ -8206,6 +8206,17 @@ Please generate the complete, corrected code with proper {metadata.get('language
                 "artifact": bool(git_url), "workspace": ws.exists()}
 
     def _execute_rework_plan(self, task_id, rework_prompt, base_git_url, want_deploy=True):
+        """B10: rework used to run OUTSIDE the pipeline slot - two heavy builds
+        raced despite MAX_CONCURRENT_TASKS=1 (observed 16.12: rework + a fresh
+        task building simultaneously). _task_slot's contract says every build
+        path funnels through it; rework now honors that. Both call sites
+        (rework thread, restart-style rebuild) are outside any slot, so the
+        wrapper cannot double-acquire."""
+        with self._task_slot(task_id):
+            self._execute_rework_plan_inner(task_id, rework_prompt,
+                                            base_git_url, want_deploy)
+
+    def _execute_rework_plan_inner(self, task_id, rework_prompt, base_git_url, want_deploy=True):
         """In-place rework: fix the existing artifact tree (or rebuild from the
         task text when no tree is recorded), then run the standard gate
         sequence under the same task id. want_deploy must mirror the ORIGINAL

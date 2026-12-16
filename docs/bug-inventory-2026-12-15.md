@@ -129,6 +129,7 @@ Flapping autossh (255, интервалы ~2 мин). Задача трека �
 - **B5 ✅** — выделенные соединения для обоих горячих чтений слота, OperationalError-ретрай; инвентаризация-граница в реестре.
 - **B4 ✅** — whitelist + боевая приёмка успешного пути (restarted_from=finalize без фолбэка).
 - **B6 ⏳** — ждёт событие dead-after-incomplete или 2026-12-22.
+- **B10 ✅ (16.12)** — реворк-сборка обходила конвейерный слот: `_execute_rework_plan` запускался тредом без `_task_slot` (обещание докстринга «every entry point funnels through here» нарушалось). Наблюдение боем: rework IFT + fresh STT собирались одновременно при MAX_CONCURRENT_TASKS=1. Фикс: обёртка `_execute_rework_plan` = `with self._task_slot(...)` + inner-метод; оба call-site (rework-тред, restart-style rebuild) вне слота — double-acquire исключён. Тест `test_rework_honours_the_pipeline_slot` (слот занят → rework стоит в queued, стартует после освобождения). Прогон 423 зелёные.
 
 
 

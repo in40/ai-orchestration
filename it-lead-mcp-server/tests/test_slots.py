@@ -13,6 +13,7 @@ class _Mgr:
     _task_slot = ta.TaskAssignmentManager._task_slot
     _with_slot = ta.TaskAssignmentManager._with_slot
     _reclaim_slot = ta.TaskAssignmentManager._reclaim_slot
+    _execute_rework_plan = ta.TaskAssignmentManager._execute_rework_plan
 
     def __init__(self):
         self.events = []
@@ -56,6 +57,34 @@ def test_second_task_waits_when_limit_is_one():
     th.join(5)
     assert order[-1] == "t2"
     assert "slot_granted" in m.events
+
+
+def test_rework_honours_the_pipeline_slot():
+    """B10: rework used to build outside the slot — two heavy builds raced
+    despite MAX_CONCURRENT_TASKS=1. Now it must queue behind a running task."""
+    _set_slots(1)
+    m = _Mgr()
+    ran = []
+    m._execute_rework_plan_inner = lambda *a, **k: ran.append("rework-ran")
+    gate = threading.Event()
+
+    def holder():
+        with m._task_slot("other"):
+            gate.wait(5)
+
+    th = threading.Thread(target=holder)
+    th.start()
+    time.sleep(0.2)
+    rw = threading.Thread(target=ta.TaskAssignmentManager._execute_rework_plan,
+                          args=(m, "rw", "prompt", None, False))
+    rw.start()
+    time.sleep(0.4)
+    assert ran == [], "rework built over the slot limit"
+    assert m.statuses.count("queued") >= 1
+    gate.set()
+    rw.join(5)
+    th.join(5)
+    assert ran == ["rework-ran"], "rework never ran after the slot freed"
 
 
 def test_two_slots_run_in_parallel():
