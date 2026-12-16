@@ -314,6 +314,7 @@ def _stall_kill_minutes():
 from typing import Dict, List, Any, Optional
 from .task_routing_engine import TaskRoutingEngine, RoutingDecision
 from .llm_task_planner import LLMTaskPlanner
+from . import repo_context as _rc
 from .mcp_registry_client import McpRegistryClient  # NEW: MCP protocol-based registry client
 from .env_helpers import results_repo_url
 from ..utils.titles import human_title
@@ -3173,6 +3174,99 @@ class TaskAssignmentManager:
                              "attach image", "attach an image", "attach a picture",
                              "attach a photo", "attach screenshot", "reference image")
 
+    def _repo_state(self):
+        """platform_state accessors bound to this manager's connection."""
+        from . import platform_health as _ph
+        conn = self.task_storage.connection
+        return ((lambda k: _ph.get_state(conn, k)),
+                (lambda k, v: _ph.set_state(conn, k, v)))
+
+    def _repo_context_answer(self, task_id, md, field, question):
+        """(text, 'repo-context') or (None, '') — full-mirror read at ANSWER
+        time (design v4 п.3: freshness lives in the moment of the auto-answer,
+        one moment for reader and metric). Every failure mode ends in
+        awaiting_input with a named event; an empty answer is never posted.
+        Flags (stale_source/truncated) travel with the answer and are recorded
+        on the clarification entry."""
+        pid = self._pid_from(md or {})
+        mirror = self._product_mirror(md)
+        if not mirror:
+            self._log_activity(task_id, "repo_context_unavailable", agent="it-lead",
+                               detail='{"reason": "no_mirror"}')
+            return None, ""
+        d = _rc.mirror_dir(_BASE_DIR, pid)
+        ok, stale = _rc.ensure_mirror(mirror, d)
+        if not ok:
+            self._log_activity(task_id, "repo_context_unavailable", agent="it-lead",
+                               detail='{"reason": "pull_failed"}')
+            return None, ""
+        try:
+            text, truncated = _rc.read_field(d, field)
+        except _rc.ReaderEmpty:
+            self._log_activity(task_id, "repo_reader_empty", agent="it-lead",
+                               detail=f"{field}: в зеркале нет ответа по полю")
+            return None, ""
+        except _rc.ReaderFailed as e:
+            self._log_activity(task_id, "repo_reader_failed", agent="it-lead",
+                               detail=f"{field}: {e}")
+            return None, ""
+        flags = []
+        if stale:
+            flags.append("stale_source")
+        if truncated:
+            flags.append("truncated")
+        if stale:
+            text = ("(источник: локальное зеркало, удалённый репозиторий недоступен — "
+                    "stale_source: true)\n" + text)
+        self._last_repo_flags[field] = flags
+        return text, "repo-context"
+
+    def _product_tree_block(self, task_id, metadata):
+        """PRODUCT TREE section for the planner prompt (design v4 п.1-2).
+        Cache: platform_state, key = commit-sha (rev-parse HEAD); freshness is
+        a separate axis — time of last successful pull, TTL 15 min, re-pull is
+        lazy (only here, at planning time; no background cycles). Pull failed
+        → no section + repo_context_unavailable; the planner then behaves as
+        before this feature."""
+        try:
+            pid = self._pid_from(metadata or {})
+            if not pid:
+                return ""
+            mirror = self._product_mirror(metadata)
+            if not mirror:
+                self._log_activity(task_id, "repo_context_unavailable", agent="it-lead",
+                                   detail='{"reason": "no_mirror"}')
+                return ""
+            get_state, set_state = self._repo_state()
+            key = f"repo_tree:{pid}"
+            tree, fresh = _rc.cached_summary(get_state, set_state, key)
+            if not fresh:
+                d = _rc.mirror_dir(_BASE_DIR, pid)
+                ok, _stale = _rc.ensure_mirror(mirror, d)
+                if not ok:
+                    self._log_activity(task_id, "repo_context_unavailable",
+                                       agent="it-lead",
+                                       detail='{"reason": "pull_failed"}')
+                    return ""
+                sha = _rc._head_sha(d)
+                st = get_state(key)
+                if st and st.get("sha") == sha and st.get("tree"):
+                    tree = st["tree"]   # content identical — reuse, TTL axis renewed
+                else:
+                    tree = _rc.build_summary(d)
+                _rc.store_summary(set_state, key, sha, tree)
+            if not tree:
+                return ""
+            return ("\n\n## PRODUCT TREE (existing repo — authoritative)\n"
+                    + tree
+                    + "\n- need_info о структурных фактах, присутствующих в этом "
+                      "дереве, запрещён; need_info — только решения, значения вне "
+                      "репозитория и чувствительные категории (ключи, эндпоинты, "
+                      "бизнес-семантика).\n")
+        except Exception as e:
+            print(f"⚠️ product_tree {task_id}: {e}", flush=True)
+            return ""
+
     def _autoanswer(self, field):
         """(text, is_secret) if this host can answer `field` itself, else None.
 
@@ -3409,6 +3503,7 @@ class TaskAssignmentManager:
         known = {c.get("field") for c in cl}
         added = []
         self._last_auto = []
+        self._last_repo_flags = {}
         has_product = bool(self._pid_from(md))
         has_attachments = bool(self._attachment_names(task_id))
         for i, it in enumerate(items[:5]):
@@ -3420,20 +3515,36 @@ class TaskAssignmentManager:
             # the host answers what the host knows; only the rest reaches the
             # requestor's bell
             question = str(it.get("question") or field)
-            auto, src = self._autoanswer(field), "host_env"
-            if not auto:
-                auto, src = self._prior_answer(task_id, field), "prior_answer"
-            if not auto:
-                auto = self._context_autoanswer(field, question,
-                                                has_product, has_attachments)
-                src = "task_context"
-            if not auto:
-                auto = self._mirror_autoanswer(task_id, field, question, md)
-                src = "mirror"
-            if not auto:
-                auto = self._llm_autoanswer(task_id, field, question,
-                                            str(it.get("why") or ""))
-                src = "llm_auto"
+            # repo-context boundary (design v4, 7(а)): field ∈ allowlist ∧
+            # template matched ∧ no sensitive marker → answer from the full
+            # mirror. stoplist/template_miss short-circuit the legacy chain:
+            # the boundary says "human", a legacy host must not paper over it.
+            # offlist fields keep the legacy chain exactly as before.
+            auto, src = None, ""
+            verdict = _rc.classify(field, question)
+            if verdict == "repo":
+                auto, src = self._repo_context_answer(task_id, md, field, question)
+            elif verdict in ("stoplist", "template_miss"):
+                self._log_activity(
+                    task_id, f"clarification_{verdict}", agent="it-lead",
+                    detail=f"{field}: вопрос человеку — рубеж repo-context "
+                           "(" + ("чувствительный маркер в тексте" if verdict == "stoplist"
+                                  else "текст не совпал с шаблоном поля") + ")")
+            if verdict == "offlist":
+                auto, src = self._autoanswer(field), "host_env"
+                if not auto:
+                    auto, src = self._prior_answer(task_id, field), "prior_answer"
+                if not auto:
+                    auto = self._context_autoanswer(field, question,
+                                                    has_product, has_attachments)
+                    src = "task_context"
+                if not auto:
+                    auto = self._mirror_autoanswer(task_id, field, question, md)
+                    src = "mirror"
+                if not auto:
+                    auto = self._llm_autoanswer(task_id, field, question,
+                                                str(it.get("why") or ""))
+                    src = "llm_auto"
             if auto:
                 text, is_secret = auto if isinstance(auto, tuple) else (auto, False)
                 entry = {"id": f"clr-{int(time.time())}-{i}", "field": field,
@@ -3442,7 +3553,11 @@ class TaskAssignmentManager:
                          "asked_by": asked_by, "status": "answered",
                          "asked_at": time.time(), "answer": text[:4000],
                          "is_secret": is_secret, "answered_by": src,
+                         "answer_source": ("repo-context" if src == "repo-context"
+                                           else "legacy-host"),
                          "answered_at": time.time()}
+                if self._last_repo_flags.get(field):
+                    entry["flags"] = self._last_repo_flags.pop(field)
                 cl.append(entry)
                 known.add(field)
                 self._last_auto.append(entry)
@@ -3456,13 +3571,34 @@ class TaskAssignmentManager:
                 entry["image"] = str(it["image"])[:200]
             cl.append(entry)
             added.append(entry)
+            # replenishment counter (design: open allowlist): an offlist field
+            # that reached the human is a candidate; the 2nd hit in a month
+            # names the verdict — candidate commit or category rejection.
+            if verdict == "offlist":
+                self._log_activity(task_id, "clarification_offlist_structural",
+                                   agent="it-lead", detail=field)
+                try:
+                    _get, _set = self._repo_state()
+                    ev = _rc.note_candidate(_get, _set, field, question)
+                    if ev:
+                        self._log_activity(task_id, ev, agent="it-lead",
+                                           detail=f"{field}: "
+                                                  + ("чувствительная категория — в allowlist нельзя"
+                                                     if ev == "allowlist_rejection"
+                                                     else "повтор ≥2 — операторский коммит поле+regex+тест"))
+                except Exception as e:
+                    print(f"⚠️ clarify candidate counter {task_id}: {e}", flush=True)
         if added or self._last_auto:
             self._merge_metadata(task_id, {"clarifications": cl})
         if self._last_auto:
             self._log_activity(
                 task_id, "clarification_autoanswered", agent="it-lead",
                 detail="ответил хост, не человек: "
-                       + ", ".join(a["field"] for a in self._last_auto))
+                       + ", ".join(
+                           f"{a['field']}(source={a.get('answer_source', 'legacy-host')}"
+                           + ("," + ",".join(a["flags"]) if a.get("flags") else "")
+                           + ")"
+                           for a in self._last_auto))
         # P11: the pre-write marker lives only while items are actually
         # pending — once nothing waits, the stall guard must see the truth.
         if not any(c.get("status") == "pending" for c in cl):
@@ -5747,6 +5883,10 @@ class TaskAssignmentManager:
                     product=self._product_card(metadata),
                     attachments=self._attachment_names(task_id),
                     sample_passport=_pp)
+                # planner-repo-context (design v4): PRODUCT TREE goes ONLY into
+                # the planner prompt — the coder prompt is built elsewhere and
+                # never receives this section (isolation checked by test).
+                planner_context += self._product_tree_block(task_id, metadata)
             except Exception as e:
                 print(f"⚠️ planner context block failed for {task_id}: {e}", flush=True)
             try:

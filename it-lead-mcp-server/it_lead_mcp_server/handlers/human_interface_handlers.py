@@ -11,6 +11,33 @@ from typing import Dict, Any, List, Optional
 from ..utils.json_rpc import JsonRpcHandler
 
 
+def apply_human_answers(cl, norm, env_set, secret_set, answered_by):
+    """Write human answers into the clarification list; return (updated,
+    overridden). Arbitration (design v4, test 9): a pending item is answered
+    as before; an item the HOST auto-answered (answered_by not human) is
+    overwritten — the human always wins inside the window. An item already
+    answered by a human is left alone (re-submits don't churn). Mutates cl."""
+    updated, overridden = 0, []
+    for c in cl:
+        if c.get("field") not in norm:
+            continue
+        auto_before = (c.get("status") == "answered"
+                       and not str(c.get("answered_by") or "").startswith("human"))
+        if c.get("status") != "pending" and not auto_before:
+            continue
+        c["status"] = "answered"
+        c["answer"] = norm[c["field"]]
+        c["answered_at"] = time.time()
+        c["answered_by"] = answered_by
+        c["in_env"] = c["field"] in env_set
+        c["is_secret"] = c["field"] in secret_set
+        c.pop("answer_source", None)
+        updated += 1
+        if auto_before:
+            overridden.append(c["field"])
+    return updated, overridden
+
+
 class HumanInterfaceHandlers:
     """Handles human interface specific MCP server methods for software development teams"""
 
@@ -894,15 +921,13 @@ class HumanInterfaceHandlers:
         secret_set = {str(f).strip().upper().replace(" ", "_")
                       for f in (arguments.get("secret_fields") or [])}
         updated = 0
-        for c in cl:
-            if c.get("status") == "pending" and c.get("field") in norm:
-                c["status"] = "answered"
-                c["answer"] = norm[c["field"]]
-                c["answered_at"] = time.time()
-                c["answered_by"] = arguments.get("answered_by", "human_operator")
-                c["in_env"] = c["field"] in env_set
-                c["is_secret"] = c["field"] in secret_set
-                updated += 1
+        overridden = []
+        # race arbitration (design v4 п.3/тест 9): the human always wins over
+        # a host auto-answer inside the window — an auto-answered item is
+        # overwritten and the override is recorded. Pure helper, unit-tested.
+        updated, overridden = apply_human_answers(
+            cl, norm, env_set, secret_set,
+            arguments.get("answered_by", "human_operator"))
         # Prevention, not just auto-answer: if a human answered something this
         # host already had in its environment, whatever asked is buggy. Record it
         # as its own event so the hole gets closed instead of the operator being
@@ -940,8 +965,15 @@ class HumanInterfaceHandlers:
                 self.task_assignment_manager._log_activity(
                     task_id, "clarification_answered", agent="human_operator",
                     detail=", ".join(sorted(norm)))
-            except Exception:
-                pass
+                if overridden:
+                    self.task_assignment_manager._log_activity(
+                        task_id, "clarification_answer_overridden",
+                        agent="human_operator",
+                        detail='{"by": "human", "fields": '
+                               + json.dumps(overridden) + "} — человеческий ответ "
+                               "главнее автоответа хоста")
+            except Exception as e:
+                print(f"⚠️ clarification_answered log {task_id}: {e}", flush=True)
         pending = [c["field"] for c in cl if c.get("status") == "pending"]
         return {"success": True, "answered": updated, "still_pending": pending}
 
