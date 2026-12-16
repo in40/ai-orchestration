@@ -57,16 +57,21 @@ class McpServer:
 
         # Prepare PostgreSQL configuration if needed
         postgres_config = {}
+        pg_host = None
         if self.use_postgres:
-            # Use 127.0.0.1 instead of localhost to avoid IPv6 resolution issues
-            host = self.postgres_host
-            if host == "localhost":
-                host = "127.0.0.1"
-            elif host == "::1":
-                host = "127.0.0.1"
+            # Use 127.0.0.1 instead of localhost to avoid IPv6 resolution issues.
+            # B11: this must NOT touch `host` - the transport below binds `host`,
+            # and on a split deployment (registry host != postgres host) reusing
+            # it made the registry try to bind the DATABASE address (16.12:
+            # registry on .108, postgres on .187 -> "could not bind .187:3031").
+            pg_host = self.postgres_host
+            if pg_host == "localhost":
+                pg_host = "127.0.0.1"
+            elif pg_host == "::1":
+                pg_host = "127.0.0.1"
 
             postgres_config = {
-                "host": host,
+                "host": pg_host,
                 "port": self.postgres_port,
                 "database": self.postgres_db,
                 "user": self.postgres_user,
