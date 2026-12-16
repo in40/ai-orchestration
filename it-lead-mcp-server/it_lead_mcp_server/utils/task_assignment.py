@@ -2050,20 +2050,39 @@ class TaskAssignmentManager:
         finally:
             shutil.rmtree(work, ignore_errors=True)
 
-    def _deploy_multifile(self, task_id, git_url, env_file=None):
+    def _deploy_multifile(self, task_id, git_url, env_file=None, product_id=None):
         """Call DevOps deploy_web_application for a fan-out tree. Returns result dict.
         env_file: host path to a docker --env-file with the product's declarative
         runtime env (see product_deploy.product_env). Tasks without a product
-        pass None and deploy exactly as before."""
+        pass None and deploy exactly as before.
+        Routing (16.12 host split): a PRODUCT (product_id set) deploys via the
+        agent on PRODUCT_DEPLOY_HOST (.215 - products live there); a plain task
+        service deploys via the agent on TASK_DEPLOY_HOST (.108 - next to the
+        build). Either agent answers when its host is not configured/matches."""
         try:
             services = self.mcp_registry_client.list_services(use_cache=False)
         except Exception as e:
             return {"error": f"registry lookup failed: {e}"}
         ep = None
-        for s in services if isinstance(services, list) else []:
-            if "devops" in (s.get("name") or "").lower() and s.get("endpoint"):
-                ep = s["endpoint"].replace("0.0.0.0", "127.0.0.1")
-                break
+        want_host = ""
+        try:
+            if product_id:
+                want_host = (os.environ.get("PRODUCT_DEPLOY_HOST") or "").strip()
+            else:
+                want_host = (os.environ.get("TASK_DEPLOY_HOST") or "").strip()
+        except Exception as e:
+            print(f"⚠️ deploy-host env read failed: {e}", flush=True)
+        devops_eps = [s["endpoint"] for s in (services if isinstance(services, list) else [])
+                      if "devops" in (s.get("name") or "").lower() and s.get("endpoint")]
+        if want_host:
+            ep = next((e for e in devops_eps if want_host in e), None)
+            if not ep:
+                print(f"⚠️ no devops agent on {want_host} for task {task_id} "
+                      f"(product={product_id}); falling back to any agent", flush=True)
+        if not ep:
+            ep = devops_eps[0] if devops_eps else None
+        if ep:
+            ep = ep.replace("0.0.0.0", "127.0.0.1")
         if not ep:
             return {"error": "devops not registered"}
         contract = {}
@@ -4903,7 +4922,8 @@ class TaskAssignmentManager:
             # container with what the host .env already declares - non-blocking
             self._product_env_guard(dep_tid, metadata)
             env_file = self._product_env_file(dep_tid, metadata)
-            dep = self._deploy_multifile(dep_tid, git_url, env_file=env_file)
+            dep = self._deploy_multifile(dep_tid, git_url, env_file=env_file,
+                                         product_id=self._pid_from(metadata))
             url = dep.get("deployment_url")
             self._log_activity(task_id, "deploy_done", agent="devops-release-engineer",
                                detail=url or f"error: {str(dep.get('error'))[:200]}")
@@ -4914,7 +4934,8 @@ class TaskAssignmentManager:
                     task_id, task_description, file_manifest, coder_endpoint,
                     git_url, manifest_str, fake_qa)
                 if fixed:
-                    dep = self._deploy_multifile(dep_tid, git_url, env_file=env_file)
+                    dep = self._deploy_multifile(dep_tid, git_url, env_file=env_file,
+                                                 product_id=self._pid_from(metadata))
                     url = dep.get("deployment_url")
             if url:
                 healthy, why = self._deployment_healthy(url)
@@ -8191,7 +8212,8 @@ Please generate the complete, corrected code with proper {metadata.get('language
                 elif from_step == "deploy":
                     self._product_env_guard(task_id, metadata)
                     res = self._deploy_multifile(task_id, git_url,
-                                                 env_file=self._product_env_file(task_id, metadata))
+                                                 env_file=self._product_env_file(task_id, metadata),
+                                                 product_id=self._pid_from(metadata))
                     if isinstance(res, dict) and res.get("error"):
                         self._update_task_status(task_id, "failed",
                                                  f"restart(deploy) failed: {str(res['error'])[:300]}")
