@@ -33,7 +33,21 @@ SERVE_RSS_MAX_MB = int(os.environ.get("SERVE_RSS_MAX_MB", "4096"))
 
 def _db():
     import psycopg2
-    return psycopg2.connect(host="127.0.0.1", port=5432, database="mcp_registry",
+    # 17.12: PG moved off the pipeline host to .187 - the hardcoded loopback
+    # made every watchdog write fail after the migration. Read the same .env
+    # the services use (unit does not source it).
+    try:
+        with open(os.path.join(os.environ.get("BASE_DIR", "/root/qwen/base"), ".env")) as _e:
+            for _l in _e:
+                _l = _l.strip()
+                if _l and not _l.startswith("#") and "=" in _l:
+                    _k, _v = _l.split("=", 1)
+                    os.environ.setdefault(_k, _v)
+    except OSError as _e_e:
+        print(f"⚠️ watchdog .env load: {_e_e}", flush=True)
+    return psycopg2.connect(host=os.environ.get("POSTGRES_HOST", "127.0.0.1"),
+                            port=int(os.environ.get("POSTGRES_PORT", "5432")),
+                            database="mcp_registry",
                             user="postgres",
                             password=os.environ.get("POSTGRES_PASSWORD", "postgres"))
 
